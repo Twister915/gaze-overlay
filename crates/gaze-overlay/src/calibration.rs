@@ -10,7 +10,10 @@
 //! call; if the app stalled (e.g. a tray menu was open), the next phase starts at the current
 //! time instead of being skipped, so every target always gets its full collect window.
 
-use crate::backend::CalibrationSummary;
+use crate::backend::{CalibrationGrade, CalibrationSummary};
+
+/// Minimum time a result card with a problem or advice stays up (it has more to read).
+pub const RESULT_READ_SECONDS: f64 = 7.0;
 
 /// Phase durations in seconds.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -251,7 +254,12 @@ impl CalibrationFlow {
             Phase::Travel(_) => self.timings.travel,
             Phase::Collect(_) => self.timings.collect,
             Phase::Computing => self.timings.compute_timeout,
-            Phase::Result => self.timings.result,
+            Phase::Result => match &self.result {
+                // Good news reads at a glance; problems and advice need time to read.
+                Some(Ok(s)) if matches!(s.grade, CalibrationGrade::Excellent | CalibrationGrade::Good) => self.timings.result,
+                Some(_) => self.timings.result.max(RESULT_READ_SECONDS),
+                None => self.timings.result,
+            },
             Phase::Done => f64::INFINITY,
         }
     }
@@ -287,7 +295,7 @@ impl CalibrationFlow {
             }
             Phase::Computing => {
                 // Timed out waiting for the backend.
-                self.result = Some(Err("timed out waiting for the calibration result".to_string()));
+                self.result = Some(Err("Calibration took too long to compute. Please try again.".to_string()));
                 self.enter(Phase::Result, now, now);
             }
             Phase::Result => {
@@ -307,6 +315,21 @@ impl CalibrationFlow {
         self.result = Some(result);
         self.enter(Phase::Result, now, now);
         true
+    }
+
+    /// The backend gave up early (e.g. the eyes were never found at the first dot): skip to
+    /// the result card showing `reason`. Returns the backend calls to make (an `EndTarget` if
+    /// a target is open); the app then calls `cancel_calibration()`. Only before computing.
+    pub fn fail(&mut self, reason: String, now: f64) -> Vec<CalibrationAction> {
+        let mut actions = Vec::new();
+        match self.phase {
+            Phase::Intro | Phase::Travel(_) => {}
+            Phase::Collect(i) => actions.push(CalibrationAction::EndTarget { index: i }),
+            Phase::Computing | Phase::Result | Phase::Done => return actions,
+        }
+        self.result = Some(Err(reason));
+        self.enter(Phase::Result, now, now);
+        actions
     }
 
     /// Cancels. Returns the backend calls to make *before* `cancel_calibration()` (an
@@ -362,7 +385,7 @@ impl CalibrationFlow {
             },
             Phase::Computing => CalibrationView::Computing { elapsed: elapsed as f32 },
             Phase::Result => match &self.result {
-                Some(r) => CalibrationView::Result { result: r, t: frac(self.timings.result) },
+                Some(r) => CalibrationView::Result { result: r, t: frac(self.duration(Phase::Result)) },
                 None => CalibrationView::Done,
             },
             Phase::Done => CalibrationView::Done,
@@ -379,7 +402,6 @@ pub fn ease_in_out(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::CalibrationGrade;
 
     fn timings() -> CalibrationTimings {
         // Exactly representable durations so phase boundaries are exact in f64.
@@ -547,8 +569,41 @@ mod tests {
         assert!(f.update(8.9).is_empty()); // timed out -> Result
         assert_eq!(f.phase(), Phase::Result);
         assert!(matches!(f.view(9.0), CalibrationView::Result { result: Err(_), .. }));
-        assert_eq!(f.update(8.9 + 3.0), vec![CalibrationAction::Closed]);
+        // Problems stay up long enough to read.
+        assert!(f.update(8.9 + 3.0).is_empty());
+        assert_eq!(f.update(8.9 + RESULT_READ_SECONDS), vec![CalibrationAction::Closed]);
         assert!(f.is_finished() && !f.was_cancelled());
+    }
+
+    #[test]
+    fn early_failure_skips_to_the_result_card() {
+        let mut f = CalibrationFlow::new(vec![[0.5, 0.5], [0.2, 0.2]], timings(), 0.0);
+        f.update(2.0);
+        f.update(2.75); // collecting target 0
+        let a = f.fail("no eyes".into(), 3.0);
+        assert_eq!(a, vec![CalibrationAction::EndTarget { index: 0 }]);
+        assert_eq!(f.phase(), Phase::Result);
+        assert_eq!(f.result(), Some(&Err("no eyes".to_string())));
+        assert!(!f.deliver_result(Ok(summary()), 3.1), "late results are ignored");
+        assert!(f.fail("again".into(), 3.2).is_empty());
+        assert_eq!(f.next_deadline(), Some(3.0 + RESULT_READ_SECONDS));
+        assert_eq!(f.update(3.0 + RESULT_READ_SECONDS), vec![CalibrationAction::Closed]);
+        // During the intro nothing is open.
+        let mut f = CalibrationFlow::new(vec![[0.5, 0.5]], timings(), 0.0);
+        assert!(f.fail("x".into(), 1.0).is_empty());
+        assert_eq!(f.phase(), Phase::Result);
+    }
+
+    #[test]
+    fn good_results_close_quickly_and_poor_ones_stay() {
+        for (grade, secs) in [(CalibrationGrade::Good, 3.0), (CalibrationGrade::Poor, RESULT_READ_SECONDS)] {
+            let mut f = CalibrationFlow::new(vec![[0.5, 0.5]], timings(), 0.0);
+            f.update(2.0);
+            f.update(2.75);
+            f.update(3.75);
+            assert!(f.deliver_result(Ok(CalibrationSummary { grade, ..summary() }), 4.0));
+            assert_eq!(f.next_deadline(), Some(4.0 + secs));
+        }
     }
 
     #[test]

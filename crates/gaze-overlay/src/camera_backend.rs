@@ -1,0 +1,719 @@
+//! The real gaze source: a [`GazeBackend`] that runs the webcam, the Windows face detector and
+//! the [`Pipeline`] on one worker thread.
+//!
+//! * Every trait method is a non-blocking message send; results come back through a small
+//!   mutex-protected outbox, and the UI is woken only when there is something new.
+//! * The camera is opened from `[camera]`, retried every ~2 s while busy/unplugged (~10 s for
+//!   problems the user has to fix), and closed while the shell says nothing needs gaze.
+//! * Face detection runs at `[tracking] face_detect_hz` and at once when tracking is lost. If
+//!   Windows has no face detector, a fixed "face in the middle of the frame" guess is used.
+//! * The thread runs one notch below normal priority (`[tracking] lower_priority`).
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use gaze_capture::{Camera, CameraRequest, CapturePreference, CaptureError, DeviceSelector, FaceFinder, Frame};
+use gaze_types::{FaceBox, GazeEstimate};
+
+use crate::backend::{BackendStatus, BackendUpdate, CalibrationSummary, GazeBackend, PreviewFrame, ShellClock, TargetMonitor, UiWaker};
+use crate::config::{CameraConfig, Config};
+use crate::messages::{self, RETRY_FAST, camera_error_status};
+use crate::pipeline::{Pipeline, PipelineConfig};
+use crate::recorder::{Recorder, RecorderConfig};
+use crate::saved;
+use crate::status::{DebounceTimes, StatusDebouncer};
+
+/// Most estimates queued for the UI (≈ 8 s at 30 fps); older ones are dropped.
+pub const MAX_QUEUED_ESTIMATES: usize = 256;
+/// Seconds without a frame before the camera is considered stalled and reopened.
+pub const STALL_SECONDS: f64 = 5.0;
+/// How long `Camera::open` may take (device start + first frame).
+pub const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long `shutdown` waits for the worker before detaching it.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_millis(900);
+/// Per-call frame wait; bounds how late a command is handled while the camera runs.
+const FRAME_WAIT: Duration = Duration::from_millis(200);
+
+/// `[camera] device` → selector: `""`/`"default"` = first camera, a number = index, anything
+/// else = part of the name.
+pub fn device_selector(device: &str) -> DeviceSelector {
+    let d = device.trim();
+    if d.is_empty() || d.eq_ignore_ascii_case("default") {
+        DeviceSelector::First
+    } else if let Ok(i) = d.parse::<usize>() {
+        DeviceSelector::Index(i)
+    } else {
+        DeviceSelector::NameContains(d.to_string())
+    }
+}
+
+/// `[camera]` size/rate → format preference: the requested mode is the sweet spot (a smaller
+/// mode is still taken if it is all the camera has; a larger one only if nothing fits).
+pub fn capture_preference(c: &CameraConfig) -> CapturePreference {
+    CapturePreference {
+        min_width: c.width,
+        min_height: c.height,
+        max_width: c.width,
+        max_height: c.height,
+        min_fps: f64::from(c.fps) - 0.5,
+        max_useful_fps: f64::from(c.fps),
+    }
+}
+
+/// The camera request for a config.
+pub fn camera_request(c: &CameraConfig) -> CameraRequest {
+    CameraRequest { device: device_selector(&c.device), preference: capture_preference(c), open_timeout: OPEN_TIMEOUT }
+}
+
+/// A face box guess for systems without a face detector: a face-sized square in the middle of
+/// the frame, a little above centre (where a webcam user's face usually is).
+pub fn guess_face_box(width: u32, height: u32) -> FaceBox {
+    let s = 0.22 * width as f32;
+    FaceBox { x: 0.5 * (width as f32 - s), y: 0.45 * height as f32 - 0.5 * s, w: s, h: s }
+}
+
+/// Everything the worker needs, taken from the config.
+#[derive(Debug, Clone)]
+pub struct CameraSettings {
+    /// Which camera and format.
+    pub request: CameraRequest,
+    /// Tracking settings.
+    pub pipeline: PipelineConfig,
+    /// Run the worker below normal priority.
+    pub lower_priority: bool,
+    /// Where the calibration is saved/loaded.
+    pub calibration_path: PathBuf,
+    /// Session recording, if enabled.
+    pub recorder: Option<RecorderConfig>,
+    /// Status debounce times.
+    pub debounce: DebounceTimes,
+}
+
+impl CameraSettings {
+    /// From the loaded config (with `--record` already folded into `config.debug`).
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            request: camera_request(&cfg.camera),
+            pipeline: PipelineConfig::from_config(cfg),
+            lower_priority: cfg.tracking.lower_priority,
+            calibration_path: saved::default_path(),
+            recorder: cfg.debug.record_dir.clone().map(|dir| RecorderConfig {
+                dir,
+                frame_every: cfg.debug.record_frame_every,
+                max_bytes: u64::from(cfg.debug.record_max_mb) << 20,
+                seconds_after: f64::from(cfg.debug.record_seconds_after),
+            }),
+            debounce: DebounceTimes::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Cmd {
+    Monitor([u32; 2]),
+    Active(bool),
+    Preview(bool),
+    Begin(u64),
+    BeginTarget(u64, usize, [f32; 2]),
+    EndTarget(u64, usize),
+    Finish(u64),
+    Cancel(u64),
+    Shutdown,
+}
+
+#[derive(Debug)]
+struct Outbox {
+    estimates: VecDeque<GazeEstimate>,
+    status: BackendStatus,
+    preview: Option<PreviewFrame>,
+    result: Option<(u64, Result<CalibrationSummary, String>)>,
+}
+
+type SharedOutbox = Arc<Mutex<Outbox>>;
+
+fn lock(o: &SharedOutbox) -> std::sync::MutexGuard<'_, Outbox> {
+    o.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The webcam backend. See the module docs.
+pub struct CameraBackend {
+    settings: Option<CameraSettings>,
+    tx: Option<Sender<Cmd>>,
+    outbox: SharedOutbox,
+    thread: Option<JoinHandle<()>>,
+    done: Option<Receiver<()>>,
+    generation: u64,
+    current: Option<u64>,
+    shut_down: bool,
+}
+
+impl CameraBackend {
+    /// A backend that will open the camera described by `settings` once started.
+    pub fn new(settings: CameraSettings) -> Self {
+        Self {
+            settings: Some(settings),
+            tx: None,
+            outbox: Arc::new(Mutex::new(Outbox {
+                estimates: VecDeque::new(),
+                status: BackendStatus::Starting,
+                preview: None,
+                result: None,
+            })),
+            thread: None,
+            done: None,
+            generation: 0,
+            current: None,
+            shut_down: false,
+        }
+    }
+
+    fn send(&self, c: Cmd) {
+        if let Some(tx) = &self.tx {
+            // A dead worker already reported its error status; nothing more to do.
+            let _ = tx.send(c);
+        }
+    }
+}
+
+impl GazeBackend for CameraBackend {
+    fn name(&self) -> &str {
+        "webcam"
+    }
+
+    fn start(&mut self, waker: UiWaker, monitor: TargetMonitor, clock: ShellClock) {
+        let Some(settings) = self.settings.take() else { return };
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let outbox = Arc::clone(&self.outbox);
+        let spawned = std::thread::Builder::new().name("gaze-camera".into()).spawn(move || {
+            let guard = PanicGuard { outbox: Arc::clone(&outbox), waker: waker.clone() };
+            Worker::new(settings, rx, outbox, waker, clock, [monitor.width, monitor.height]).run();
+            drop(guard);
+            let _ = done_tx.send(());
+        });
+        match spawned {
+            Ok(h) => {
+                self.thread = Some(h);
+                self.tx = Some(tx);
+                self.done = Some(done_rx);
+            }
+            Err(e) => {
+                tracing::error!("cannot start the camera thread: {e}");
+                lock(&self.outbox).status = BackendStatus::Error(messages::TRACKING_CRASHED.into());
+            }
+        }
+    }
+
+    fn set_target_monitor(&mut self, monitor: TargetMonitor) {
+        self.send(Cmd::Monitor([monitor.width, monitor.height]));
+    }
+
+    fn set_active(&mut self, active: bool) {
+        self.send(Cmd::Active(active));
+    }
+
+    fn poll(&mut self) -> BackendUpdate {
+        let mut o = lock(&self.outbox);
+        let result = match o.result.take() {
+            Some((g, r)) if Some(g) == self.current => {
+                self.current = None;
+                Some(r)
+            }
+            Some((g, _)) => {
+                tracing::debug!("dropping a stale calibration result (run {g})");
+                None
+            }
+            None => None,
+        };
+        BackendUpdate { estimates: o.estimates.drain(..).collect(), status: o.status.clone(), preview: o.preview.take(), calibration_result: result }
+    }
+
+    fn begin_calibration(&mut self) {
+        self.generation += 1;
+        self.current = Some(self.generation);
+        self.send(Cmd::Begin(self.generation));
+    }
+
+    fn begin_target(&mut self, index: usize, pos: [f32; 2]) {
+        if let Some(g) = self.current {
+            self.send(Cmd::BeginTarget(g, index, pos));
+        }
+    }
+
+    fn end_target(&mut self, index: usize) {
+        if let Some(g) = self.current {
+            self.send(Cmd::EndTarget(g, index));
+        }
+    }
+
+    fn finish_calibration(&mut self) {
+        if let Some(g) = self.current {
+            self.send(Cmd::Finish(g));
+        }
+    }
+
+    fn cancel_calibration(&mut self) {
+        // Also sent after a result was delivered (early failure): the worker ignores it unless
+        // that run is still open.
+        let g = self.current.take().unwrap_or(self.generation);
+        self.send(Cmd::Cancel(g));
+    }
+
+    fn set_preview_enabled(&mut self, enabled: bool) {
+        self.send(Cmd::Preview(enabled));
+    }
+
+    fn shutdown(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        self.send(Cmd::Shutdown);
+        self.tx = None;
+        let finished = match &self.done {
+            Some(rx) => !matches!(rx.recv_timeout(SHUTDOWN_WAIT), Err(RecvTimeoutError::Timeout)),
+            None => true,
+        };
+        if let Some(h) = self.thread.take() {
+            if finished {
+                let _ = h.join();
+            } else {
+                // Stuck in a driver call (e.g. a slow camera open); the OS reclaims it at exit.
+                tracing::warn!("camera thread did not stop within {SHUTDOWN_WAIT:?}; detaching it");
+            }
+        }
+    }
+}
+
+impl Drop for CameraBackend {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Reports a worker panic to the UI.
+struct PanicGuard {
+    outbox: SharedOutbox,
+    waker: UiWaker,
+}
+
+impl Drop for PanicGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            lock(&self.outbox).status = BackendStatus::Error(messages::TRACKING_CRASHED.into());
+            self.waker.wake();
+        }
+    }
+}
+
+enum FaceSource {
+    /// Not created yet (created on the worker when the camera first opens).
+    Pending,
+    Ready(FaceFinder),
+    /// No system detector: use [`guess_face_box`].
+    Guess,
+}
+
+/// Lowers the calling thread's priority one notch.
+fn lower_thread_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: GetCurrentThread returns a pseudo-handle for the calling thread that needs no
+    // closing; changing our own thread's priority has no memory-safety implications.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
+        tracing::warn!("could not lower the camera thread priority: {e}");
+    }
+}
+
+struct Worker {
+    settings: CameraSettings,
+    rx: Receiver<Cmd>,
+    outbox: SharedOutbox,
+    waker: UiWaker,
+    clock: ShellClock,
+    pipeline: Pipeline,
+    debouncer: StatusDebouncer,
+    recorder: Option<Recorder>,
+    camera: Option<Camera>,
+    camera_desc: String,
+    faces: FaceSource,
+    active: bool,
+    next_open: f64,
+    last_frame: f64,
+    last_t: f64,
+    last_error: Option<String>,
+    run: Option<u64>,
+    monitor: [u32; 2],
+}
+
+impl Worker {
+    fn new(settings: CameraSettings, rx: Receiver<Cmd>, outbox: SharedOutbox, waker: UiWaker, clock: ShellClock, monitor: [u32; 2]) -> Self {
+        Self {
+            pipeline: Pipeline::new(settings.pipeline.clone(), monitor),
+            debouncer: StatusDebouncer::new(BackendStatus::Starting, settings.debounce),
+            recorder: settings.recorder.clone().map(Recorder::new),
+            settings,
+            rx,
+            outbox,
+            waker,
+            clock,
+            camera: None,
+            camera_desc: String::new(),
+            faces: FaceSource::Pending,
+            active: true,
+            next_open: f64::NEG_INFINITY,
+            last_frame: 0.0,
+            last_t: f64::NEG_INFINITY,
+            last_error: None,
+            run: None,
+            monitor,
+        }
+    }
+
+    fn run(mut self) {
+        if self.settings.lower_priority {
+            lower_thread_priority();
+        }
+        self.load_saved();
+        loop {
+            let wait = if self.camera.is_some() {
+                Duration::ZERO
+            } else if !self.active {
+                Duration::from_secs(3600)
+            } else {
+                Duration::from_secs_f64((self.next_open - self.clock.now()).clamp(0.0, 0.2))
+            };
+            if !self.handle_commands(wait) {
+                break;
+            }
+            if !self.active {
+                continue;
+            }
+            if self.camera.is_none() {
+                if self.clock.now() >= self.next_open {
+                    self.open_camera();
+                }
+                continue;
+            }
+            self.step();
+        }
+        self.close_camera();
+        if let Some(r) = &mut self.recorder {
+            r.stop();
+        }
+    }
+
+    fn load_saved(&mut self) {
+        let path = &self.settings.calibration_path;
+        match std::fs::read(path) {
+            Ok(bytes) => match self.pipeline.load_saved(&bytes) {
+                Ok(ctx) => tracing::info!("loaded the saved calibration ({ctx})"),
+                Err(e) => tracing::warn!("discarding the saved calibration {}: {e}", path.display()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => tracing::info!("no saved calibration yet"),
+            Err(e) => tracing::warn!("cannot read the saved calibration {}: {e}", path.display()),
+        }
+    }
+
+    /// Handles queued commands, first waiting up to `wait` for one. False = stop the thread.
+    fn handle_commands(&mut self, wait: Duration) -> bool {
+        let mut next = if wait.is_zero() {
+            match self.rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        } else {
+            match self.rx.recv_timeout(wait) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        };
+        while let Some(c) = next {
+            if !self.handle(c) {
+                return false;
+            }
+            next = match self.rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => return false,
+            };
+        }
+        true
+    }
+
+    fn handle(&mut self, c: Cmd) -> bool {
+        let now = self.clock.now();
+        match c {
+            Cmd::Shutdown => return false,
+            Cmd::Monitor(size) => {
+                self.monitor = size;
+                self.pipeline.set_monitor(size);
+            }
+            Cmd::Active(a) if a != self.active => {
+                self.active = a;
+                if a {
+                    tracing::info!("gaze needed again: opening the camera");
+                    self.next_open = now;
+                    self.last_error = None;
+                    self.set_status(BackendStatus::Starting, now);
+                } else {
+                    tracing::info!("nothing needs gaze: closing the camera");
+                    self.close_camera();
+                    self.set_status(BackendStatus::Paused, now);
+                }
+            }
+            Cmd::Active(_) => {}
+            Cmd::Preview(on) => {
+                self.pipeline.set_preview_enabled(on);
+                if !on {
+                    lock(&self.outbox).preview = None;
+                }
+            }
+            Cmd::Begin(g) => {
+                self.run = Some(g);
+                self.pipeline.begin_calibration();
+                tracing::info!("calibration run {g} started");
+                if let Some(r) = &mut self.recorder {
+                    r.start(&format!(
+                        "gaze-overlay {} calibration recording\ncamera: {}\nmonitor: {}x{}\nsettings: {:#?}\n",
+                        env!("CARGO_PKG_VERSION"),
+                        self.camera_desc,
+                        self.monitor[0],
+                        self.monitor[1],
+                        self.pipeline.config()
+                    ));
+                }
+            }
+            Cmd::BeginTarget(g, i, pos) if self.run == Some(g) => self.pipeline.begin_target(i, pos),
+            Cmd::EndTarget(g, i) if self.run == Some(g) => {
+                if let Some(msg) = self.pipeline.end_target(i) {
+                    self.deliver(g, Err(msg));
+                }
+            }
+            Cmd::Finish(g) if self.run == Some(g) => {
+                self.run = None;
+                let result = self.pipeline.finish_calibration().map(|f| {
+                    match saved::save_atomic(&self.settings.calibration_path, &f.file) {
+                        Ok(()) => tracing::info!("calibration saved to {} ({})", self.settings.calibration_path.display(), f.context),
+                        Err(e) => tracing::warn!("could not save the calibration to {}: {e}", self.settings.calibration_path.display()),
+                    }
+                    f.summary
+                });
+                if let Some(r) = &mut self.recorder {
+                    r.calibration_ended(now);
+                }
+                self.deliver(g, result);
+            }
+            Cmd::Cancel(g) if self.run == Some(g) => {
+                self.run = None;
+                self.pipeline.cancel_calibration();
+                tracing::info!("calibration run {g} cancelled; previous calibration kept");
+                if let Some(r) = &mut self.recorder {
+                    r.calibration_ended(now);
+                }
+            }
+            Cmd::BeginTarget(..) | Cmd::EndTarget(..) | Cmd::Finish(_) | Cmd::Cancel(_) => {}
+        }
+        true
+    }
+
+    fn deliver(&mut self, generation: u64, result: Result<CalibrationSummary, String>) {
+        lock(&self.outbox).result = Some((generation, result));
+        self.waker.wake();
+    }
+
+    fn set_status(&mut self, raw: BackendStatus, now: f64) {
+        if let Some(s) = self.debouncer.update(raw, now) {
+            lock(&self.outbox).status = s;
+            self.waker.wake();
+        }
+    }
+
+    fn open_camera(&mut self) {
+        let req = self.settings.request.clone();
+        match Camera::open(&req) {
+            Ok(cam) => {
+                let info = cam.info();
+                self.camera_desc = format!("{} ({})", info.device.name, info.format);
+                tracing::info!("camera open: {}", self.camera_desc);
+                self.pipeline.set_camera(&info.device.name);
+                self.camera = Some(cam);
+                self.last_frame = self.clock.now();
+                self.last_error = None;
+                self.ensure_face_finder();
+            }
+            Err(e) => self.camera_failed(&e, "open"),
+        }
+    }
+
+    fn ensure_face_finder(&mut self) {
+        if !matches!(self.faces, FaceSource::Pending) {
+            return;
+        }
+        match FaceFinder::new() {
+            Ok(f) => {
+                self.faces = FaceSource::Ready(f);
+                self.pipeline.set_preview_note(None);
+            }
+            Err(CaptureError::FaceDetectionUnsupported(why)) => {
+                tracing::warn!("{} ({why}); assuming the face is in the middle of the frame", messages::FACE_DETECTION_MISSING);
+                self.faces = FaceSource::Guess;
+                self.pipeline.set_preview_note(Some("no face detector: centre your face".into()));
+            }
+            Err(e) => {
+                // Transient (e.g. timeout): guess for now, retry at the next camera open.
+                tracing::warn!("face detector unavailable for now: {e}");
+                self.pipeline.set_preview_note(Some("face detector not ready".into()));
+            }
+        }
+    }
+
+    fn camera_failed(&mut self, e: &CaptureError, what: &str) {
+        let now = self.clock.now();
+        let (status, retry) = camera_error_status(e);
+        let text = e.to_string();
+        if self.last_error.as_deref() != Some(text.as_str()) {
+            tracing::warn!("camera {what} failed: {text} (retrying every {retry:.0} s)");
+            self.last_error = Some(text);
+        }
+        self.close_camera();
+        self.next_open = now + retry;
+        self.set_status(status, now);
+    }
+
+    fn close_camera(&mut self) {
+        if let Some(cam) = self.camera.take() {
+            drop(cam);
+            tracing::info!("camera closed");
+        }
+    }
+
+    fn step(&mut self) {
+        let Some(cam) = &self.camera else { return };
+        match cam.next_frame(FRAME_WAIT) {
+            Ok(frame) => self.on_frame(frame),
+            Err(CaptureError::Timeout { .. }) => {
+                let now = self.clock.now();
+                if now - self.last_frame > STALL_SECONDS {
+                    tracing::warn!("no camera frame for {STALL_SECONDS} s; reopening");
+                    self.close_camera();
+                    self.next_open = now + RETRY_FAST;
+                    self.set_status(BackendStatus::NoCamera(messages::CAMERA_STALLED.into()), now);
+                }
+            }
+            Err(e) => self.camera_failed(&e, "stream"),
+        }
+    }
+
+    fn on_frame(&mut self, frame: Frame) {
+        let now = self.clock.now();
+        // Shell time of capture: increasing, never in the future.
+        let mut t = self.clock.convert_capture(frame.timestamp).min(now);
+        if t <= self.last_t {
+            t = self.last_t + 1e-6;
+        }
+        self.last_t = t;
+        self.last_frame = now;
+        let face = if self.pipeline.needs_face(t) {
+            match &mut self.faces {
+                FaceSource::Ready(f) => f.find(&frame.image).unwrap_or_else(|e| {
+                    tracing::debug!("face detection failed: {e}");
+                    None
+                }),
+                FaceSource::Guess | FaceSource::Pending => {
+                    (!self.pipeline.is_tracking()).then(|| guess_face_box(frame.image.width, frame.image.height))
+                }
+            }
+        } else {
+            None
+        };
+        let mut ev = self.pipeline.process(&frame.image, face, t);
+        ev.record.sequence = frame.sequence;
+        if let Some(r) = &mut self.recorder {
+            r.record(&ev.record, &frame.image);
+        }
+        if let Some(cam) = &self.camera {
+            cam.recycle(frame.image);
+        }
+        let mut wake = false;
+        {
+            let mut o = lock(&self.outbox);
+            if let Some(e) = ev.estimate {
+                o.estimates.push_back(e);
+                while o.estimates.len() > MAX_QUEUED_ESTIMATES {
+                    o.estimates.pop_front();
+                }
+                wake = true;
+            }
+            if let Some(p) = ev.preview {
+                o.preview = Some(p);
+                wake = true;
+            }
+            if let Some(s) = self.debouncer.update(ev.status, t) {
+                o.status = s;
+                wake = true;
+            }
+        }
+        if wake {
+            self.waker.wake();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_names() {
+        assert_eq!(device_selector("default"), DeviceSelector::First);
+        assert_eq!(device_selector(" DEFAULT "), DeviceSelector::First);
+        assert_eq!(device_selector(""), DeviceSelector::First);
+        assert_eq!(device_selector("1"), DeviceSelector::Index(1));
+        assert_eq!(device_selector("Logitech"), DeviceSelector::NameContains("Logitech".into()));
+    }
+
+    #[test]
+    fn preference_centres_on_the_requested_mode() {
+        let p = capture_preference(&CameraConfig { device: "default".into(), width: 1280, height: 720, fps: 30 });
+        assert_eq!((p.min_width, p.min_height, p.max_width, p.max_height), (1280, 720, 1280, 720));
+        assert!(p.min_fps <= 29.97 && p.max_useful_fps == 30.0);
+        let r = camera_request(&CameraConfig { device: "2".into(), width: 640, height: 480, fps: 15 });
+        assert_eq!(r.device, DeviceSelector::Index(2));
+        assert_eq!(r.open_timeout, OPEN_TIMEOUT);
+    }
+
+    #[test]
+    fn guessed_face_is_centred_and_inside() {
+        let b = guess_face_box(1280, 720);
+        assert!((b.x + 0.5 * b.w - 640.0).abs() < 1e-3);
+        assert!(b.x > 0.0 && b.y > 0.0 && b.x + b.w < 1280.0 && b.y + b.h < 720.0);
+    }
+
+    /// The thread, the command protocol and the outbox, without a camera: `start` is never
+    /// called here (it would open the webcam), so this checks only the UI-side bookkeeping.
+    #[test]
+    fn ui_side_never_blocks_before_start() {
+        let mut b = CameraBackend::new(CameraSettings::from_config(&Config::default()));
+        b.begin_calibration();
+        b.begin_target(0, [0.5, 0.5]);
+        b.set_active(false);
+        let u = b.poll();
+        assert_eq!(u.status, BackendStatus::Starting);
+        assert!(u.estimates.is_empty() && u.calibration_result.is_none());
+        // A stale result (older run) is dropped; the current one is delivered once.
+        lock(&b.outbox).result = Some((0, Err("old".into())));
+        assert!(b.poll().calibration_result.is_none());
+        lock(&b.outbox).result = Some((1, Err("now".into())));
+        assert_eq!(b.poll().calibration_result, Some(Err("now".into())));
+        lock(&b.outbox).result = Some((1, Err("again".into())));
+        assert!(b.poll().calibration_result.is_none(), "delivered at most once per run");
+        b.shutdown();
+        b.shutdown();
+    }
+}

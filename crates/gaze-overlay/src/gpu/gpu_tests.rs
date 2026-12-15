@@ -128,7 +128,7 @@ fn hidden_window_surface_offers_premultiplied_alpha() {
     use crate::platform::monitor::RectI;
     use crate::platform::window::create_overlay_window;
     use super::renderer::{GpuOptions, Renderer};
-    let win = create_overlay_window(RectI { left: 0, top: 0, right: 64, bottom: 64 }).expect("window");
+    let win = create_overlay_window(RectI { left: 0, top: 0, right: 64, bottom: 64 }, true).expect("window");
     let r = Renderer::new(
         win.raw(),
         64,

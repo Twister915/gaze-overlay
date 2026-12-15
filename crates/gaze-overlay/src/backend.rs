@@ -19,20 +19,27 @@
 //! # Lifecycle
 //!
 //! 1. Constructed by [`crate::Integration::make_backend`] (before any window exists).
-//! 2. [`start`](GazeBackend::start) once, with the waker and the target monitor. Open the
-//!    camera here (asynchronously) and report [`BackendStatus::Starting`] until it delivers.
+//! 2. [`start`](GazeBackend::start) once, with the waker, the target monitor and the shell
+//!    clock. Open the camera here (asynchronously) and report [`BackendStatus::Starting`] until
+//!    it delivers.
 //! 3. [`poll`](GazeBackend::poll) repeatedly. [`set_target_monitor`](GazeBackend::set_target_monitor)
-//!    when the monitor geometry changes. Calibration calls as described below.
+//!    when the monitor geometry changes. [`set_active`](GazeBackend::set_active) whenever the
+//!    shell's need for gaze changes (release the camera while inactive). Calibration calls as
+//!    described below.
 //! 4. [`shutdown`](GazeBackend::shutdown) once at exit (also on the panic-unwind path via
 //!    `Drop` of the shell). Stop and join your threads; release the camera.
 //!
-//! # Coordinates
+//! # Coordinates and time
 //!
 //! [`GazeEstimate::pos`] is normalized to the *target monitor*: `(0,0)` top-left, `(1,1)`
 //! bottom-right, may fall slightly outside. `cov` is in normalized units² (x and y normalized by
-//! width and height respectively). `timestamp` is seconds on any monotonic clock of your choice;
-//! the shell only uses differences between consecutive estimates (to weight samples by the
-//! time they represent), so they must be increasing and in seconds.
+//! width and height respectively).
+//!
+//! `timestamp` is the time the frame was **captured**, in seconds on the [`ShellClock`] passed
+//! to `start` (the same clock the shell uses for rendering, decay and banners). The shell
+//! weights each sample by the gap to the previous one and ages the gaze ring from it, so
+//! timestamps must be increasing and must not lie in the future. A backend fed by
+//! `gaze-capture` converts with [`ShellClock::convert_capture`].
 //!
 //! # Calibration protocol (driven by the UI)
 //!
@@ -54,19 +61,95 @@
 //! `finish_calibration()` must not block: compute on your thread and deliver the result through
 //! [`BackendUpdate::calibration_result`] (then call `wake`). The shell shows "Computing…" until it
 //! arrives or `calibration.compute_timeout_seconds` passes.
+//!
+//! A backend may also deliver `Err(reason)` **early**, while targets are still being shown
+//! (e.g. the eyes were never found at the first target). The shell then stops the run, shows
+//! the reason and calls `cancel_calibration()`; no `finish_calibration()` follows.
+//!
+//! The shell only calls `begin_calibration()` while the status says
+//! [`can_calibrate`](BackendStatus::can_calibrate); it first makes the backend active and
+//! waits for the camera if necessary.
 
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use gaze_types::{FaceBox, GazeEstimate, GrayImage};
+
+/// The shell's monotonic clock: seconds since an origin `Instant` fixed when the shell started.
+///
+/// Every time the shell handles (frame times, banner ages, heat decay, [`GazeEstimate::timestamp`])
+/// is on this clock. Cheap to copy; give it to worker threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellClock {
+    origin: Instant,
+}
+
+impl Default for ShellClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShellClock {
+    /// A clock whose zero is now.
+    pub fn new() -> Self {
+        Self { origin: Instant::now() }
+    }
+
+    /// A clock whose zero is `origin`.
+    pub fn starting_at(origin: Instant) -> Self {
+        Self { origin }
+    }
+
+    /// The zero of this clock.
+    pub fn origin(&self) -> Instant {
+        self.origin
+    }
+
+    /// Seconds since the origin.
+    pub fn now(&self) -> f64 {
+        self.at(Instant::now())
+    }
+
+    /// `t` in seconds on this clock (negative before the origin).
+    pub fn at(&self, t: Instant) -> f64 {
+        match t.checked_duration_since(self.origin) {
+            Some(d) => d.as_secs_f64(),
+            None => -self.origin.duration_since(t).as_secs_f64(),
+        }
+    }
+
+    /// Seconds to subtract from a `gaze-capture` timestamp (seconds since
+    /// [`gaze_capture::clock_epoch`]) to put it on this clock.
+    pub fn capture_offset(&self) -> f64 {
+        gaze_capture::seconds_since_epoch(self.origin)
+    }
+
+    /// Converts a `gaze-capture` timestamp (e.g. `Frame::timestamp`, seconds since
+    /// [`gaze_capture::clock_epoch`]) to seconds on this clock.
+    pub fn convert_capture(&self, capture_seconds: f64) -> f64 {
+        capture_to_shell(capture_seconds, self.capture_offset())
+    }
+}
+
+/// Pure part of [`ShellClock::convert_capture`]: `capture - offset`, where `offset` is the shell
+/// origin expressed on the capture clock.
+pub fn capture_to_shell(capture_seconds: f64, offset: f64) -> f64 {
+    capture_seconds - offset
+}
 
 /// High-level tracking state, shown in banners and the tray tooltip.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackendStatus {
     /// Opening the camera / loading models.
     Starting,
-    /// No usable camera. The string says why (shown to the user).
+    /// Nothing needs gaze right now (heatmap hidden, no preview, not calibrating), so the camera
+    /// is off. The shell re-activates the backend on demand.
+    Paused,
+    /// No usable camera. The string is a short, complete sentence saying why and what to do
+    /// (shown to the user as is).
     NoCamera(String),
     /// Camera works but no face is visible.
     NoFace,
@@ -83,17 +166,24 @@ impl BackendStatus {
     pub fn describe(&self) -> String {
         match self {
             Self::Starting => "Starting camera…".to_string(),
-            Self::NoCamera(reason) => format!("Camera not found: {reason}"),
-            Self::NoFace => "No face detected".to_string(),
+            Self::Paused => "Paused (camera off)".to_string(),
+            Self::NoCamera(reason) => reason.clone(),
+            Self::NoFace => "No face in view".to_string(),
             Self::Tracking => "Tracking".to_string(),
             Self::NeedsCalibration => "Needs calibration".to_string(),
-            Self::Error(e) => format!("Error: {e}"),
+            Self::Error(e) => e.clone(),
         }
     }
 
     /// True when calibration can be attempted.
     pub fn can_calibrate(&self) -> bool {
         matches!(self, Self::NoFace | Self::Tracking | Self::NeedsCalibration)
+    }
+
+    /// True while the backend is (re)starting the camera, so a calibration request should wait
+    /// for it rather than be refused.
+    pub fn is_warming_up(&self) -> bool {
+        matches!(self, Self::Starting | Self::Paused)
     }
 }
 
@@ -158,6 +248,8 @@ pub struct PreviewFrame {
     pub image: GrayImage,
     /// Overlays in image pixel coordinates.
     pub markers: Vec<PreviewMarker>,
+    /// Optional one-line readout (tracking quality numbers) shown under the preview.
+    pub info: String,
 }
 
 /// Calibration quality grade.
@@ -313,11 +405,20 @@ pub trait GazeBackend: Send {
     /// Short name for logs (e.g. `"simulated"`, `"webcam"`).
     fn name(&self) -> &str;
 
-    /// Called once before the first poll. Keep the waker; start your threads.
-    fn start(&mut self, waker: UiWaker, monitor: TargetMonitor);
+    /// Called once before the first poll. Keep the waker and the clock; start your threads.
+    /// [`GazeEstimate::timestamp`] must be on `clock`.
+    fn start(&mut self, waker: UiWaker, monitor: TargetMonitor, clock: ShellClock);
 
     /// The overlay moved to another monitor or the resolution/DPI changed.
     fn set_target_monitor(&mut self, monitor: TargetMonitor);
+
+    /// Whether anything currently needs gaze (heatmap shown, calibration running or preview
+    /// on). While inactive a camera backend should release the camera (webcam light off) and
+    /// report [`BackendStatus::Paused`]; it reopens it when activated again. Backends start
+    /// active; the shell calls this right after `start` and on every change. Non-blocking.
+    fn set_active(&mut self, active: bool) {
+        let _ = active;
+    }
 
     /// Non-blocking: everything new since the previous call.
     fn poll(&mut self) -> BackendUpdate;
@@ -362,7 +463,7 @@ impl GazeBackend for UnavailableBackend {
     fn name(&self) -> &str {
         "unavailable"
     }
-    fn start(&mut self, _waker: UiWaker, _monitor: TargetMonitor) {}
+    fn start(&mut self, _waker: UiWaker, _monitor: TargetMonitor, _clock: ShellClock) {}
     fn set_target_monitor(&mut self, _monitor: TargetMonitor) {}
     fn poll(&mut self) -> BackendUpdate {
         let mut u = BackendUpdate::status(BackendStatus::NoCamera(self.reason.clone()));
@@ -434,6 +535,38 @@ mod tests {
         assert_eq!(CalibrationGrade::from_mean_error(0.07), CalibrationGrade::Fair);
         assert_eq!(CalibrationGrade::from_mean_error(0.2), CalibrationGrade::Poor);
         assert_eq!(CalibrationGrade::from_mean_error(f32::NAN), CalibrationGrade::Poor);
+    }
+
+    #[test]
+    fn capture_timestamps_convert_to_the_shell_clock() {
+        use std::time::Duration;
+        // Pure conversion.
+        assert_eq!(capture_to_shell(10.5, 2.0), 8.5);
+        assert_eq!(capture_to_shell(1.0, 3.0), -2.0);
+        // The same Instant expressed on both clocks agrees, whether the shell started before or
+        // after the capture crate's epoch was pinned.
+        let epoch = gaze_capture::clock_epoch();
+        for origin in [epoch + Duration::from_millis(1500), epoch.checked_sub(Duration::from_millis(700)).unwrap_or(epoch)] {
+            let clock = ShellClock::starting_at(origin);
+            for t in [origin, origin + Duration::from_millis(16), origin + Duration::from_secs(3600)] {
+                let via_capture = clock.convert_capture(gaze_capture::seconds_since_epoch(t));
+                assert!((via_capture - clock.at(t)).abs() < 1e-6, "{via_capture} vs {}", clock.at(t));
+            }
+        }
+        // A frame captured "now" is (about) the shell's now, never in its future by more than
+        // rounding.
+        let clock = ShellClock::new();
+        let shell_now = clock.now();
+        let frame = clock.convert_capture(gaze_capture::now_seconds());
+        assert!(frame >= shell_now - 1e-6 && frame - shell_now < 0.5, "{frame} vs {shell_now}");
+        assert!(clock.at(clock.origin()) == 0.0);
+    }
+
+    #[test]
+    fn status_text_is_the_reason_itself() {
+        assert_eq!(BackendStatus::NoCamera("Camera is in use by another app.".into()).describe(), "Camera is in use by another app.");
+        assert!(BackendStatus::Paused.is_warming_up() && BackendStatus::Starting.is_warming_up());
+        assert!(!BackendStatus::Paused.can_calibrate());
     }
 
     #[test]

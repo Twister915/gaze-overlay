@@ -198,14 +198,25 @@ pub const OVERLAY_EX_STYLE: u32 = WS_EX_NOREDIRECTIONBITMAP.0
     | WS_EX_TOOLWINDOW.0
     | WS_EX_TOPMOST.0;
 
+/// The click-through part of [`OVERLAY_EX_STYLE`].
+pub const CLICK_THROUGH_EX_STYLE: u32 = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+
+/// Extended styles for the overlay. `click_through = false` (`[overlay] click_through`, a
+/// diagnostic switch only) drops `WS_EX_LAYERED | WS_EX_TRANSPARENT`: the overlay then
+/// swallows mouse input on its monitor.
+pub fn overlay_ex_style(click_through: bool) -> u32 {
+    if click_through { OVERLAY_EX_STYLE } else { OVERLAY_EX_STYLE & !CLICK_THROUGH_EX_STYLE }
+}
+
 /// Creates the overlay window, **hidden**, covering `rect`.
-pub fn create_overlay_window(rect: RectI) -> windows::core::Result<OwnedWindow> {
+pub fn create_overlay_window(rect: RectI, click_through: bool) -> windows::core::Result<OwnedWindow> {
+    let ex_style = overlay_ex_style(click_through);
     let hinst = register_class()?;
     // SAFETY: registered class, static strings, no parent; the window is created without
     // WS_VISIBLE so nothing is shown (and nothing is activated) until we explicitly show it.
     let hwnd = unsafe {
         CreateWindowExW(
-            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(OVERLAY_EX_STYLE),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(ex_style),
             CLASS_NAME,
             w!("gaze-overlay"),
             WS_POPUP,
@@ -220,10 +231,12 @@ pub fn create_overlay_window(rect: RectI) -> windows::core::Result<OwnedWindow> 
         )
     }?;
     let win = OwnedWindow { hwnd };
-    // A layered window is invisible until its layered attributes are set. Constant alpha 255:
-    // per-pixel alpha comes from the composition swapchain.
-    // SAFETY: valid window handle owned by this thread.
-    unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }?;
+    if ex_style & WS_EX_LAYERED.0 != 0 {
+        // A layered window is invisible until its layered attributes are set. Constant alpha
+        // 255: per-pixel alpha comes from the composition swapchain.
+        // SAFETY: valid window handle owned by this thread, created with WS_EX_LAYERED.
+        unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }?;
+    }
     Ok(win)
 }
 
@@ -317,4 +330,20 @@ pub fn pump_messages() -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_through_switch_only_drops_layered_and_transparent() {
+        assert_eq!(overlay_ex_style(true), OVERLAY_EX_STYLE);
+        let off = overlay_ex_style(false);
+        assert_eq!(off & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0), 0);
+        assert_eq!(off | CLICK_THROUGH_EX_STYLE, OVERLAY_EX_STYLE);
+        for keep in [WS_EX_NOREDIRECTIONBITMAP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST] {
+            assert_ne!(off & keep.0, 0);
+        }
+    }
 }

@@ -5,7 +5,7 @@
 //! All positions are physical pixels of the overlay (origin top-left). Colours are straight
 //! (non-premultiplied) RGBA; the renderer premultiplies.
 
-use crate::backend::{CalibrationSummary, PreviewMarker};
+use crate::backend::{CalibrationGrade, CalibrationSummary, PreviewMarker};
 use crate::calibration::{CalibrationView, ease_in_out};
 
 /// Identifies a rasterized string (also the text-cache key).
@@ -169,6 +169,7 @@ pub fn banner_alpha(age: f64, duration: f64) -> f32 {
 #[derive(Debug, Clone, Default)]
 pub struct Banners {
     list: Vec<Banner>,
+    revision: u64,
 }
 
 impl Banners {
@@ -180,6 +181,7 @@ impl Banners {
         if let Some(k) = key {
             self.list.retain(|b| b.key != Some(k));
         }
+        self.revision += 1;
         self.list.push(Banner { text: text.into(), kind, created: now, duration, key });
         while self.list.len() > Self::MAX {
             self.list.remove(0);
@@ -188,12 +190,20 @@ impl Banners {
 
     /// Removes banners with this key.
     pub fn remove_key(&mut self, key: &'static str) {
+        let n = self.list.len();
         self.list.retain(|b| b.key != Some(key));
+        if self.list.len() != n {
+            self.revision += 1;
+        }
     }
 
     /// Drops expired banners.
     pub fn prune(&mut self, now: f64) {
+        let n = self.list.len();
         self.list.retain(|b| now - b.created < b.duration);
+        if self.list.len() != n {
+            self.revision += 1;
+        }
     }
 
     /// Live banners, oldest first.
@@ -204,6 +214,24 @@ impl Banners {
     /// True if none are live.
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// Changes whenever a banner is added or removed (so the app knows to redraw).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// True while any banner is fading in or out (needs per-frame redraws).
+    pub fn animating(&self, now: f64) -> bool {
+        self.list.iter().any(|b| {
+            // Same expression as `next_fade`, so waking at that deadline counts as fading.
+            now - b.created < BANNER_FADE_IN || now >= b.created + b.duration - BANNER_FADE_OUT
+        })
+    }
+
+    /// Earliest future time a steady banner starts fading out (wake up then), if any.
+    pub fn next_fade(&self, now: f64) -> Option<f64> {
+        self.list.iter().map(|b| b.created + b.duration - BANNER_FADE_OUT).filter(|&t| t > now).min_by(f64::total_cmp)
     }
 }
 
@@ -414,15 +442,19 @@ pub fn result_text(result: &Result<CalibrationSummary, String>, screen: [f32; 2]
             // Normalized units span width on x and height on y; quote pixels against the diagonal-ish
             // average of the two dimensions.
             let px = s.mean_error * 0.5 * (screen[0] + screen[1]);
-            let used = if s.points_used < s.points_total {
-                format!("\n{} of {} points usable", s.points_used, s.points_total)
-            } else {
-                String::new()
-            };
-            (
-                "Calibration complete".to_string(),
-                format!("Average error {pct:.1}% of the screen (about {px:.0} px)\nQuality: {}{used}", s.grade.label()),
-            )
+            let mut body = format!(
+                "Typical error: about {} of the screen ({pct:.1}%, about {px:.0} px).\n{}",
+                crate::messages::fraction_of_screen(s.mean_error),
+                crate::messages::grade_meaning(s.grade)
+            );
+            if s.points_used < s.points_total {
+                body.push_str(&format!("\n{} of {} dots usable.", s.points_used, s.points_total));
+            }
+            if matches!(s.grade, CalibrationGrade::Fair | CalibrationGrade::Poor) {
+                body.push_str("\nTo improve: ");
+                body.push_str(crate::messages::ADVICE);
+            }
+            (format!("Calibration: {}", s.grade.label()), body)
         }
         Err(e) => ("Calibration failed".to_string(), e.clone()),
     }
@@ -665,12 +697,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn banners_animate_only_while_fading() {
+        let mut b = Banners::default();
+        let r0 = b.revision();
+        assert!(!b.animating(0.0) && b.next_fade(0.0).is_none());
+        b.push("hi", BannerKind::Info, 10.0, 4.0, Some("k"));
+        assert_ne!(b.revision(), r0);
+        assert!(b.animating(10.1), "fading in");
+        assert!(!b.animating(10.0 + BANNER_FADE_IN + 0.01), "steady");
+        assert_eq!(b.next_fade(11.0), Some(14.0 - BANNER_FADE_OUT));
+        assert!(b.animating(14.0 - BANNER_FADE_OUT), "fading out");
+        assert_eq!(b.next_fade(13.5), None);
+        let r1 = b.revision();
+        b.prune(13.9);
+        assert_eq!(b.revision(), r1, "nothing expired");
+        b.prune(14.0);
+        assert!(b.is_empty() && b.revision() != r1);
+        let r2 = b.revision();
+        b.remove_key("k");
+        assert_eq!(b.revision(), r2);
+    }
+
+    #[test]
     fn result_card_text() {
         let ok = Ok(CalibrationSummary { mean_error: 0.025, grade: CalibrationGrade::Excellent, points_used: 12, points_total: 13 });
         let (title, body) = result_text(&ok, [1920.0, 1080.0]);
-        assert_eq!(title, "Calibration complete");
-        assert!(body.contains("2.5%") && body.contains("Excellent") && body.contains("12 of 13"), "{body}");
+        assert_eq!(title, "Calibration: Excellent");
+        assert!(body.contains("2.5%") && body.contains("about 1/40 of the screen") && body.contains("12 of 13"), "{body}");
         assert!(body.contains("about 38 px"), "{body}");
+        assert!(!body.contains("To improve"), "{body}");
+        let poor = Ok(CalibrationSummary { mean_error: 0.1, grade: CalibrationGrade::Poor, points_used: 13, points_total: 13 });
+        let (title, body) = result_text(&poor, [1920.0, 1080.0]);
+        assert_eq!(title, "Calibration: Poor");
+        assert!(body.contains("1/10") && body.contains("To improve") && body.contains("eye level") && !body.contains("dots usable"), "{body}");
         let err: Result<CalibrationSummary, String> = Err("no face".into());
         assert_eq!(result_text(&err, [1.0, 1.0]), ("Calibration failed".to_string(), "no face".to_string()));
         let mut s = state(&[]);

@@ -9,6 +9,10 @@
 //!
 //! * [`app`] — UI-thread loop: windows, renderer, backend, tray, hotkeys, calibration wiring.
 //! * [`backend`] — the [`GazeBackend`] seam and its data types.
+//! * [`camera_backend`] — the real backend: webcam + face detector + [`pipeline`] on a worker thread.
+//! * [`pipeline`] — pure frame-in/events-out tracking and calibration core (unit-tested).
+//! * [`saved`], [`status`], [`messages`], [`recorder`] — calibration file, status debouncing,
+//!   user-facing texts, session recording.
 //! * [`simulate`] — `--simulate` backend (mouse-driven).
 //! * [`calibration`] — pure calibration state machine and target layout.
 //! * [`heatmap`] — covariance → Gaussian splats, decay, density bound.
@@ -20,6 +24,7 @@
 pub mod app;
 pub mod backend;
 pub mod calibration;
+pub mod camera_backend;
 pub mod cli;
 pub mod colormap;
 pub mod config;
@@ -27,47 +32,46 @@ pub mod gpu;
 pub mod heatmap;
 pub mod hotkey;
 pub mod logging;
+pub mod messages;
+pub mod pipeline;
+#[cfg(test)]
+mod pipeline_tests;
 pub mod platform;
+pub mod recorder;
+pub mod saved;
 pub mod simulate;
+pub mod status;
 pub mod toml_lite;
 pub mod ui;
-
-// Not used by the shell yet: the integrator wires the real camera pipeline through
-// `Integration::make_backend` using these crates, then removes the placeholder lines.
-use gaze_capture as _;
-use gaze_core as _;
 
 use std::process::ExitCode;
 
 pub use backend::{
     BackendStatus, BackendUpdate, CalibrationGrade, CalibrationSummary, GazeBackend, MarkerColor, PreviewFrame, PreviewMarker,
-    TargetMonitor, UiWaker, UnavailableBackend,
+    ShellClock, TargetMonitor, UiWaker, UnavailableBackend,
 };
+pub use camera_backend::{CameraBackend, CameraSettings};
 pub use config::Config;
 pub use simulate::SimulatedBackend;
 
-/// How the shell obtains its gaze source and serves the camera CLI commands. Implemented by
-/// whoever integrates the camera pipeline; [`DefaultIntegration`] has only the simulator.
+/// How the shell obtains its gaze source and serves the camera CLI commands.
+/// [`DefaultIntegration`] is the real thing (webcam, or the simulator with `--simulate`);
+/// tests or experiments can supply their own.
 pub trait Integration {
     /// Creates the backend (called once, before any window exists). `simulate` is the
-    /// `--simulate` flag; `config` is the loaded config (`[camera]`, `[tracking]`,
-    /// `[simulate]` sections are for the backend).
+    /// `--simulate` flag; `config` is the loaded config (`[camera]`, `[tracking]`, `[debug]`,
+    /// `[simulate]` sections are for the backend; `--record` is already in `config.debug`).
     fn make_backend(&self, simulate: bool, config: &Config) -> Box<dyn GazeBackend>;
 
-    /// `--list-cameras`: human-readable camera names.
-    fn list_cameras(&self) -> Result<Vec<String>, String> {
-        Err("camera support is not integrated yet".to_string())
-    }
+    /// `--list-cameras`: human-readable camera names, in index order.
+    fn list_cameras(&self) -> Result<Vec<String>, String>;
 
-    /// `--camera-test`: run a diagnostic and print results to stdout.
-    fn camera_test(&self, _config: &Config) -> ExitCode {
-        eprintln!("camera support is not integrated yet");
-        ExitCode::FAILURE
-    }
+    /// `--camera-test`: run a diagnostic and print results to stdout. `save_frame`: also save
+    /// a frame as PGM there.
+    fn camera_test(&self, config: &Config, save_frame: Option<&std::path::Path>) -> ExitCode;
 }
 
-/// Integration with the simulator only; without `--simulate` the overlay runs with an
-/// [`UnavailableBackend`] that reports the missing camera pipeline.
+/// The product: webcam backend by default, the mouse simulator with `--simulate`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultIntegration;
 
@@ -76,7 +80,36 @@ impl Integration for DefaultIntegration {
         if simulate {
             Box::new(SimulatedBackend::new(config.simulate.clone()))
         } else {
-            Box::new(UnavailableBackend::new("camera pipeline not integrated yet - run with --simulate"))
+            Box::new(CameraBackend::new(CameraSettings::from_config(config)))
+        }
+    }
+
+    fn list_cameras(&self) -> Result<Vec<String>, String> {
+        let list = gaze_capture::list_cameras().map_err(|e| format!("cannot list cameras: {e}"))?;
+        Ok(list.into_iter().map(|d| d.name).collect())
+    }
+
+    fn camera_test(&self, config: &Config, save_frame: Option<&std::path::Path>) -> ExitCode {
+        let request = camera_backend::camera_request(&config.camera);
+        println!("Testing camera \"{}\" (preferred {}x{} at {} fps)…", config.camera.device, config.camera.width, config.camera.height, config.camera.fps);
+        let options = gaze_capture::DiagnosticsOptions {
+            request: gaze_capture::CameraRequest { open_timeout: std::time::Duration::from_secs(10), ..request },
+            save_frames: save_frame.map(std::path::Path::to_path_buf),
+            ..gaze_capture::DiagnosticsOptions::default()
+        };
+        match gaze_capture::capture_diagnostics(&options) {
+            Ok(report) => {
+                println!("{report}");
+                if let Some(p) = save_frame {
+                    println!("Saved a frame to {}", p.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let (status, _) = messages::camera_error_status(&e);
+                eprintln!("Camera test failed: {e}\n{}", status.describe());
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -132,7 +165,11 @@ pub fn run(integration: &dyn Integration) -> ExitCode {
     logging::install_panic_hook(platform::tray::emergency_remove);
     tracing::info!("gaze-overlay {} starting (simulate={})", env!("CARGO_PKG_VERSION"), cli.simulate);
 
-    let loaded = config::load_or_create(&config_path);
+    let mut loaded = config::load_or_create(&config_path);
+    if let Some(dir) = &cli.record {
+        tracing::info!("recording calibrations to {}", dir.display());
+        loaded.config.debug.record_dir = Some(dir.clone());
+    }
 
     match cli.command {
         cli::Command::ListCameras => {
@@ -153,7 +190,7 @@ pub fn run(integration: &dyn Integration) -> ExitCode {
                 }
             };
         }
-        cli::Command::CameraTest => return integration.camera_test(&loaded.config),
+        cli::Command::CameraTest => return integration.camera_test(&loaded.config, cli.save_frame.as_deref()),
         _ => {}
     }
 

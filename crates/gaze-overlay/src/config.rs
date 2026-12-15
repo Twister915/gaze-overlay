@@ -68,6 +68,9 @@ pub struct OverlayConfig {
     pub max_fps: u32,
     /// Hide the window entirely while nothing is drawn (lets the game keep independent flip).
     pub hide_when_idle: bool,
+    /// Clicks pass through the overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`). Only a diagnostic
+    /// switch for the first live run: with `false` the overlay swallows mouse clicks.
+    pub click_through: bool,
 }
 
 /// `[heatmap]`
@@ -136,11 +139,57 @@ pub struct CameraConfig {
     pub fps: u32,
 }
 
-/// `[tracking]` — parsed and exposed for the camera integrator.
+/// `[tracking]` — tuning knobs of the camera pipeline. None of the computer vision has met a
+/// real face yet, so the values most likely to need adjusting live here (see the generated
+/// config file for what each does).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackingConfig {
-    /// Temporal smoothing of the gaze estimate, 0 (none) ..= 1 (frozen).
+    /// Temporal smoothing of the gaze estimate, 0 (none) ..= 0.99 (very heavy).
     pub smoothing: f32,
+    /// Windows face detections per second while tracking (also run at once when tracking is lost).
+    pub face_detect_hz: f32,
+    /// Estimates with a confidence below this are not sent to the heatmap.
+    pub min_confidence: f32,
+    /// Multiplier on every estimate's covariance (variance units; 4 = blobs twice as wide).
+    pub covariance_scale: f32,
+    /// Run the tracking thread one notch below normal priority so the game always wins the CPU.
+    pub lower_priority: bool,
+    /// Head-anchor match (NCC) below which the anchor counts as lost.
+    pub anchor_lost_ncc: f32,
+    /// Head-anchor match at which the anchor counts as fully reliable.
+    pub anchor_good_ncc: f32,
+    /// Minimum iris-localisation quality for an eye to be used.
+    pub min_eye_quality: f32,
+    /// An eye whose openness drops below this fraction of its open baseline counts as closed.
+    pub blink_ratio: f32,
+    /// Frames averaged into the head reference at the first calibration dot.
+    pub reference_frames: u32,
+    /// Seconds an estimate is extrapolated through a blink or lost anchor.
+    pub max_coast_seconds: f32,
+    /// Eye line in the Windows face box, fraction of the box height from its top.
+    pub face_box_eye_y: f32,
+    /// Distance of each eye from the face-box centre, fraction of the box width.
+    pub face_box_eye_dx: f32,
+    /// Calibration samples below this tracking confidence are discarded.
+    pub calibration_min_confidence: f32,
+    /// A calibration whose held-out mean error (fraction of the screen) exceeds this is rejected.
+    pub calibration_max_error: f32,
+    /// Calibration dots that must yield usable data.
+    pub calibration_min_points: u32,
+}
+
+/// `[debug]` — offline-diagnosis recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DebugConfig {
+    /// Record every calibration (and the following `record_seconds_after`) into this folder.
+    /// `None` = off. `--record <DIR>` sets it from the command line.
+    pub record_dir: Option<PathBuf>,
+    /// Save every Nth camera frame as a PGM image while recording.
+    pub record_frame_every: u32,
+    /// Stop saving (images first, then the CSV) once the folder holds this many megabytes.
+    pub record_max_mb: u32,
+    /// Seconds to keep recording after a calibration ends.
+    pub record_seconds_after: f32,
 }
 
 /// `[simulate]` — the `--simulate` backend.
@@ -173,10 +222,15 @@ pub struct Config {
     pub tracking: TrackingConfig,
     /// `[simulate]`
     pub simulate: SimulateConfig,
+    /// `[debug]`
+    pub debug: DebugConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        // Tracking defaults come from gaze-core so the two never drift apart.
+        let tc = gaze_core::TrackerConfig::default();
+        let cc = gaze_core::CalibrationConfig::default();
         Self {
             overlay: OverlayConfig {
                 monitor: MonitorSelect::Primary,
@@ -186,6 +240,7 @@ impl Default for Config {
                 power_preference: PowerPreferenceSetting::Auto,
                 max_fps: 60,
                 hide_when_idle: true,
+                click_through: true,
             },
             heatmap: HeatmapConfig {
                 decay_seconds: 2.5,
@@ -214,17 +269,37 @@ impl Default for Config {
             },
             camera: CameraConfig {
                 device: "default".to_string(),
-                width: 640,
-                height: 480,
+                // 720p: the whole screen is only a few pixels of iris travel, so resolution
+                // matters (gaze-core measures ~5 px at 480p vs ~8 px at 720p).
+                width: 1280,
+                height: 720,
                 fps: 30,
             },
-            tracking: TrackingConfig { smoothing: 0.5 },
+            tracking: TrackingConfig {
+                smoothing: 0.5,
+                face_detect_hz: 6.0,
+                min_confidence: 0.15,
+                covariance_scale: 1.0,
+                lower_priority: true,
+                anchor_lost_ncc: tc.lost_ncc,
+                anchor_good_ncc: tc.good_ncc,
+                min_eye_quality: tc.min_eye_quality,
+                blink_ratio: tc.blink_ratio,
+                reference_frames: tc.reference_frames,
+                max_coast_seconds: tc.max_coast_seconds,
+                face_box_eye_y: tc.face_box.eye_y,
+                face_box_eye_dx: tc.face_box.eye_dx,
+                calibration_min_confidence: cc.min_confidence,
+                calibration_max_error: cc.max_mean_error,
+                calibration_min_points: cc.min_targets as u32,
+            },
             simulate: SimulateConfig {
                 noise: 0.012,
                 sigma: 0.04,
                 rate_hz: 30.0,
                 calibration_error: 0.03,
             },
+            debug: DebugConfig { record_dir: None, record_frame_every: 10, record_max_mb: 500, record_seconds_after: 30.0 },
         }
     }
 }
@@ -306,7 +381,7 @@ pub fn parse_config(text: &str) -> Result<(Config, Vec<String>), String> {
     Ok((config, warnings))
 }
 
-const SECTIONS: [&str; 7] = ["overlay", "heatmap", "calibration", "hotkeys", "camera", "tracking", "simulate"];
+const SECTIONS: [&str; 8] = ["overlay", "heatmap", "calibration", "hotkeys", "camera", "tracking", "simulate", "debug"];
 
 fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
     let d = Config::default();
@@ -340,6 +415,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
         }),
         max_fps: s.u32("max_fps", d.overlay.max_fps, 10, 240),
         hide_when_idle: s.bool("hide_when_idle", d.overlay.hide_when_idle),
+        click_through: s.bool("click_through", d.overlay.click_through),
     };
     s.finish();
 
@@ -418,7 +494,34 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
     s.finish();
 
     let mut s = Section::new(root, "tracking", warnings);
-    let tracking = TrackingConfig { smoothing: s.f32("smoothing", d.tracking.smoothing, 0.0, 0.99) };
+    let t = &d.tracking;
+    let mut tracking = TrackingConfig {
+        smoothing: s.f32("smoothing", t.smoothing, 0.0, 0.99),
+        face_detect_hz: s.f32("face_detect_hz", t.face_detect_hz, 0.5, 30.0),
+        min_confidence: s.f32("min_confidence", t.min_confidence, 0.0, 1.0),
+        covariance_scale: s.f32("covariance_scale", t.covariance_scale, 0.1, 25.0),
+        lower_priority: s.bool("lower_priority", t.lower_priority),
+        anchor_lost_ncc: s.f32("anchor_lost_ncc", t.anchor_lost_ncc, 0.2, 0.95),
+        anchor_good_ncc: s.f32("anchor_good_ncc", t.anchor_good_ncc, 0.25, 0.99),
+        min_eye_quality: s.f32("min_eye_quality", t.min_eye_quality, 0.0, 1.0),
+        blink_ratio: s.f32("blink_ratio", t.blink_ratio, 0.1, 0.95),
+        reference_frames: s.u32("reference_frames", t.reference_frames, 3, 60),
+        max_coast_seconds: s.f32("max_coast_seconds", t.max_coast_seconds, 0.0, 3.0),
+        face_box_eye_y: s.f32("face_box_eye_y", t.face_box_eye_y, 0.15, 0.65),
+        face_box_eye_dx: s.f32("face_box_eye_dx", t.face_box_eye_dx, 0.1, 0.4),
+        calibration_min_confidence: s.f32("calibration_min_confidence", t.calibration_min_confidence, 0.0, 1.0),
+        calibration_max_error: s.f32("calibration_max_error", t.calibration_max_error, 0.02, 1.0),
+        calibration_min_points: s.u32("calibration_min_points", t.calibration_min_points, 3, 13),
+    };
+    if tracking.anchor_good_ncc <= tracking.anchor_lost_ncc {
+        s.warn(format!(
+            "tracking.anchor_good_ncc ({}) must be above tracking.anchor_lost_ncc ({}); using {}",
+            tracking.anchor_good_ncc,
+            tracking.anchor_lost_ncc,
+            (tracking.anchor_lost_ncc + 0.05).min(0.99)
+        ));
+        tracking.anchor_good_ncc = (tracking.anchor_lost_ncc + 0.05).min(0.99);
+    }
     s.finish();
 
     let mut s = Section::new(root, "simulate", warnings);
@@ -430,7 +533,20 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
     };
     s.finish();
 
-    Config { overlay, heatmap, calibration, hotkeys, camera, tracking, simulate }
+    let mut s = Section::new(root, "debug", warnings);
+    let debug = DebugConfig {
+        record_dir: s.parse("record_dir", d.debug.record_dir.clone(), |v| match v {
+            Value::String(p) if p.trim().is_empty() => Ok(None),
+            Value::String(p) => Ok(Some(PathBuf::from(p.trim()))),
+            other => Err(format!("expected a folder path string (\"\" = off), found {}", other.type_str())),
+        }),
+        record_frame_every: s.u32("record_frame_every", d.debug.record_frame_every, 1, 10_000),
+        record_max_mb: s.u32("record_max_mb", d.debug.record_max_mb, 10, 1_000_000),
+        record_seconds_after: s.f32("record_seconds_after", d.debug.record_seconds_after, 0.0, 3600.0),
+    };
+    s.finish();
+
+    Config { overlay, heatmap, calibration, hotkeys, camera, tracking, simulate, debug }
 }
 
 fn parse_monitor(v: &Value) -> Result<MonitorSelect, String> {
@@ -576,6 +692,8 @@ pub fn default_config_text() -> String {
     let k = &d.hotkeys;
     let cam = &d.camera;
     let sim = &d.simulate;
+    let t = &d.tracking;
+    let dbg = &d.debug;
     let colormaps: Vec<_> = ColormapKind::ALL.iter().map(|k| k.name()).collect();
     let _ = write!(
         s,
@@ -598,6 +716,10 @@ power_preference = "{power}"
 max_fps = {max_fps}
 # Hide the window completely while there is nothing to draw.
 hide_when_idle = {hide}
+# DIAGNOSTIC ONLY. true = mouse clicks pass through the overlay to the game. Set false only to
+# check whether click-through is what hides the overlay on your system; while false the
+# overlay swallows every click on its monitor.
+click_through = {click_through}
 
 [heatmap]
 # Seconds for the heat to fade to ~37% (exponential time constant).
@@ -642,15 +764,55 @@ toggle_preview = "{hk_prev}"
 quit = "{hk_quit}"
 
 [camera]
-# "default", a device index ("0", "1", ...) or part of the camera's name.
+# "default" (first camera), an index from `gaze-overlay --list-cameras` ("0", "1", ...) or
+# part of the camera's name, e.g. "Logitech".
 device = "{device}"
+# Preferred capture size and rate; the closest mode the camera offers is used. More pixels =
+# better accuracy but more CPU. 1280x720 at 30 is a good balance.
 width = {width}
 height = {height}
 fps = {fps}
 
+# Tuning for the eye tracker. The defaults have only been tested on synthetic faces, so the
+# first real session may need adjusting here. Record a session ([debug] below) before guessing.
 [tracking]
-# Temporal smoothing of the gaze estimate: 0.0 = none, 0.99 = very heavy.
+# Smoothing of the gaze point: 0.0 = jittery but fast, 0.99 = very smooth but laggy.
 smoothing = {smoothing}
+# Windows face detections per second while tracking (it also runs at once when tracking is
+# lost). Higher = faster recovery, more CPU.
+face_detect_hz = {face_hz}
+# Estimates less confident than this (0.0 - 1.0) are not drawn. Raise it if stray blobs
+# appear when you look away or blink.
+min_confidence = {min_conf}
+# Multiplies the uncertainty of every estimate: 4.0 = blobs twice as wide, 0.25 = half.
+covariance_scale = {cov_scale}
+# Run tracking below normal thread priority so the game always gets the CPU first.
+lower_priority = {lower_prio}
+# Head anchor (skin between the eyes) match quality, 0 - 1: below anchor_lost_ncc tracking is
+# lost; at anchor_good_ncc it is fully trusted. Lower both a little if tracking keeps dropping
+# in poor light.
+anchor_lost_ncc = {lost_ncc}
+anchor_good_ncc = {good_ncc}
+# Minimum iris-detection quality (0 - 1) for an eye to be used. Lower it if eyes are rarely
+# found (small face in the image, glasses); raise it if the gaze point is very noisy.
+min_eye_quality = {eye_q}
+# An eye counts as closed below this fraction of its normal openness.
+blink_ratio = {blink}
+# Camera frames averaged at the first calibration dot to learn your head's reference.
+reference_frames = {ref_frames}
+# Seconds the gaze point is held through a blink or a lost frame.
+max_coast_seconds = {coast}
+# Where the eyes sit inside the box Windows' face detector draws, used to find them: eye line
+# as a fraction of the box height from the top, and each eye's distance from the box centre as
+# a fraction of the box width. Check with the camera preview (Ctrl+Alt+P by default).
+face_box_eye_y = {eye_y}
+face_box_eye_dx = {eye_dx}
+# Calibration: samples below this tracking confidence are discarded...
+calibration_min_confidence = {cal_conf}
+# ...a calibration worse than this mean error (fraction of the screen) is rejected...
+calibration_max_error = {cal_err_max}
+# ...and at least this many dots must give usable data.
+calibration_min_points = {cal_points}
 
 [simulate]
 # Settings for `gaze-overlay --simulate` (gaze follows the mouse cursor).
@@ -662,6 +824,17 @@ sigma = {sigma}
 rate_hz = {rate}
 # Mean error the fake calibration reports, in normalized screen units.
 calibration_error = {cal_err}
+
+[debug]
+# Record each calibration and the following record_seconds_after seconds for offline
+# diagnosis: a CSV of per-frame tracking data plus every Nth camera frame as a PGM image.
+# "" = off. Use single quotes for Windows paths, e.g. record_dir = 'C:\gaze-recordings'.
+# `gaze-overlay --record <DIR>` does the same for one run.
+record_dir = "{record_dir}"
+record_frame_every = {rec_every}
+# Stop writing once the folder holds this many megabytes (images stop first).
+record_max_mb = {rec_mb}
+record_seconds_after = {rec_after}
 "#,
         opacity = fmt_f32(o.opacity),
         colormaps = colormaps.join(", "),
@@ -670,6 +843,7 @@ calibration_error = {cal_err}
         power = o.power_preference.name(),
         max_fps = o.max_fps,
         hide = o.hide_when_idle,
+        click_through = o.click_through,
         decay = fmt_f32(h.decay_seconds),
         min_sigma = fmt_f32(h.min_sigma),
         max_sigma = fmt_f32(h.max_sigma),
@@ -693,11 +867,30 @@ calibration_error = {cal_err}
         width = cam.width,
         height = cam.height,
         fps = cam.fps,
-        smoothing = fmt_f32(d.tracking.smoothing),
+        smoothing = fmt_f32(t.smoothing),
+        face_hz = fmt_f32(t.face_detect_hz),
+        min_conf = fmt_f32(t.min_confidence),
+        cov_scale = fmt_f32(t.covariance_scale),
+        lower_prio = t.lower_priority,
+        lost_ncc = fmt_f32(t.anchor_lost_ncc),
+        good_ncc = fmt_f32(t.anchor_good_ncc),
+        eye_q = fmt_f32(t.min_eye_quality),
+        blink = fmt_f32(t.blink_ratio),
+        ref_frames = t.reference_frames,
+        coast = fmt_f32(t.max_coast_seconds),
+        eye_y = fmt_f32(t.face_box_eye_y),
+        eye_dx = fmt_f32(t.face_box_eye_dx),
+        cal_conf = fmt_f32(t.calibration_min_confidence),
+        cal_err_max = fmt_f32(t.calibration_max_error),
+        cal_points = t.calibration_min_points,
         noise = fmt_f32(sim.noise),
         sigma = fmt_f32(sim.sigma),
         rate = fmt_f32(sim.rate_hz),
         cal_err = fmt_f32(sim.calibration_error),
+        record_dir = dbg.record_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default().replace('\\', "\\\\"),
+        rec_every = dbg.record_frame_every,
+        rec_mb = dbg.record_max_mb,
+        rec_after = fmt_f32(dbg.record_seconds_after),
     );
     s
 }
@@ -720,18 +913,109 @@ mod tests {
         // the root and each section have exactly the expected number of keys.
         let table: Table = default_config_text().parse().unwrap();
         let expected = [
-            ("overlay", 7),
+            ("overlay", 8),
             ("heatmap", 7),
             ("calibration", 8),
             ("hotkeys", 4),
             ("camera", 4),
-            ("tracking", 1),
+            ("tracking", 16),
             ("simulate", 4),
+            ("debug", 4),
         ];
         assert_eq!(table.len(), expected.len());
         for (section, n) in expected {
             assert_eq!(table.get(section).and_then(Value::as_table).unwrap().len(), n, "[{section}]");
         }
+    }
+
+    #[test]
+    fn tracking_defaults_follow_gaze_core() {
+        let d = Config::default();
+        let tc = gaze_core::TrackerConfig::default();
+        let cc = gaze_core::CalibrationConfig::default();
+        assert_eq!(d.tracking.anchor_lost_ncc, tc.lost_ncc);
+        assert_eq!(d.tracking.reference_frames, tc.reference_frames);
+        assert_eq!(d.tracking.face_box_eye_y, tc.face_box.eye_y);
+        assert_eq!(d.tracking.calibration_max_error, cc.max_mean_error);
+        assert_eq!(d.tracking.calibration_min_points as usize, cc.min_targets);
+        assert!(d.overlay.click_through);
+        assert_eq!(d.debug.record_dir, None);
+    }
+
+    #[test]
+    fn new_tracking_overlay_and_debug_keys_are_read() {
+        let (cfg, w) = parse_config(
+            r#"
+            [overlay]
+            click_through = false
+            [tracking]
+            smoothing = 0.7
+            face_detect_hz = 10
+            min_confidence = 0.3
+            covariance_scale = 2.5
+            lower_priority = false
+            anchor_lost_ncc = 0.5
+            anchor_good_ncc = 0.8
+            min_eye_quality = 0.2
+            blink_ratio = 0.5
+            reference_frames = 20
+            max_coast_seconds = 0.3
+            face_box_eye_y = 0.4
+            face_box_eye_dx = 0.22
+            calibration_min_confidence = 0.25
+            calibration_max_error = 0.15
+            calibration_min_points = 5
+            [debug]
+            record_dir = 'C:\gaze rec'
+            record_frame_every = 5
+            record_max_mb = 50
+            record_seconds_after = 10
+            "#,
+        )
+        .unwrap();
+        assert!(w.is_empty(), "{w:#?}");
+        assert!(!cfg.overlay.click_through);
+        let t = &cfg.tracking;
+        assert_eq!((t.smoothing, t.face_detect_hz, t.min_confidence, t.covariance_scale), (0.7, 10.0, 0.3, 2.5));
+        assert!(!t.lower_priority);
+        assert_eq!((t.anchor_lost_ncc, t.anchor_good_ncc, t.min_eye_quality, t.blink_ratio), (0.5, 0.8, 0.2, 0.5));
+        assert_eq!((t.reference_frames, t.max_coast_seconds), (20, 0.3));
+        assert_eq!((t.face_box_eye_y, t.face_box_eye_dx), (0.4, 0.22));
+        assert_eq!((t.calibration_min_confidence, t.calibration_max_error, t.calibration_min_points), (0.25, 0.15, 5));
+        assert_eq!(cfg.debug.record_dir, Some(PathBuf::from("C:\\gaze rec")));
+        assert_eq!((cfg.debug.record_frame_every, cfg.debug.record_max_mb, cfg.debug.record_seconds_after), (5, 50, 10.0));
+        // Empty record_dir means off.
+        let (cfg, w) = parse_config("[debug]\nrecord_dir = \"\"").unwrap();
+        assert!(w.is_empty() && cfg.debug.record_dir.is_none());
+    }
+
+    #[test]
+    fn bad_tracking_values_warn_and_fall_back() {
+        let (cfg, w) = parse_config(
+            "[tracking]\nanchor_lost_ncc = 0.9\nanchor_good_ncc = 0.6\ncovariance_scale = 0\nreference_frames = \"many\"\n[debug]\nrecord_dir = 3",
+        )
+        .unwrap();
+        let d = Config::default();
+        assert_eq!(cfg.tracking.anchor_lost_ncc, 0.9);
+        assert!((cfg.tracking.anchor_good_ncc - 0.95).abs() < 1e-6);
+        assert_eq!(cfg.tracking.covariance_scale, 0.1);
+        assert_eq!(cfg.tracking.reference_frames, d.tracking.reference_frames);
+        assert_eq!(cfg.debug.record_dir, None);
+        assert_eq!(w.len(), 4, "{w:#?}");
+        for key in ["tracking.anchor_good_ncc", "tracking.covariance_scale", "tracking.reference_frames", "debug.record_dir"] {
+            assert!(w.iter().any(|m| m.starts_with(key)), "missing warning for {key}: {w:#?}");
+        }
+    }
+
+    #[test]
+    fn default_text_round_trips_with_a_record_dir() {
+        // A Windows path written into the generated text must survive TOML escaping.
+        let mut d = Config::default();
+        d.debug.record_dir = Some(PathBuf::from("C:\\Users\\me\\rec"));
+        let text = default_config_text().replace("record_dir = \"\"", "record_dir = \"C:\\\\Users\\\\me\\\\rec\"");
+        let (cfg, w) = parse_config(&text).unwrap();
+        assert!(w.is_empty(), "{w:#?}");
+        assert_eq!(cfg.debug.record_dir, d.debug.record_dir);
     }
 
     #[test]

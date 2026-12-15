@@ -22,11 +22,11 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gaze_types::GazeEstimate;
 
-use crate::backend::{BackendStatus, BackendUpdate, GazeBackend, PreviewMarker, UiWaker};
+use crate::backend::{BackendStatus, BackendUpdate, GazeBackend, PreviewMarker, ShellClock, UiWaker};
 use crate::calibration::{CalibrationAction, CalibrationFlow, CalibrationTimings, Phase, calibration_targets};
 use crate::config::{Config, LoadedConfig};
 use crate::gpu::renderer::{FrameStatus, GpuError, GpuOptions, Renderer};
@@ -53,6 +53,37 @@ pub const BANNER_WARN: f64 = 7.0;
 pub const BANNER_ERROR: f64 = 9.0;
 /// Most splats kept between frames.
 pub const MAX_PENDING_SPLATS: usize = 128;
+/// How long a calibration request waits for the camera to start before giving up.
+pub const CALIBRATION_WAIT: f64 = 15.0;
+
+/// What the idle path does after presenting a transparent frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleClear {
+    /// Keep trying to present the clear frame.
+    pub dirty: bool,
+    /// Old content may still be on screen.
+    pub content_shown: bool,
+    /// Hide the window now.
+    pub hide: bool,
+    /// Show the window now (`hide_when_idle = false`, first presented frame).
+    pub show: bool,
+    /// Wake again at the frame rate to retry.
+    pub retry: bool,
+}
+
+/// Outcome of an idle `present_clear` (not `Lost`, which is a GPU failure). Only a presented
+/// frame proves the old content is gone; otherwise keep retrying, but still hide the window
+/// when idle hiding is on (that removes the stale content from view).
+pub fn idle_clear(status: FrameStatus, hide_when_idle: bool, visible: bool, content_shown: bool) -> IdleClear {
+    let presented = status == FrameStatus::Presented;
+    IdleClear {
+        dirty: !presented,
+        content_shown: content_shown && !presented,
+        hide: hide_when_idle && visible,
+        show: presented && !hide_when_idle && !visible,
+        retry: !presented && !hide_when_idle,
+    }
+}
 
 /// Time until the earliest of `next_frame` and `deadlines`, or `None` (wait for messages
 /// only). Never negative.
@@ -66,6 +97,26 @@ pub fn compute_timeout(now: f64, next_frame: Option<f64>, deadlines: &[Option<f6
 /// Retry delay after the `n`-th consecutive GPU failure (0-based).
 pub fn gpu_backoff(n: u32) -> f64 {
     (0.5 * f64::from(2u32.saturating_pow(n.min(6)))).min(30.0)
+}
+
+/// Tray tooltip text (kept under the 127-character tooltip limit).
+pub fn tooltip_text(simulate: bool, status: &BackendStatus, heat: bool, calibrating: bool, gpu_dead: bool, gpu_recovering: bool) -> String {
+    let state = if gpu_dead {
+        "Graphics unavailable - restart the app".to_string()
+    } else if gpu_recovering {
+        "Graphics recovering…".to_string()
+    } else if calibrating {
+        "Calibrating".to_string()
+    } else {
+        status.describe()
+    };
+    let heat = if heat { "heatmap on" } else { "heatmap off" };
+    let mode = if simulate { " (simulated)" } else { "" };
+    let mut s = format!("gaze-overlay{mode}: {state} | {heat}");
+    if s.chars().count() > 127 {
+        s = s.chars().take(126).collect::<String>() + "…";
+    }
+    s
 }
 
 /// Startup inputs gathered by [`crate::run`].
@@ -91,7 +142,7 @@ pub struct App {
     cfg: Config,
     config_path: PathBuf,
     simulate: bool,
-    clock: Instant,
+    clock: ShellClock,
 
     backend: Box<dyn GazeBackend>,
     waker: UiWaker,
@@ -99,7 +150,18 @@ pub struct App {
     gpu: Option<Gpu>,
     gpu_failures: u32,
     gpu_retry_at: Option<f64>,
+    /// Set when the renderer cannot be recreated at all (permanent error): no more retries.
+    gpu_dead: Option<String>,
     monitor: MonitorInfo,
+    backend_shut_down: bool,
+    /// Last value sent to `backend.set_active`.
+    active_sent: Option<bool>,
+    /// A calibration was requested while the camera was starting: when it was asked for.
+    pending_calibration: Option<f64>,
+    /// `banners.revision()` at the last render.
+    banner_rev_drawn: u64,
+    /// The "not calibrated" hint was shown once this session.
+    calibration_hint_shown: bool,
 
     tray: Option<TrayIcon>,
     hotkeys: HotkeyRegistry,
@@ -120,6 +182,7 @@ pub struct App {
     last_heat_update: Option<f64>,
     last_gaze: Option<(GazeEstimate, f64)>,
     preview_markers: Vec<PreviewMarker>,
+    preview_info: String,
 
     visible: bool,
     /// The last presented frame had content (so an idle transition must present a clear one).
@@ -137,7 +200,7 @@ impl App {
     pub fn new(info: StartupInfo, backend: Box<dyn GazeBackend>) -> Result<Self, String> {
         let StartupInfo { loaded, simulate, console: has_console, log_path } = info;
         let cfg = loaded.config.clone();
-        let clock = Instant::now();
+        let clock = ShellClock::new();
 
         let monitors = monitor::enumerate_monitors();
         let (idx, mon_warning) = monitor::select_monitor(&monitors, cfg.overlay.monitor).ok_or("no monitors found")?;
@@ -174,7 +237,13 @@ impl App {
             gpu: None,
             gpu_failures: 0,
             gpu_retry_at: None,
+            gpu_dead: None,
             monitor,
+            backend_shut_down: false,
+            active_sent: None,
+            pending_calibration: None,
+            banner_rev_drawn: u64::MAX,
+            calibration_hint_shown: false,
             tray: None,
             hotkeys: HotkeyRegistry::new(control.hwnd()),
             timer,
@@ -192,6 +261,7 @@ impl App {
             last_heat_update: None,
             last_gaze: None,
             preview_markers: Vec::new(),
+            preview_info: String::new(),
             visible: false,
             content_shown: false,
             dirty: true,
@@ -241,12 +311,13 @@ impl App {
         let target = app.monitor.target();
         let waker = app.waker.clone();
         tracing::info!("starting gaze backend: {}", app.backend.name());
-        app.backend.start(waker, target);
+        app.backend.start(waker, target, app.clock);
+        app.sync_active();
         Ok(app)
     }
 
     fn now(&self) -> f64 {
-        self.clock.elapsed().as_secs_f64()
+        self.clock.now()
     }
 
     fn gpu_options(&self) -> GpuOptions {
@@ -263,7 +334,7 @@ impl App {
     /// before the window can ever be shown.
     fn create_gpu(&mut self) -> Result<(), GpuError> {
         let rect = self.monitor.rect;
-        let window = window::create_overlay_window(rect).map_err(|e| GpuError::Surface(format!("overlay window: {e}")))?;
+        let window = window::create_overlay_window(rect, self.cfg.overlay.click_through).map_err(|e| GpuError::Surface(format!("overlay window: {e}")))?;
         let mut renderer = Renderer::new(window.raw(), rect.width(), rect.height(), self.gpu_options())?;
         let presented = match renderer.present_clear() {
             FrameStatus::Presented => true,
@@ -312,6 +383,12 @@ impl App {
                 tracing::info!("renderer recovered");
                 self.gpu_failures = 0;
                 self.banners.push("Graphics reset - overlay restored", BannerKind::Info, now, BANNER_INFO, Some("gpu"));
+            }
+            Err(e) if e.is_permanent() => {
+                // E.g. no adapter or no transparent surface format any more: retrying cannot help.
+                tracing::error!("renderer recreation failed permanently: {e}; the overlay stays off until restarted");
+                self.gpu_dead = Some(e.to_string());
+                self.pending.clear();
             }
             Err(e) => {
                 tracing::error!("renderer recreation failed: {e}");
@@ -364,14 +441,24 @@ impl App {
     }
 
     fn tooltip(&self) -> String {
-        let state = if self.gpu.is_none() && self.gpu_retry_at.is_some() {
-            "graphics recovering".to_string()
-        } else {
-            self.status.describe()
-        };
-        let heat = if self.heat_enabled { "heatmap on" } else { "heatmap off" };
-        let mode = if self.simulate { " [simulated]" } else { "" };
-        format!("gaze-overlay{mode} - {state}, {heat}")
+        tooltip_text(
+            self.simulate,
+            &self.status,
+            self.heat_enabled,
+            self.calibration.is_some(),
+            self.gpu_dead.is_some(),
+            self.gpu.is_none() && self.gpu_retry_at.is_some(),
+        )
+    }
+
+    /// Tells the backend whether anything needs gaze (heatmap, calibration, preview), so it
+    /// can turn the camera off otherwise.
+    fn sync_active(&mut self) {
+        let active = self.heat_enabled || self.preview_enabled || self.calibration.is_some() || self.pending_calibration.is_some();
+        if self.active_sent != Some(active) {
+            self.active_sent = Some(active);
+            self.backend.set_active(active);
+        }
     }
 
     fn update_tooltip(&mut self) {
@@ -493,8 +580,9 @@ impl App {
             g.renderer.clear_heat();
         }
         let now = self.now();
-        let text = if self.heat_enabled { "Heatmap on" } else { "Heatmap off" };
+        let text = if self.heat_enabled { "Heatmap on" } else { "Heatmap off (camera off)" };
         self.banners.push(text, BannerKind::Info, now, 1.5, Some("toggle"));
+        self.sync_active();
         self.update_tooltip();
         self.dirty = true;
     }
@@ -504,16 +592,24 @@ impl App {
         self.backend.set_preview_enabled(self.preview_enabled);
         if !self.preview_enabled {
             self.preview_markers.clear();
+            self.preview_info.clear();
             if let Some(g) = &mut self.gpu {
                 g.renderer.clear_preview();
             }
         }
+        self.sync_active();
         self.dirty = true;
     }
 
     fn toggle_calibration(&mut self) {
         if self.calibration.is_some() {
             self.cancel_calibration();
+        } else if self.pending_calibration.is_some() {
+            self.pending_calibration = None;
+            let now = self.now();
+            self.banners.push("Calibration cancelled", BannerKind::Info, now, 2.0, Some("calibration"));
+            self.sync_active();
+            self.dirty = true;
         } else {
             self.start_calibration();
         }
@@ -521,11 +617,20 @@ impl App {
 
     fn start_calibration(&mut self) {
         let now = self.now();
-        if !self.status.can_calibrate() {
-            self.banners.push(format!("Can't calibrate now: {}", self.status.describe()), BannerKind::Warning, now, BANNER_WARN, Some("calibration"));
+        if self.status.is_warming_up() {
+            // The camera is off (paused) or still opening: turn it on and start once it runs.
+            self.pending_calibration = Some(now);
+            self.sync_active();
+            self.banners.push("Starting the camera for calibration…", BannerKind::Info, now, CALIBRATION_WAIT, Some("calibration"));
             self.dirty = true;
             return;
         }
+        if !self.status.can_calibrate() {
+            self.banners.push(format!("Can't calibrate: {}", self.status.describe()), BannerKind::Warning, now, BANNER_WARN, Some("calibration"));
+            self.dirty = true;
+            return;
+        }
+        self.pending_calibration = None;
         self.calibration_runs += 1;
         let c = &self.cfg.calibration;
         let targets = calibration_targets(c.points, c.margin, self.calibration_runs);
@@ -542,8 +647,29 @@ impl App {
         if let Some(g) = &mut self.gpu {
             g.renderer.clear_heat();
         }
+        self.sync_active();
+        self.update_tooltip();
         self.dirty = true;
         tracing::info!("calibration started ({} points)", self.calibration.as_ref().map_or(0, |f| f.targets().len()));
+    }
+
+    /// A calibration request waiting for the camera: start it, or give up.
+    fn check_pending_calibration(&mut self, now: f64) {
+        let Some(asked) = self.pending_calibration else { return };
+        if self.status.can_calibrate() {
+            self.pending_calibration = None;
+            self.start_calibration();
+        } else if matches!(self.status, BackendStatus::NoCamera(_) | BackendStatus::Error(_)) {
+            // The status banner already says what is wrong.
+            self.pending_calibration = None;
+            self.banners.remove_key("calibration");
+            self.sync_active();
+        } else if now - asked >= CALIBRATION_WAIT {
+            self.pending_calibration = None;
+            self.banners.push("The camera didn't start - can't calibrate. See the log.", BannerKind::Warning, now, BANNER_WARN, Some("calibration"));
+            self.sync_active();
+            self.dirty = true;
+        }
     }
 
     fn cancel_calibration(&mut self) {
@@ -560,6 +686,8 @@ impl App {
         }
         self.awaiting_result = false;
         self.calibration = None;
+        self.sync_active();
+        self.update_tooltip();
         self.dirty = true;
     }
 
@@ -604,6 +732,8 @@ impl App {
         }
         if finished {
             self.calibration = None;
+            self.sync_active();
+            self.update_tooltip();
             self.dirty = true;
         }
     }
@@ -615,15 +745,32 @@ impl App {
             self.update_tooltip();
             self.dirty = true;
         }
+        self.check_pending_calibration(now);
         if let Some(r) = u.calibration_result {
+            let mut early_fail = Vec::new();
             let delivered = match &mut self.calibration {
                 Some(flow) if self.awaiting_result => flow.deliver_result(r.clone(), now),
+                // The backend gave up while dots were still shown (e.g. eyes never found).
+                Some(flow) if !self.awaiting_result && matches!(flow.phase(), Phase::Intro | Phase::Travel(_) | Phase::Collect(_)) => {
+                    match &r {
+                        Err(e) => {
+                            early_fail = flow.fail(e.clone(), now);
+                            true
+                        }
+                        Ok(_) => false,
+                    }
+                }
                 _ => false,
             };
+            let early = delivered && !self.awaiting_result;
             match (&r, delivered) {
                 (Ok(s), true) => tracing::info!("calibration result: mean error {:.4} ({}), {}/{} points", s.mean_error, s.grade.label(), s.points_used, s.points_total),
                 (Err(e), true) => tracing::warn!("calibration failed: {e}"),
                 (_, false) => tracing::debug!("ignoring calibration result outside the computing phase"),
+            }
+            if early {
+                self.apply_calibration_actions(early_fail);
+                self.backend.cancel_calibration();
             }
             if delivered {
                 self.awaiting_result = false;
@@ -637,6 +784,7 @@ impl App {
                 g.renderer.set_preview(&p.image);
             }
             self.preview_markers = p.markers;
+            self.preview_info = p.info;
             self.dirty = true;
         }
         let collecting_heat = self.heat_enabled && self.calibration.is_none();
@@ -649,7 +797,9 @@ impl App {
                 self.pending.push(s);
             }
             if est.pos[0].is_finite() && est.pos[1].is_finite() {
-                self.last_gaze = Some((est, now));
+                // Age the ring from the capture time (backend timestamps are on our clock).
+                let at = if est.timestamp.is_finite() { est.timestamp.min(now) } else { now };
+                self.last_gaze = Some((est, at));
             }
         }
         if self.pending.len() > MAX_PENDING_SPLATS {
@@ -661,19 +811,23 @@ impl App {
     fn on_status_change(&mut self, s: &BackendStatus, now: f64) {
         tracing::info!("tracking status: {}", s.describe());
         match s {
-            BackendStatus::NoCamera(_) => self.banners.push(s.describe(), BannerKind::Warning, now, BANNER_WARN, Some("status")),
+            BackendStatus::NoCamera(_) => self.banners.push(s.describe(), BannerKind::Warning, now, BANNER_ERROR, Some("status")),
             BackendStatus::Error(_) => self.banners.push(s.describe(), BannerKind::Error, now, BANNER_ERROR, Some("status")),
-            BackendStatus::NeedsCalibration => self.banners.push(
-                format!("Not calibrated - press {} to calibrate", self.cfg.hotkeys.calibrate),
-                BannerKind::Info,
-                now,
-                BANNER_INFO,
-                Some("status"),
-            ),
-            BackendStatus::Tracking => self.banners.remove_key("status"),
+            BackendStatus::NeedsCalibration if self.calibration.is_none() => {
+                // First time this session: say exactly what to do, and leave it up longer.
+                let (text, secs) = if self.calibration_hint_shown {
+                    (format!("Not calibrated - press {} to calibrate", self.cfg.hotkeys.calibrate), BANNER_INFO)
+                } else {
+                    (format!("Not calibrated yet: press {} and follow the dots with your eyes", self.cfg.hotkeys.calibrate), BANNER_ERROR)
+                };
+                self.calibration_hint_shown = true;
+                self.banners.push(text, BannerKind::Info, now, secs, Some("status"));
+            }
+            BackendStatus::NeedsCalibration => {}
+            BackendStatus::Tracking | BackendStatus::Paused => self.banners.remove_key("status"),
             BackendStatus::Starting | BackendStatus::NoFace => {}
         }
-        if matches!(s, BackendStatus::NoFace | BackendStatus::NoCamera(_) | BackendStatus::Error(_)) {
+        if matches!(s, BackendStatus::NoFace | BackendStatus::NoCamera(_) | BackendStatus::Error(_) | BackendStatus::Paused) {
             self.sample_clock.reset();
         }
     }
@@ -688,16 +842,23 @@ impl App {
             && self.heat_enabled
             && !calibrating
             && self.last_gaze.as_ref().is_some_and(|(_, t)| now - t < RING_TIMEOUT);
-        let animating = heat_live || ring || calibrating || !self.banners.is_empty();
-        let has_content = animating || self.preview_enabled;
+        // Banners need per-frame redraws only while fading; in between, one redraw when the
+        // set changes, and a wake-up when the next fade-out starts.
+        let animating = heat_live || ring || calibrating || self.banners.animating(now);
+        let has_content = animating || self.preview_enabled || !self.banners.is_empty();
+        if self.banners.revision() != self.banner_rev_drawn {
+            self.dirty = true;
+        }
+        let pending_cal_deadline = self.pending_calibration.map(|t| t + CALIBRATION_WAIT);
 
         if self.gpu.is_none() {
             // Recovering: wake for the retry (and keep draining backend wakes).
             self.pending.clear();
-            return compute_timeout(now, None, &[self.gpu_retry_at]);
+            return compute_timeout(now, None, &[self.gpu_retry_at, pending_cal_deadline]);
         }
 
         let due = now >= self.next_frame;
+        let mut retry_clear = false;
         if has_content && (self.dirty || (animating && due)) {
             if !due {
                 // Dirty but the frame budget is spent: render at the next slot.
@@ -707,21 +868,24 @@ impl App {
             self.next_frame = now + interval;
         } else if !has_content && (self.content_shown || self.dirty) {
             // Nothing to show: one transparent frame, then hide.
-            if let Some(g) = &mut self.gpu {
-                match g.renderer.present_clear() {
-                    FrameStatus::Lost => {
-                        self.on_gpu_failure("surface lost");
-                        return compute_timeout(now, None, &[self.gpu_retry_at]);
-                    }
-                    FrameStatus::Presented if !self.cfg.overlay.hide_when_idle && !self.visible => self.show_overlay(),
-                    _ => {}
-                }
+            let status = match &mut self.gpu {
+                Some(g) => g.renderer.present_clear(),
+                None => FrameStatus::Skipped,
+            };
+            if status == FrameStatus::Lost {
+                self.on_gpu_failure("surface lost");
+                return compute_timeout(now, None, &[self.gpu_retry_at]);
             }
-            self.dirty = false;
-            self.content_shown = false;
-            if self.cfg.overlay.hide_when_idle && self.visible {
+            let r = idle_clear(status, self.cfg.overlay.hide_when_idle, self.visible, self.content_shown);
+            self.dirty = r.dirty;
+            self.content_shown = r.content_shown;
+            if r.show {
+                self.show_overlay();
+            }
+            if r.hide {
                 self.hide_overlay();
             }
+            retry_clear = r.retry;
         }
 
         if self.visible && now - self.last_topmost >= TOPMOST_INTERVAL {
@@ -733,16 +897,18 @@ impl App {
 
         let next_topmost = self.visible.then_some(self.last_topmost + TOPMOST_INTERVAL);
         if animating {
-            compute_timeout(now, Some(self.next_frame), &[next_topmost])
+            compute_timeout(now, Some(self.next_frame), &[next_topmost, pending_cal_deadline])
         } else {
             let cal_deadline = self.calibration.as_ref().and_then(|f| f.next_deadline());
-            compute_timeout(now, None, &[next_topmost, cal_deadline, self.gpu_retry_at])
+            let retry = retry_clear.then_some(now + interval);
+            compute_timeout(now, retry, &[next_topmost, cal_deadline, self.gpu_retry_at, self.banners.next_fade(now), pending_cal_deadline])
         }
     }
 
     fn render(&mut self, now: f64, heat_live: bool, ring: bool) {
         let Some(g) = &mut self.gpu else { return };
         self.dirty = false;
+        self.banner_rev_drawn = self.banners.revision();
 
         let heat_update = if heat_live {
             let dt = self.last_heat_update.map_or(0.0, |t| now - t);
@@ -755,7 +921,7 @@ impl App {
             None
         };
 
-        let status_text = self.status.describe();
+        let status_text = if self.preview_info.is_empty() { self.status.describe() } else { format!("{} · {}", self.status.describe(), self.preview_info) };
         let cancel_hint = if self.hotkeys.is_registered(ids::CANCEL) { "Esc".to_string() } else { self.cfg.hotkeys.calibrate.to_string() };
         let preview_size = g.renderer.preview_size();
         let state = UiState {
@@ -807,11 +973,19 @@ impl App {
         }
     }
 
+    /// Stops the backend exactly once (camera released, threads joined).
+    fn shutdown_backend(&mut self) {
+        if !self.backend_shut_down {
+            self.backend_shut_down = true;
+            self.backend.shutdown();
+        }
+    }
+
     fn shutdown(&mut self) {
         tracing::info!("shutting down");
         // Ends an open target and cancels an unfinished calibration (keeps a finished one).
         self.cancel_calibration();
-        self.backend.shutdown();
+        self.shutdown_backend();
         console::clear_ctrl_target();
         self.tray = None;
         self.drop_gpu();
@@ -821,7 +995,10 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         // Normal exit already ran `shutdown`; this covers unwinding. Fields then drop:
-        // hotkeys (unregistered) and windows (destroyed).
+        // hotkeys (unregistered) and windows (destroyed). The backend is stopped here too so
+        // the camera is released (never `cancel_calibration`: that could save state while
+        // unwinding).
+        self.shutdown_backend();
         self.tray = None;
         self.drop_gpu();
     }
@@ -841,6 +1018,36 @@ mod tests {
         assert_eq!(compute_timeout(5.0, Some(4.0), &[]), Some(Duration::ZERO));
         // Non-finite deadlines are ignored.
         assert_eq!(compute_timeout(5.0, None, &[Some(f64::INFINITY)]), None);
+    }
+
+    #[test]
+    fn idle_clear_only_forgets_content_once_presented() {
+        use FrameStatus::*;
+        // Presented: done; hide (idle hiding) or show (no idle hiding, first frame).
+        let r = idle_clear(Presented, true, true, true);
+        assert_eq!(r, IdleClear { dirty: false, content_shown: false, hide: true, show: false, retry: false });
+        let r = idle_clear(Presented, false, false, true);
+        assert_eq!(r, IdleClear { dirty: false, content_shown: false, hide: false, show: true, retry: false });
+        // Not presented: stale content may still be on screen.
+        for s in [Skipped, Reconfigured] {
+            // Idle hiding: hide anyway (that removes it from view) and keep content_shown.
+            let r = idle_clear(s, true, true, true);
+            assert_eq!(r, IdleClear { dirty: true, content_shown: true, hide: true, show: false, retry: false });
+            // No idle hiding: keep the window and retry at the frame rate.
+            let r = idle_clear(s, false, true, true);
+            assert_eq!(r, IdleClear { dirty: true, content_shown: true, hide: false, show: false, retry: true });
+        }
+    }
+
+    #[test]
+    fn tooltip_reflects_status_and_fits() {
+        let t = tooltip_text(false, &BackendStatus::Tracking, true, false, false, false);
+        assert_eq!(t, "gaze-overlay: Tracking | heatmap on");
+        assert!(tooltip_text(false, &BackendStatus::Paused, false, false, false, false).contains("Paused (camera off) | heatmap off"));
+        assert!(tooltip_text(true, &BackendStatus::Tracking, true, true, false, false).contains("(simulated): Calibrating"));
+        assert!(tooltip_text(false, &BackendStatus::Tracking, true, false, true, true).contains("restart"));
+        let long = BackendStatus::NoCamera("x".repeat(300));
+        assert!(tooltip_text(false, &long, true, false, false, false).chars().count() <= 127);
     }
 
     #[test]

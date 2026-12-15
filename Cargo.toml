@@ -31,3 +31,19 @@ wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12"
 # Must stay exactly the version wgpu-hal uses (check: lowprio.ps1 tree -i windows).
 # Crates add the API features they need in their own Cargo.toml.
 windows = { version = "=0.62.2", default-features = false }
+
+# Shipping build: fast, small, and still unwinding on panic (`panic = "abort"` would skip the
+# panic hook's cleanup and the Drop impls that remove the tray icon and release the camera).
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+debug = false
+panic = "unwind"
+
+# The tracker and the synthetic renderer are pure number crunching; unoptimised they make
+# the end-to-end tests (gaze-core's and gaze-overlay's) needlessly slow. Debug assertions and
+# overflow checks stay on.
+[profile.dev.package.gaze-core]
+opt-level = 3

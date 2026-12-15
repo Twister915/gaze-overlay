@@ -9,13 +9,13 @@
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gaze_types::{FaceBox, GazeEstimate, GrayImage};
 
 use crate::backend::{
     BackendStatus, BackendUpdate, CalibrationGrade, CalibrationSummary, GazeBackend, MarkerColor, PreviewFrame, PreviewMarker,
-    TargetMonitor, UiWaker,
+    ShellClock, TargetMonitor, UiWaker,
 };
 use crate::calibration::XorShift64;
 use crate::config::SimulateConfig;
@@ -241,7 +241,8 @@ impl SimCore {
                 markers.push(PreviewMarker::Point { pos: e, color: MarkerColor::Cyan });
             }
         }
-        PreviewFrame { image: GrayImage { width: w, height: h, data }, markers }
+        let info = if face { "simulated face" } else { "no face (cursor is off this monitor)" };
+        PreviewFrame { image: GrayImage { width: w, height: h, data }, markers, info: info.to_string() }
     }
 }
 
@@ -260,7 +261,7 @@ struct Shared {
 /// The `--simulate` backend.
 pub struct SimulatedBackend {
     cfg: SimulateConfig,
-    clock: Instant,
+    clock: ShellClock,
     shared: Arc<Mutex<Shared>>,
     cursor: Option<CursorFn>,
     stop: Option<mpsc::Sender<()>>,
@@ -278,7 +279,7 @@ impl SimulatedBackend {
 
     /// Backend with an injected cursor source (tests).
     pub fn with_cursor(cfg: SimulateConfig, cursor: CursorFn) -> Self {
-        let clock = Instant::now();
+        let clock = ShellClock::new();
         let monitor = TargetMonitor { left: 0, top: 0, width: 1, height: 1, dpi: 96 };
         let seed = 0x9E37_79B9_7F4A_7C15 ^ u64::from(std::process::id());
         Self {
@@ -292,7 +293,7 @@ impl SimulatedBackend {
     }
 
     fn now(&self) -> f64 {
-        self.clock.elapsed().as_secs_f64()
+        self.clock.now()
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -307,10 +308,12 @@ impl GazeBackend for SimulatedBackend {
         "simulated (mouse)"
     }
 
-    fn start(&mut self, waker: UiWaker, monitor: TargetMonitor) {
+    fn start(&mut self, waker: UiWaker, monitor: TargetMonitor, clock: ShellClock) {
         if self.thread.is_some() {
             return;
         }
+        // Estimates are timestamped on the shell's clock (see the `backend` module docs).
+        self.clock = clock;
         let now = self.now();
         {
             let mut s = self.lock();
@@ -330,7 +333,7 @@ impl GazeBackend for SimulatedBackend {
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                 }
                 let c = cursor();
-                let now = clock.elapsed().as_secs_f64();
+                let now = clock.now();
                 {
                     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
                     let o = s.core.tick(now, c);
@@ -427,6 +430,7 @@ impl Drop for SimulatedBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn cfg() -> SimulateConfig {
         SimulateConfig { noise: 0.01, sigma: 0.04, rate_hz: 200.0, calibration_error: 0.03 }
@@ -536,7 +540,7 @@ mod tests {
         });
         let mut b = SimulatedBackend::with_cursor(cfg(), Box::new(|| Some([100, 100])));
         b.set_preview_enabled(true);
-        b.start(waker.clone(), mon());
+        b.start(waker.clone(), mon(), ShellClock::new());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got = 0;
         let mut preview = false;

@@ -1,0 +1,280 @@
+//! Headless end-to-end test of the camera pipeline on synthetic video (`gaze_core::synth`):
+//! the real calibration state machine drives the pure [`Pipeline`] through the intro, 13 dots
+//! with settle/collect windows and the fit, exactly as the app and worker thread would. Then:
+//! accuracy on held-out gaze points, reloading the saved file, header mismatches, and that a
+//! cancelled or failed calibration keeps the previous one.
+
+use gaze_core::synth::{FaceParams, HeadPose, RenderOptions, Rng, Scene, render_face};
+use gaze_types::{FaceBox, GrayImage};
+
+use crate::backend::BackendStatus;
+use crate::calibration::{CalibrationAction, CalibrationFlow, CalibrationTimings, CalibrationView, calibration_targets};
+use crate::config::Config;
+use crate::pipeline::{Fitted, Pipeline, PipelineConfig};
+use crate::saved;
+
+const CAMERA: &str = "Synthetic Cam";
+const MONITOR: [u32; 2] = [2560, 1440];
+
+/// Synthetic webcam (after gaze-core's end-to-end test): a head that sways slowly, turns a
+/// little towards what it looks at and blinks now and then. The OS face detector is the
+/// ground-truth face box with a few pixels of jitter, delivered only when the pipeline asks.
+struct Sim {
+    scene: Scene,
+    base: FaceParams,
+    opts: RenderOptions,
+    rng: Rng,
+    t: f64,
+    phase: [f32; 6],
+    blink_left: u32,
+    blink_prob: f32,
+    /// Render no face at all (user away / camera covered).
+    away: bool,
+}
+
+impl Sim {
+    fn new(seed: u64) -> Self {
+        let scene = Scene::webcam_480p();
+        let mut rng = Rng::new(seed);
+        let phase = [0; 6].map(|_| rng.range(0.0, std::f32::consts::TAU));
+        Self { scene, base: FaceParams::default(), opts: scene.render_options(3.0), rng, t: 100.0, phase, blink_left: 0, blink_prob: 0.0, away: false }
+    }
+
+    fn head(&self, target: [f32; 2]) -> HeadPose {
+        let t = self.t as f32;
+        let p = &self.phase;
+        let mut h = HeadPose {
+            position_cm: [0.6 * (0.31 * t + p[0]).sin(), 4.0 + 0.4 * (0.23 * t + p[1]).sin(), 55.0 + 1.5 * (0.17 * t + p[2]).sin()],
+            ..HeadPose::default()
+        };
+        let dir = self.scene.direction_to(&h, target);
+        h.yaw = 0.15 * dir[0] + 0.02 * (0.29 * t + p[3]).sin();
+        h.pitch = 0.1 * dir[1] + 0.015 * (0.37 * t + p[4]).sin();
+        h.roll = 0.02 * (0.21 * t + p[5]).sin();
+        h
+    }
+
+    /// The next frame (30 fps) looking at `target`, with the detector's box for it.
+    fn next(&mut self, target: [f32; 2]) -> (GrayImage, Option<FaceBox>, f64) {
+        let t = self.t;
+        self.t += 1.0 / 30.0;
+        if self.away {
+            let [w, h] = self.scene.image_size;
+            return (GrayImage { width: w, height: h, data: vec![90; (w * h) as usize] }, None, t);
+        }
+        let head = self.head(target);
+        let mut params = self.scene.face_params(&head, target, &self.base);
+        if self.blink_left == 0 && self.rng.uniform() < self.blink_prob {
+            self.blink_left = 3;
+        }
+        if self.blink_left > 0 {
+            params.eye_open = if self.blink_left == 2 { 0.0 } else { 0.3 };
+            self.blink_left -= 1;
+        }
+        let (img, truth) = render_face(&params, &self.opts, &mut self.rng);
+        let b = truth.face_box;
+        let s = 1.0 + 0.03 * self.rng.normal();
+        let face = FaceBox { x: b.x + 3.0 * self.rng.normal(), y: b.y + 3.0 * self.rng.normal(), w: b.w * s, h: b.h * s };
+        (img, Some(face), t)
+    }
+
+    /// Feeds one frame to the pipeline the way the worker does (face box only when due).
+    fn feed(&mut self, p: &mut Pipeline, target: [f32; 2]) -> crate::pipeline::FrameEvents {
+        let (img, face, t) = self.next(target);
+        let face = if p.needs_face(t) { face } else { None };
+        p.process(&img, face, t)
+    }
+}
+
+fn new_pipeline() -> Pipeline {
+    let mut p = Pipeline::new(PipelineConfig::default(), MONITOR);
+    p.set_camera(CAMERA);
+    p
+}
+
+/// Runs a full calibration with the app's real flow and default timings. `on_frame` may stop
+/// the run early (returns true = cancel now).
+fn run_calibration(p: &mut Pipeline, sim: &mut Sim, seed: u64, mut cancel_at: impl FnMut(&CalibrationFlow) -> bool) -> Option<Result<Fitted, String>> {
+    let cfg = Config::default();
+    let targets = calibration_targets(cfg.calibration.points, cfg.calibration.margin, seed);
+    assert_eq!(targets.len(), 13);
+    let mut flow = CalibrationFlow::new(targets, CalibrationTimings::from_config(&cfg.calibration), sim.t);
+    p.begin_calibration();
+    sim.blink_prob = 0.02;
+    loop {
+        let now = sim.t;
+        for a in flow.update(now) {
+            match a {
+                CalibrationAction::BeginTarget { index, pos } => p.begin_target(index, pos),
+                CalibrationAction::EndTarget { index } => {
+                    if let Some(e) = p.end_target(index) {
+                        p.cancel_calibration();
+                        return Some(Err(e));
+                    }
+                }
+                CalibrationAction::Finish => return Some(p.finish_calibration()),
+                CalibrationAction::Closed => unreachable!(),
+            }
+        }
+        if cancel_at(&flow) {
+            for a in flow.cancel(now) {
+                if let CalibrationAction::EndTarget { index } = a {
+                    let _ = p.end_target(index);
+                }
+            }
+            p.cancel_calibration();
+            return None;
+        }
+        // The user reads the intro card in the middle of the screen, then follows the dot.
+        let look = match flow.view(now) {
+            CalibrationView::Target { pos, .. } => pos,
+            _ => [0.5, 0.5],
+        };
+        let ev = sim.feed(p, look);
+        assert!(ev.estimate.is_none(), "no heatmap estimates while calibrating");
+    }
+}
+
+struct Eval {
+    mean_err: f64,
+    frames: usize,
+    with_gaze: usize,
+    last_status: BackendStatus,
+}
+
+/// Looks at `n` random held-out points for 1 s each; scores estimates after 0.4 s.
+fn evaluate(p: &mut Pipeline, sim: &mut Sim, n: usize, settle_frames: usize) -> Eval {
+    // Let tracking (re)acquire first.
+    for _ in 0..settle_frames {
+        sim.feed(p, [0.5, 0.5]);
+    }
+    let mut errs = Vec::new();
+    let mut frames = 0;
+    let mut last_status = BackendStatus::Starting;
+    for _ in 0..n {
+        let target = [sim.rng.range(0.1, 0.9), sim.rng.range(0.1, 0.9)];
+        for k in 0..30 {
+            let ev = sim.feed(p, target);
+            last_status = ev.status.clone();
+            if k < 12 {
+                continue;
+            }
+            frames += 1;
+            if let Some(g) = ev.estimate {
+                assert!(g.confidence >= p.config().min_confidence);
+                assert!((g.timestamp - (sim.t - 1.0 / 30.0)).abs() < 1e-9, "estimates carry the frame time");
+                errs.push(f64::from(g.pos[0] - target[0]).hypot(f64::from(g.pos[1] - target[1])));
+            }
+        }
+    }
+    Eval { mean_err: errs.iter().sum::<f64>() / errs.len().max(1) as f64, frames, with_gaze: errs.len(), last_status }
+}
+
+fn assert_accurate(e: &Eval, what: &str) {
+    eprintln!("{what}: held-out mean error {:.4}, gaze on {}/{} frames, status {:?}", e.mean_err, e.with_gaze, e.frames, e.last_status);
+    assert!(e.with_gaze as f64 >= 0.7 * e.frames as f64, "{what}: gaze missing too often ({}/{})", e.with_gaze, e.frames);
+    assert!(e.mean_err < 0.12, "{what}: held-out mean error {}", e.mean_err);
+    assert_eq!(e.last_status, BackendStatus::Tracking, "{what}");
+}
+
+#[test]
+fn calibration_end_to_end_on_synthetic_video() {
+    let mut sim = Sim::new(7);
+    let mut p = new_pipeline();
+
+    // Before any calibration: tracking, but no gaze and "needs calibration".
+    for _ in 0..30 {
+        let ev = sim.feed(&mut p, [0.5, 0.5]);
+        assert!(ev.estimate.is_none());
+    }
+    assert_eq!(sim.feed(&mut p, [0.5, 0.5]).status, BackendStatus::NeedsCalibration);
+
+    // 1. Full calibration through the real flow.
+    let fitted = run_calibration(&mut p, &mut sim, 1, |_| false).expect("ran to the end").expect("calibration succeeds");
+    let s = &fitted.summary;
+    eprintln!("calibration: mean error {:.4} ({:?}), {}/{} dots", s.mean_error, s.grade, s.points_used, s.points_total);
+    assert_eq!(s.points_total, 13);
+    assert!(s.points_used >= 10, "{s:?}");
+    assert!(s.mean_error < 0.1, "{s:?}");
+    assert!(p.is_calibrated() && !p.is_calibrating());
+    assert_eq!(fitted.context, saved::CalibrationContext { camera: CAMERA.into(), frame_size: [640, 480], monitor_size: MONITOR });
+    let first = evaluate(&mut p, &mut sim, 6, 5);
+    assert_accurate(&first, "after calibration");
+
+    // 2. The saved bytes reload into an equivalent pipeline.
+    let (ctx, _) = saved::decode(&fitted.file).expect("valid header");
+    assert_eq!(ctx, fitted.context);
+    let mut reloaded = new_pipeline();
+    assert_eq!(reloaded.load_saved(&fitted.file).expect("loads"), fitted.context);
+    assert!(!reloaded.is_calibrated(), "activated only once the frame size is known");
+    let again = evaluate(&mut reloaded, &mut sim, 6, 30);
+    assert!(reloaded.is_calibrated());
+    assert_accurate(&again, "reloaded");
+
+    // 3. A header that does not match this setup is not used.
+    let mut other_monitor = Pipeline::new(PipelineConfig::default(), [1920, 1080]);
+    other_monitor.set_camera(CAMERA);
+    other_monitor.load_saved(&fitted.file).expect("file itself is fine");
+    let mut other_camera = new_pipeline();
+    other_camera.set_camera("Another Cam");
+    other_camera.load_saved(&fitted.file).expect("file itself is fine");
+    for q in [&mut other_monitor, &mut other_camera] {
+        let mut last = None;
+        for _ in 0..40 {
+            let ev = sim.feed(q, [0.5, 0.5]);
+            assert!(ev.estimate.is_none(), "mismatched calibration must not produce gaze");
+            last = Some(ev.status);
+        }
+        assert!(!q.is_calibrated());
+        assert_eq!(last, Some(BackendStatus::NeedsCalibration));
+    }
+    // ...and becomes active when the setup matches again (monitor switched back).
+    other_monitor.set_monitor(MONITOR);
+    sim.feed(&mut other_monitor, [0.5, 0.5]);
+    assert!(other_monitor.is_calibrated());
+
+    // 4. Cancel half-way keeps the previous calibration.
+    let mut dots = 0;
+    let r = run_calibration(&mut p, &mut sim, 2, |f| {
+        if matches!(f.phase(), crate::calibration::Phase::Collect(_)) {
+            dots += 1;
+        }
+        dots > 60 // a few dots in
+    });
+    assert!(r.is_none(), "cancelled");
+    assert!(p.is_calibrated() && !p.is_calibrating());
+    assert_accurate(&evaluate(&mut p, &mut sim, 4, 30), "after cancel");
+
+    // 5. A failed calibration keeps the previous one too: (a) eyes never found.
+    sim.away = true;
+    let r = run_calibration(&mut p, &mut sim, 3, |_| false).expect("ends early");
+    let msg = r.expect_err("no face, no calibration");
+    assert!(msg.starts_with("Couldn't find your eyes") && msg.contains("Ctrl+Alt+P"), "{msg}");
+    sim.away = false;
+    assert!(p.is_calibrated());
+    assert_accurate(&evaluate(&mut p, &mut sim, 4, 30), "after a run without eyes");
+
+    // (b) the fit itself fails (face gone after the first dot: too few usable dots).
+    p.begin_calibration();
+    for _ in 0..10 {
+        sim.feed(&mut p, [0.5, 0.5]);
+    }
+    p.begin_target(0, [0.5, 0.5]);
+    for _ in 0..40 {
+        sim.feed(&mut p, [0.5, 0.5]);
+    }
+    assert_eq!(p.end_target(0), None, "reference captured at the first dot");
+    sim.away = true;
+    for i in 1..13 {
+        p.begin_target(i, [0.1 + 0.06 * i as f32, 0.3]);
+        for _ in 0..3 {
+            sim.feed(&mut p, [0.5, 0.5]);
+        }
+        assert_eq!(p.end_target(i), None);
+    }
+    let err = p.finish_calibration().expect_err("too few dots");
+    assert!(err.contains("of 13 dots gave usable eye data"), "{err}");
+    sim.away = false;
+    assert!(p.is_calibrated());
+    assert_accurate(&evaluate(&mut p, &mut sim, 4, 30), "after a failed fit");
+}

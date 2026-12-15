@@ -29,6 +29,11 @@ pub struct Cli {
     pub simulate: bool,
     /// Config file override.
     pub config: Option<PathBuf>,
+    /// `--record <DIR>`: record calibrations for offline diagnosis (overrides `[debug] record_dir`).
+    pub record: Option<PathBuf>,
+    /// `--save-frame <FILE>`: with `--camera-test`, save the first frame (and the last one with a
+    /// face, `-face` suffix) as PGM.
+    pub save_frame: Option<PathBuf>,
 }
 
 /// Usage text.
@@ -43,7 +48,10 @@ OPTIONS:
     --config <PATH>     Use this config file instead of %APPDATA%\\gaze-overlay\\config.toml
     --list-monitors     Print monitor indices for [overlay] monitor = N, then exit
     --list-cameras      Print available cameras, then exit
-    --camera-test       Run a camera diagnostic, then exit
+    --camera-test       Run a 2-second camera + face-detection check, then exit
+    --save-frame <FILE> With --camera-test: also save a camera frame as FILE (PGM image)
+    --record <DIR>      Record each calibration and the 30 s after it into DIR
+                        (CSV + PGM frames) for offline diagnosis
     -h, --help          Print this help
     -V, --version       Print the version
 
@@ -69,10 +77,30 @@ where
         cli.command = c;
         Ok(())
     }
+    fn path_arg(flag: &str, value: Option<String>) -> Result<PathBuf, String> {
+        match value {
+            Some(v) if !v.is_empty() && !v.starts_with("--") => Ok(PathBuf::from(v)),
+            Some(v) if !v.is_empty() => Err(format!("{flag} needs a path, found `{v}`")),
+            _ => Err(format!("{flag} needs a path")),
+        }
+    }
     let mut cli = Cli::default();
     let mut it = args.into_iter().map(Into::into);
     while let Some(arg) = it.next() {
+        if let Some((flag, value)) = arg.split_once('=')
+            && matches!(flag, "--record" | "--save-frame")
+        {
+            let p = path_arg(flag, Some(value.to_string()))?;
+            if flag == "--record" {
+                cli.record = Some(p);
+            } else {
+                cli.save_frame = Some(p);
+            }
+            continue;
+        }
         match arg.as_str() {
+            "--record" => cli.record = Some(path_arg("--record", it.next())?),
+            "--save-frame" => cli.save_frame = Some(path_arg("--save-frame", it.next())?),
             "-h" | "--help" | "/?" => set_command(&mut cli, Command::Help, &arg)?,
             "-V" | "--version" => set_command(&mut cli, Command::Version, &arg)?,
             "--list-monitors" => set_command(&mut cli, Command::ListMonitors, &arg)?,
@@ -123,6 +151,14 @@ mod tests {
         assert_eq!(parse_args(["--list-cameras"]).unwrap().command, Command::ListCameras);
         assert_eq!(parse_args(["--camera-test", "--simulate"]).unwrap().command, Command::CameraTest);
         assert_eq!(parse_args(["--version"]).unwrap().command, Command::Version);
+        let c = parse_args(["--record", "C:\\rec dir"]).unwrap();
+        assert_eq!((c.command, c.record), (Command::Run, Some(PathBuf::from("C:\\rec dir"))));
+        let c = parse_args(["--camera-test", "--save-frame=f.pgm"]).unwrap();
+        assert_eq!((c.command, c.save_frame), (Command::CameraTest, Some(PathBuf::from("f.pgm"))));
+        assert_eq!(parse_args(["--record=x"]).unwrap().record, Some(PathBuf::from("x")));
+        assert!(parse_args(["--record"]).is_err());
+        assert!(parse_args(["--record", "--simulate"]).is_err());
+        assert!(parse_args(["--save-frame="]).is_err());
     }
 
     #[test]
