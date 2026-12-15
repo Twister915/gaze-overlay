@@ -157,6 +157,19 @@ fn adapter_drives_monitor(adapter: &wgpu::Adapter, monitor: isize) -> bool {
     false
 }
 
+/// Runs `f` inside validation, out-of-memory and internal error scopes and returns the first
+/// error raised (validation first). Scopes are popped in reverse push order, as wgpu requires.
+fn capture_errors<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> (T, Option<wgpu::Error>) {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let out = f();
+    let internal = block_on(internal.pop());
+    let oom = block_on(oom.pop());
+    let validation = block_on(validation.pop());
+    (out, validation.or(oom).or(internal))
+}
+
 /// The renderer. Field order is drop order: GPU objects before the device, the surface
 /// before the instance.
 pub struct Renderer {
@@ -179,6 +192,11 @@ impl Renderer {
         desc.backends = wgpu::Backends::DX12;
         desc.flags = if opts.debug { wgpu::InstanceFlags::debugging() } else { wgpu::InstanceFlags::empty() };
         desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        // FXC (d3dcompiler_47.dll, always in System32) is the compiler `shader_tests` checks the
+        // generated HLSL against. The default (`Auto`) would instead load any `dxcompiler.dll`
+        // found on the DLL search path, an untested compiler whose version we do not control
+        // (and whose load failure other than "not found" makes DX12 instance creation fail).
+        desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
         let instance = wgpu::Instance::new(desc);
 
         let hwnd_nz = NonZeroIsize::new(hwnd).ok_or_else(|| GpuError::Surface("null window handle".into()))?;
@@ -275,7 +293,13 @@ impl Renderer {
             alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
             view_formats: vec![],
         };
-        surface.configure(&device, &config);
+        // A failed `configure` is only reported to the error handler and leaves the surface
+        // unconfigured; wgpu then *panics* in the first `get_current_texture` (no configured
+        // device to report to). Capture the error here and fail construction instead.
+        let ((), err) = capture_errors(&device, || surface.configure(&device, &config));
+        if let Some(e) = err {
+            return Err(GpuError::Surface(format!("swapchain configuration failed: {e}")));
+        }
         tracing::info!(
             "surface configured: {}x{} {:?} alpha={:?} present={:?}",
             config.width,
@@ -285,12 +309,22 @@ impl Renderer {
             config.present_mode
         );
 
-        let scene = Scene::new(
-            &device,
-            &queue,
-            SceneSettings { format, width: config.width, height: config.height, divisor: opts.divisor, colormap: opts.colormap },
-            crate::platform::gdi_text::rasterize,
-        );
+        // Invalid pipelines would otherwise only be logged, leaving an overlay that silently
+        // never draws anything.
+        let (scene, err) = capture_errors(&device, || {
+            Scene::new(
+                &device,
+                &queue,
+                SceneSettings { format, width: config.width, height: config.height, divisor: opts.divisor, colormap: opts.colormap },
+                crate::platform::gdi_text::rasterize,
+            )
+        });
+        if let Some(e) = err {
+            return Err(GpuError::Device(format!("GPU pipeline setup failed: {e}")));
+        }
+        if lost.load(Ordering::Acquire) {
+            return Err(GpuError::Device("device lost during setup".into()));
+        }
         let summary = format!("{} ({:?})", info.name, info.device_type);
         Ok(Self { scene, surface, config, queue, device, adapter, _instance: instance, lost, summary })
     }
@@ -359,14 +393,19 @@ impl Renderer {
         let (texture, suboptimal) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => (t, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, true),
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return FrameStatus::Skipped,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                self.submit_field_only(frame);
+                return FrameStatus::Skipped;
+            }
             wgpu::CurrentSurfaceTexture::Outdated => {
+                self.submit_field_only(frame);
                 self.surface.configure(&self.device, &self.config);
                 return FrameStatus::Reconfigured;
             }
             wgpu::CurrentSurfaceTexture::Lost => return FrameStatus::Lost,
             wgpu::CurrentSurfaceTexture::Validation => {
                 tracing::warn!("validation error acquiring the surface texture");
+                self.submit_field_only(frame);
                 return FrameStatus::Skipped;
             }
         };
@@ -379,6 +418,19 @@ impl Renderer {
             self.surface.configure(&self.device, &self.config);
         }
         if self.is_lost() { FrameStatus::Lost } else { FrameStatus::Presented }
+    }
+
+    /// Applies the heat-field part of `frame` without presenting. The caller (the app) has
+    /// already advanced its density bound by this frame's decay and dropped its pending splats
+    /// whatever the outcome, so skipping the field update would lose those splats and leave the
+    /// field undecayed, i.e. above the bound that decides whether the heatmap is drawn at all.
+    fn submit_field_only(&mut self, frame: &FrameInput<'_>) {
+        if frame.heat_update.is_none() {
+            return;
+        }
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("heat only") });
+        self.scene.encode_field(&self.queue, &mut encoder, frame);
+        self.queue.submit([encoder.finish()]);
     }
 
     /// Presents a fully transparent frame.

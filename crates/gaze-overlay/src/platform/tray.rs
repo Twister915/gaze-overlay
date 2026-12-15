@@ -98,6 +98,11 @@ impl Drop for TrayIcon {
     }
 }
 
+/// True while a tray icon added by this process has not been removed yet.
+pub(crate) fn icon_live() -> bool {
+    TRAY_OWNER.load(Ordering::Acquire) != 0
+}
+
 /// Removes the tray icon without the `TrayIcon` value (panic hook). Safe to call twice.
 pub fn emergency_remove() {
     let owner = TRAY_OWNER.swap(0, Ordering::AcqRel);

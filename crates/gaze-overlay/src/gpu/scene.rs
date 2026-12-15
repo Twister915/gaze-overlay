@@ -602,6 +602,14 @@ impl Scene {
     /// Records the frame into `encoder`, drawing into `target` (which must have this scene's
     /// format and size).
     pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, frame: &FrameInput<'_>) {
+        self.encode_field(queue, encoder, frame);
+        self.encode_target(device, queue, encoder, target, frame);
+    }
+
+    /// Records only the heat-field work of `frame` (pending clear, decay and splats), without
+    /// drawing anything. Used when no surface texture could be acquired: the caller has already
+    /// accounted for this frame's decay and consumed its splats, so the field must advance too.
+    pub fn encode_field(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &FrameInput<'_>) {
         if self.needs_clear {
             for view in &self.accum.views {
                 let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -624,7 +632,9 @@ impl Scene {
         if let Some(h) = frame.heat_update {
             self.encode_heat_update(queue, encoder, h);
         }
+    }
 
+    fn encode_target(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, frame: &FrameInput<'_>) {
         let composite = CompositeUniforms {
             screen_size: [self.width as f32, self.height as f32],
             accum_size: [self.accum.size.0 as f32, self.accum.size.1 as f32],
