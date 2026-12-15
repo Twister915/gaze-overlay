@@ -148,6 +148,69 @@ pub struct EngineFit {
     /// For an engine that pools calibration runs ([`GazeEngine::keeps_runs`]): what this fit
     /// integrated. `None` for a single-run engine.
     pub pool: Option<PoolOutcome>,
+    /// How much the head moved in the run's head-movement step (`None`: the run had none).
+    pub head_movement: Option<HeadMovementCheck>,
+}
+
+pub use crate::landmark_pool::HeadMovementCheck;
+
+/// Why [`GazeEngine::finish_touch_up`] produced no correction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TouchUpFailure {
+    /// Too few usable frames on the dots (eyes not found, blinks, low confidence).
+    TooFewFrames(String),
+    /// The dots asked for a correction no plain offset or tilt explains (a large scale change,
+    /// a flip): the calibration itself no longer fits, a full calibration is needed.
+    Implausible,
+    /// The installed calibration changed while the dots were shown (another calibration was
+    /// installed or refitted): the correction would land on a calibration it was not fitted for.
+    CalibrationChanged,
+    /// Anything else (a reason for the log).
+    Other(String),
+}
+
+impl std::fmt::Display for TouchUpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooFewFrames(why) => write!(f, "too few usable frames ({why})"),
+            Self::Implausible => f.write_str("the dots asked for an implausible correction"),
+            Self::CalibrationChanged => f.write_str("the calibration changed while the dots were shown"),
+            Self::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+/// A touch-up fitted by [`GazeEngine::finish_touch_up`]: the numbers and the installed
+/// calibration's bytes with and without the correction. Nothing is installed yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TouchUpFit {
+    /// Mean distance of the dots' median predictions from the dots before the correction
+    /// (normalized screen units; the calibration without any earlier correction).
+    pub before: f32,
+    /// The same after the correction (in-sample, so optimistic).
+    pub after: f32,
+    /// The calibration's own typical (held-out) error: a correction from a few dots cannot
+    /// honestly claim better.
+    pub typical: f32,
+    /// Dots with enough usable frames.
+    pub dots: usize,
+    /// The correction's kind, for the log.
+    pub kind: String,
+    /// The calibration with the new correction.
+    pub corrected: Vec<u8>,
+    /// The calibration with no correction at all.
+    pub uncorrected: Vec<u8>,
+}
+
+/// Outcome of [`GazeEngine::refit_pool`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PostureRefit {
+    /// Nothing to refit (no committed runs).
+    Nothing,
+    /// The committed runs were refitted: the new calibration (not installed yet).
+    Refitted(EngineFit),
+    /// The refit failed; the calibration in use stays.
+    Failed(FitFailure),
 }
 
 /// What a pooled fit integrated.
@@ -283,6 +346,73 @@ pub trait GazeEngine: Send {
     /// (normalized screen position). False when that frame had no usable measurement or no
     /// samples are being collected.
     fn add_sample(&mut self, target: [f32; 2]) -> bool;
+
+    /// Whether this engine uses a head-movement step at the end of a run (the user keeps
+    /// looking at one dot and moves the head). Default: no.
+    fn wants_head_movement(&self) -> bool {
+        false
+    }
+
+    /// Adds the frame just processed as a head-movement sample: the user looks at `target`
+    /// while moving the head. False when it had no usable measurement, no samples are being
+    /// collected, or the engine has no such step (the default).
+    fn add_head_movement_sample(&mut self, target: [f32; 2]) -> bool {
+        let _ = target;
+        false
+    }
+
+    /// Starts a quick re-centre ("touch-up") of the installed calibration: false when there is
+    /// none or the engine cannot (the default).
+    fn begin_touch_up(&mut self) -> bool {
+        false
+    }
+
+    /// Adds the frame just processed for touch-up dot `target`. False when it was not usable.
+    fn add_touch_up_sample(&mut self, target: [f32; 2]) -> bool {
+        let _ = target;
+        false
+    }
+
+    /// Fits the touch-up from its samples (which are consumed); installs nothing.
+    fn finish_touch_up(&mut self) -> Result<TouchUpFit, TouchUpFailure> {
+        Err(TouchUpFailure::Other("this tracker has no quick re-centre".into()))
+    }
+
+    /// Drops a touch-up in progress.
+    fn cancel_touch_up(&mut self) {}
+
+    /// The camera set-up now against the installed calibration's (refreshed about once a
+    /// second while tracking; `None` when either side has no signature). Default: none.
+    fn setup_check(&self) -> Option<gaze_landmarks::SetupMatch> {
+        None
+    }
+
+    /// Switches how later fits treat head pose; true when that changed. Default: the engine
+    /// has no such choice.
+    fn set_posture_model(&mut self, model: crate::config::PostureModelSetting) -> bool {
+        let _ = model;
+        false
+    }
+
+    /// The posture model a calibration (the engine's bytes) was fitted with, when it is one the
+    /// app offers. Default: unknown.
+    fn posture_model_of(&self, bytes: &[u8]) -> Option<crate::config::PostureModelSetting> {
+        let _ = bytes;
+        None
+    }
+
+    /// One line about a calibration (the engine's bytes) for the log: model and error.
+    /// Default: nothing to say.
+    fn describe_calibration(&self, bytes: &[u8]) -> Option<String> {
+        let _ = bytes;
+        None
+    }
+
+    /// Refits the committed runs under the current settings (installs nothing). Default:
+    /// nothing to refit.
+    fn refit_pool(&mut self) -> PostureRefit {
+        PostureRefit::Nothing
+    }
 
     /// Fits a calibration from the samples (which are consumed). Installs nothing.
     fn fit(&mut self) -> Result<EngineFit, FitFailure>;

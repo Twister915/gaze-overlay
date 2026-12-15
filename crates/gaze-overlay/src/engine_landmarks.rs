@@ -17,13 +17,15 @@ use std::time::Instant;
 use gaze_core::{Quality, TrackingState};
 use gaze_landmarks::{
     FeatureSet, Frame, LandmarkCalibration, LandmarkCalibrationBuilder, LandmarkCalibrationConfig, LandmarkCalibrationError,
-    LandmarkDebug, LandmarkGazeTracker, LandmarkObservation, LandmarkQuality, LandmarkReference, LandmarkTrackerConfig,
+    LandmarkDebug, LandmarkGazeTracker, LandmarkObservation, LandmarkQuality, LandmarkReference, LandmarkTrackerConfig, PostureModel,
+    SetupMatch, TouchUpBuilder, TouchUpError,
 };
 use gaze_types::{FaceBox, GrayImage};
 
 use crate::backend::{MarkerColor, PreviewMarker};
-use crate::engine::{EngineFit, EngineFrame, EngineInput, EngineKind, FitFailure, GazeEngine, PoolOutcome};
-use crate::landmark_pool::{PoolRun, RunPool, builder_for, camera_moved, transfer_error};
+use crate::config::PostureModelSetting;
+use crate::engine::{EngineFit, EngineFrame, EngineInput, EngineKind, FitFailure, GazeEngine, PoolOutcome, PostureRefit, TouchUpFailure, TouchUpFit};
+use crate::landmark_pool::{PoolRun, RunPool, builder_for, describe_setup, head_movement_check, pool_decision, transfer_error};
 use crate::messages;
 use crate::pipeline::PipelineConfig;
 use crate::recorder::LandmarkRow;
@@ -62,6 +64,7 @@ pub fn calibration_config(cfg: &PipelineConfig) -> LandmarkCalibrationConfig {
     let mut c = LandmarkCalibrationConfig {
         min_confidence: cfg.calibration.min_confidence,
         min_targets: cfg.calibration.min_targets,
+        posture_model: posture_model(cfg.posture_model),
         ..LandmarkCalibrationConfig::default()
     };
     if !cfg.calibration.use_parallax {
@@ -76,12 +79,31 @@ pub fn calibration_config(cfg: &PipelineConfig) -> LandmarkCalibrationConfig {
     c
 }
 
+/// gaze-landmarks' preset for the setting.
+pub fn posture_model(s: PostureModelSetting) -> PostureModel {
+    match s {
+        PostureModelSetting::Steady => PostureModel::STEADY,
+        PostureModelSetting::Sharp => PostureModel::SHARP,
+    }
+}
+
+/// The setting a calibration's posture model corresponds to (`None` for a model the app does
+/// not offer).
+pub fn posture_setting(m: PostureModel) -> Option<PostureModelSetting> {
+    [PostureModelSetting::Steady, PostureModelSetting::Sharp].into_iter().find(|s| posture_model(*s) == m)
+}
+
 /// Loads the model at `model` and wraps the tracker (the [`crate::engine::LandmarkLoader`]).
 pub fn load(model: &Path, cfg: &PipelineConfig) -> Result<Box<dyn GazeEngine>, String> {
+    Ok(Box::new(load_engine(model, cfg)?))
+}
+
+/// [`load`], unboxed.
+pub fn load_engine(model: &Path, cfg: &PipelineConfig) -> Result<LandmarkEngine, String> {
     let started = Instant::now();
     let tracker = LandmarkGazeTracker::new(model, tracker_config(cfg)).map_err(|e| e.to_string())?;
     tracing::info!("landmark model loaded in {:.2} s, running on {:?}", started.elapsed().as_secs_f64(), tracker.detector().device());
-    Ok(Box::new(LandmarkEngine::new(tracker, calibration_config(cfg))))
+    Ok(LandmarkEngine::new(tracker, calibration_config(cfg)))
 }
 
 /// The landmark tracker, its pool of calibration runs and what the last frame left for the
@@ -99,6 +121,9 @@ pub struct LandmarkEngine {
     debug: LandmarkDebug,
     last_box: Option<(FaceBox, f64)>,
     faults: FaultWatch,
+    /// A quick re-centre in progress, with the serialized calibration it is fitted for (the
+    /// correction is only applied to that calibration).
+    touch: Option<(TouchUpBuilder, Vec<u8>)>,
 }
 
 impl LandmarkEngine {
@@ -115,7 +140,15 @@ impl LandmarkEngine {
             debug: LandmarkDebug::default(),
             last_box: None,
             faults: FaultWatch::default(),
+            touch: None,
         }
+    }
+
+    /// Whether the quick re-centre in progress predicts with the head-pose terms (tests: it
+    /// must follow the tracker's `use_parallax`).
+    #[cfg(test)]
+    pub(crate) fn touch_up_head_terms(&self) -> Option<bool> {
+        self.touch.as_ref().map(|(b, _)| b.head_terms())
     }
 
     /// The box to pass with this frame: the fresh one, else (only while the tracker has lost
@@ -226,8 +259,114 @@ impl GazeEngine for LandmarkEngine {
         self.observation.as_ref().is_some_and(|obs| self.runs.add(target, obs))
     }
 
+    fn wants_head_movement(&self) -> bool {
+        true
+    }
+
+    fn add_head_movement_sample(&mut self, target: [f32; 2]) -> bool {
+        self.runs.head_movement_shown = true;
+        self.observation.as_ref().is_some_and(|obs| self.runs.add_head_movement(target, obs))
+    }
+
+    /// The run takes the camera set-up signature the tracker built over it before fitting.
     fn fit(&mut self) -> Result<EngineFit, FitFailure> {
+        self.runs.set_setup(self.tracker.run_setup_signature());
         self.runs.fit(&self.calibration_config)
+    }
+
+    /// The builder comes from the tracker, so its predictions use the tracker's head-terms
+    /// setting (`use_parallax`) and match what the overlay shows.
+    fn begin_touch_up(&mut self) -> bool {
+        self.touch = self.tracker.touch_up_builder().zip(self.tracker.calibration().map(LandmarkCalibration::to_bytes));
+        self.touch.is_some()
+    }
+
+    fn add_touch_up_sample(&mut self, target: [f32; 2]) -> bool {
+        match (&mut self.touch, &self.observation) {
+            (Some((b, _)), Some(obs)) => b.add_sample(target, obs),
+            _ => false,
+        }
+    }
+
+    /// Refused when the installed calibration is no longer the one the dots were measured
+    /// against (another calibration was installed, refitted or cleared in between): the
+    /// correction would land on a calibration it was not fitted for.
+    fn finish_touch_up(&mut self) -> Result<TouchUpFit, TouchUpFailure> {
+        let (b, fitted_for) = self.touch.take().ok_or_else(|| TouchUpFailure::Other("no quick re-centre is running".into()))?;
+        let mut cal = self.tracker.calibration().cloned().ok_or(TouchUpFailure::CalibrationChanged)?;
+        if cal.to_bytes() != fitted_for {
+            return Err(TouchUpFailure::CalibrationChanged);
+        }
+        let (correction, report) = b.fit(None).map_err(|e| match e {
+            TouchUpError::Degenerate => TouchUpFailure::Implausible,
+            e @ TouchUpError::NoDots { .. } => TouchUpFailure::TooFewFrames(e.to_string()),
+        })?;
+        for d in &report.dots {
+            tracing::info!(
+                "quick re-centre dot at {:.2}, {:.2}: {} frames, off by {:+.3}, {:+.3} before, {:+.3}, {:+.3} after",
+                d.target[0],
+                d.target[1],
+                d.samples,
+                d.before[0],
+                d.before[1],
+                d.after[0],
+                d.after[1]
+            );
+        }
+        cal.set_correction(Some(correction));
+        let corrected = cal.to_bytes();
+        cal.set_correction(None);
+        Ok(TouchUpFit {
+            before: report.mean_error_before,
+            after: report.mean_error_after,
+            typical: cal.nested_error().unwrap_or_else(|| cal.mean_error()),
+            dots: report.dots.len(),
+            kind: format!("{:?}", report.kind),
+            corrected,
+            uncorrected: cal.to_bytes(),
+        })
+    }
+
+    fn cancel_touch_up(&mut self) {
+        self.touch = None;
+    }
+
+    fn setup_check(&self) -> Option<SetupMatch> {
+        self.tracker.setup_check()
+    }
+
+    fn describe_calibration(&self, bytes: &[u8]) -> Option<String> {
+        let c = LandmarkCalibration::from_bytes(bytes).ok()?;
+        Some(format!(
+            "{} model ({}), held-out error {}{}",
+            c.feature_set().name(),
+            c.posture_model().name(),
+            c.nested_error().map_or_else(|| format!("{:.4} (LOTO)", c.mean_error()), |e| format!("{e:.4} (nested)")),
+            if c.correction().is_some() { ", with a quick re-centre correction" } else { "" }
+        ))
+    }
+
+    fn posture_model_of(&self, bytes: &[u8]) -> Option<PostureModelSetting> {
+        LandmarkCalibration::from_bytes(bytes).ok().and_then(|c| posture_setting(c.posture_model()))
+    }
+
+    fn set_posture_model(&mut self, model: PostureModelSetting) -> bool {
+        let m = posture_model(model);
+        let changed = self.calibration_config.posture_model != m;
+        self.calibration_config.posture_model = m;
+        changed
+    }
+
+    fn refit_pool(&mut self) -> PostureRefit {
+        let runs = self.runs.pool().runs();
+        let Some(b) = builder_for(runs, &self.calibration_config) else { return PostureRefit::Nothing };
+        match fit_builder(&b) {
+            Ok(mut f) => {
+                f.pool = Some(PoolOutcome { earlier: runs.len() - 1, total: runs.len(), fresh_start: false });
+                PostureRefit::Refitted(f)
+            }
+            Err(e) => PostureRefit::Failed(e),
+        }
     }
 
     /// Drops this run only (the committed pool is untouched). The tracker's own cancel stops a
@@ -286,6 +425,8 @@ pub struct PoolState {
     pool: RunPool,
     current: Option<PoolRun>,
     pending: Option<RunPool>,
+    /// The current run had a head-movement step (even if none of its frames was usable).
+    head_movement_shown: bool,
 }
 
 impl PoolState {
@@ -298,25 +439,42 @@ impl PoolState {
     pub fn start(&mut self, reference: LandmarkReference) {
         self.current = Some(PoolRun::new(reference));
         self.pending = None;
+        self.head_movement_shown = false;
+    }
+
+    /// The current run's sample list for `obs` at `target`: `None` without a run, for another
+    /// reference's observation, or a non-finite target.
+    fn accepts(&mut self, target: [f32; 2], obs: &LandmarkObservation) -> Option<&mut PoolRun> {
+        self.current.as_mut().filter(|run| obs.reference_id == run.reference.id && target.iter().all(|v| v.is_finite()))
     }
 
     /// Adds an observation of the current run as it came from the tracker; false without a
     /// run, for another reference's observation, or a non-finite target.
     pub fn add(&mut self, target: [f32; 2], obs: &LandmarkObservation) -> bool {
-        match self.current.as_mut() {
-            Some(run) if obs.reference_id == run.reference.id && target.iter().all(|v| v.is_finite()) => {
-                run.samples.push((target, *obs));
-                true
-            }
-            _ => false,
+        self.accepts(target, obs).map(|run| run.samples.push((target, *obs))).is_some()
+    }
+
+    /// Adds a head-movement observation of the current run (the user looks at `target` and
+    /// moves the head); false as for [`Self::add`].
+    pub fn add_head_movement(&mut self, target: [f32; 2], obs: &LandmarkObservation) -> bool {
+        self.head_movement_shown = true;
+        self.accepts(target, obs).map(|run| run.posture.push((target, *obs))).is_some()
+    }
+
+    /// The camera set-up signature of the current run.
+    pub fn set_setup(&mut self, setup: Option<gaze_landmarks::SetupSignature>) {
+        if let Some(run) = self.current.as_mut() {
+            run.setup = setup;
         }
     }
 
     /// Fits the current run (see [`fit_pooled`]); the pool it implies waits for
-    /// [`Self::commit`].
+    /// [`Self::commit`]. A run with a head-movement step reports how much the head moved.
     pub fn fit(&mut self, cfg: &LandmarkCalibrationConfig) -> Result<EngineFit, FitFailure> {
         let Some(run) = self.current.take() else { return Err(FitFailure::NoSamples) };
-        let (fit, pending) = fit_pooled(&self.pool, run, cfg)?;
+        let check = self.head_movement_shown.then(|| head_movement_check(&run.posture, cfg.min_confidence));
+        let (mut fit, pending) = fit_pooled(&self.pool, run, cfg)?;
+        fit.head_movement = check;
         self.pending = Some(pending);
         Ok(fit)
     }
@@ -332,6 +490,7 @@ impl PoolState {
     pub fn abandon(&mut self) {
         self.current = None;
         self.pending = None;
+        self.head_movement_shown = false;
     }
 
     /// The committed pool serialized, when not empty.
@@ -374,7 +533,7 @@ fn fit_with_run_out(b: &LandmarkCalibrationBuilder) -> Result<(EngineFit, Option
             EngineFit {
                 calibration: cal.to_bytes(),
                 frame_size: cal.reference().frame_size,
-                model: report.feature_set.name(),
+                model: format!("{} ({})", report.feature_set.name(), cal.posture_model().name()),
                 loto_error: report.mean_error,
                 median_error: report.median_error,
                 max_error: report.max_error,
@@ -382,6 +541,7 @@ fn fit_with_run_out(b: &LandmarkCalibrationBuilder) -> Result<(EngineFit, Option
                 dots_used: report.targets.iter().filter(|t| t.used).count(),
                 fit_seconds,
                 pool: None,
+                head_movement: None,
             },
             report.run_out_error.filter(|e| e.is_finite()),
         )),
@@ -429,23 +589,29 @@ pub fn fit_pooled(pool: &RunPool, run: PoolRun, cfg: &LandmarkCalibrationConfig)
         .and_then(|(cal, _)| transfer_error(&cal, &run, cfg.min_confidence));
     let mut all = earlier.to_vec();
     all.push(run.clone());
-    let pooled = fit_with_run_out(&builder_for(&all, cfg).expect("runs"));
+    let all_builder = builder_for(&all, cfg).expect("runs");
+    // The new run's camera view against the earlier runs' (`None` when a side has no signature).
+    let setup = all_builder.current_run_setup_match();
+    let pooled = fit_with_run_out(&all_builder);
     let extra_seconds = started.elapsed().as_secs_f64();
     let num = |e: Option<f32>| e.map_or_else(|| "n/a".to_string(), |e| format!("{e:.4}"));
+    let decision = pool_decision(transfer, solo_error, setup.map(|m| m.verdict));
     match pooled {
         Ok((mut p, run_out)) => {
-            let moved = camera_moved(transfer, solo_error);
+            let moved = decision.fresh_start;
             log_decision(
                 format!(
-                    "calibration runs: {n} earlier run(s); pooled: leave-one-run-out error {}, held-out {:.4}; earlier runs on the new run: {}; new run alone: held-out error {solo_text}; decision: {}",
+                    "calibration runs: {n} earlier run(s); pooled: leave-one-run-out error {}, held-out {:.4}; earlier runs on the new run: {}; new run alone: held-out error {solo_text}; camera view against the earlier runs: {}; decision: {} ({})",
                     num(run_out),
                     honest(&p),
                     num(transfer),
+                    describe_setup(setup.as_ref()),
                     if moved {
                         "the set-up changed (camera moved?): start a new set with this run (1 run)".to_string()
                     } else {
                         format!("add the run ({} runs)", n + 1)
-                    }
+                    },
+                    decision.reason
                 ),
                 false,
             );
@@ -466,8 +632,9 @@ pub fn fit_pooled(pool: &RunPool, run: PoolRun, cfg: &LandmarkCalibrationConfig)
             // the new run's own calibration is used this time.
             log_decision(
                 format!(
-                    "calibration runs: {n} earlier run(s); the pooled fit failed ({e}); earlier runs on the new run: {}; new run alone: held-out error {solo_text}; decision: add the run ({} runs), use its own calibration this time",
+                    "calibration runs: {n} earlier run(s); the pooled fit failed ({e}); earlier runs on the new run: {}; new run alone: held-out error {solo_text}; camera view against the earlier runs: {}; decision: add the run ({} runs), use its own calibration this time",
                     num(transfer),
+                    describe_setup(setup.as_ref()),
                     n + 1
                 ),
                 true,

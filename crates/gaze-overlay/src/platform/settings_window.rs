@@ -18,7 +18,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, CreateFontIndirectW, DeleteObject, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, SetBkColor};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DeleteDC,
+    DeleteObject, GetDC, GetPixel, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect, ReleaseDC, SelectObject, SetBkColor,
+    SetTextColor,
+};
 use windows::Win32::UI::Controls::{
     HKM_GETHOTKEY, HKM_SETHOTKEY, HOTKEY_CLASSW, ICC_BAR_CLASSES, ICC_HOTKEY_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
@@ -32,7 +36,8 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, Syste
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, ES_AUTOHSCROLL, ES_NUMBER, ES_READONLY, GetDlgCtrlID, GetWindowRect,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, ES_AUTOHSCROLL, ES_NUMBER, ES_READONLY, GWL_STYLE, GetClientRect, GetDlgCtrlID,
+    GetWindowLongW, GetWindowRect, WM_CTLCOLORBTN, WM_PRINT,
     GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IsChild, IsDialogMessageW, IsIconic,
     IsWindowVisible, LoadCursorW, MSG, NONCLIENTMETRICSW, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_RESTORE, SW_SHOW,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
@@ -76,7 +81,15 @@ thread_local! {
     static TABS: Cell<isize> = const { Cell::new(0) };
     /// The control that had the focus when the window was deactivated.
     static LAST_FOCUS: Cell<isize> = const { Cell::new(0) };
+    /// The tab page's colour and a solid brush of it (0 = not measured; owned by the window).
+    static PAGE_BRUSH: Cell<(u32, isize)> = const { Cell::new((0, 0)) };
+    /// Text controls showing a problem (drawn in [`ERROR_TEXT`]).
+    static ERRORS: RefCell<HashSet<u16>> = RefCell::new(HashSet::new());
 }
+
+/// The colour of a status line that reports a problem (the dark red Windows uses for errors,
+/// readable on light backgrounds).
+const ERROR_TEXT: COLORREF = COLORREF(0x001C_2BC4);
 
 fn push(ev: UiEvent) {
     EVENTS.with(|q| {
@@ -165,12 +178,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC => {
-            // Labels, check boxes and sliders on the (window-coloured) tab page.
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            // Labels, check boxes, sliders, read-only boxes and button corners sit on the tab
+            // page: they take its colour (measured from the tab control, see `page_colour`).
+            let (colour, brush) = PAGE_BRUSH.with(Cell::get);
+            // SAFETY: lParam is the control's window; a plain query.
+            let id = unsafe { GetDlgCtrlID(hwnd_of(lparam.0)) } as u16;
+            let error = ERRORS.with(|e| e.try_borrow().is_ok_and(|e| e.contains(&id)));
             // SAFETY: wParam is the control's DC for this message; system colours are plain queries.
             unsafe {
-                SetBkColor(HDC(wparam.0 as *mut core::ffi::c_void), COLORREF(GetSysColor(COLOR_WINDOW)));
-                LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+                let dc = HDC(wparam.0 as *mut core::ffi::c_void);
+                SetTextColor(dc, if error { ERROR_TEXT } else { COLORREF(GetSysColor(COLOR_WINDOWTEXT)) });
+                if brush == 0 {
+                    SetBkColor(HDC(wparam.0 as *mut core::ffi::c_void), COLORREF(GetSysColor(COLOR_WINDOW)));
+                    LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+                } else {
+                    SetBkColor(HDC(wparam.0 as *mut core::ffi::c_void), COLORREF(colour));
+                    LRESULT(brush)
+                }
             }
         }
         WM_CLOSE => {
@@ -218,6 +243,8 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYS
 const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_CONTROLPARENT.0 | WS_EX_APPWINDOW.0);
 /// `SS_NOPREFIX`: show `&` in dynamic texts (paths) literally.
 const SS_NOPREFIX: u32 = 0x80;
+/// `SS_PATHELLIPSIS`: shorten a long path in the middle.
+const SS_PATHELLIPSIS: u32 = 0x8000;
 /// `TBM_GETPOS` (`WM_USER`).
 const TBM_GETPOS: u32 = 0x400;
 /// Extra height of a drop-down list below its box, logical pixels.
@@ -241,8 +268,9 @@ fn register_class() -> windows::core::Result<HINSTANCE> {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             hCursor: cursor,
-            // COLOR_WINDOW + 1, the documented way to name a system colour brush here.
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut core::ffi::c_void),
+            // COLOR_BTNFACE + 1 (the dialog colour), the documented way to name a system colour
+            // brush here.
+            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut core::ffi::c_void),
             lpszClassName: CLASS_NAME,
             ..Default::default()
         };
@@ -283,6 +311,33 @@ fn outer_size(dpi: u32) -> [i32; 2] {
         return [c[2] + 16, c[3] + 40];
     }
     [r.right - r.left, r.bottom - r.top]
+}
+
+/// The colour in the middle of the tab control's page area, as `COLORREF` bits (the window
+/// colour if it cannot be measured).
+fn page_colour(tabs: HWND) -> u32 {
+    // SAFETY: GDI objects created and released here; WM_PRINT asks our own tab control to
+    // draw itself (background and client area only) into the memory DC.
+    unsafe {
+        let fallback = GetSysColor(COLOR_WINDOW);
+        let mut rc = RECT::default();
+        if GetClientRect(tabs, &mut rc).is_err() || rc.right < 40 || rc.bottom < 80 {
+            return fallback;
+        }
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, rc.right, rc.bottom);
+        let old = SelectObject(mem, bmp.into());
+        // PRF_ERASEBKGND | PRF_CLIENT.
+        SendMessageW(tabs, WM_PRINT, Some(WPARAM(mem.0 as usize)), Some(LPARAM(0x8 | 0x4)));
+        let c = GetPixel(mem, rc.right / 2, rc.bottom * 2 / 3);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        // CLR_INVALID when the point could not be read.
+        if c.0 == 0xFFFF_FFFF { fallback } else { c.0 }
+    }
 }
 
 /// The message font at `dpi`.
@@ -331,15 +386,19 @@ pub struct SettingsWindow {
 impl SettingsWindow {
     /// Creates the window, hidden, on the monitor under the cursor.
     pub fn create() -> windows::core::Result<Self> {
+        Self::create_with(EX_STYLE, cursor_monitor())
+    }
+
+    /// Creates the window hidden, centred in `work` (a monitor's work area at `dpi`).
+    fn create_with(ex_style: WINDOW_EX_STYLE, (work, dpi): (super::monitor::RectI, u32)) -> windows::core::Result<Self> {
         init_common_controls();
         let hinst = register_class()?;
-        let (work, dpi) = cursor_monitor();
         let [w, h] = outer_size(dpi);
         let x = work.left + (work.width() as i32 - w).max(0) / 2;
         let y = work.top + (work.height() as i32 - h).max(0) / 2;
         // SAFETY: registered class, static strings; created without WS_VISIBLE, so nothing is
         // shown or activated until `show`.
-        let hwnd = unsafe { CreateWindowExW(EX_STYLE, CLASS_NAME, w!("gaze-overlay settings"), STYLE, x, y, w, h, None, None, Some(hinst), None) }?;
+        let hwnd = unsafe { CreateWindowExW(ex_style, CLASS_NAME, w!("gaze-overlay settings"), STYLE, x, y, w, h, None, None, Some(hinst), None) }?;
         let mut win = Self {
             hwnd,
             tabs: HWND::default(),
@@ -400,6 +459,7 @@ impl SettingsWindow {
             let (class, style, ex) = match item.kind {
                 Kind::Label => (WC_STATICW, 0, 0),
                 Kind::Text | Kind::Value => (WC_STATICW, SS_NOPREFIX, 0),
+                Kind::Path => (WC_STATICW, SS_NOPREFIX | SS_PATHELLIPSIS, 0),
                 Kind::Combo => (WC_COMBOBOXW, CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | WS_TABSTOP.0, 0),
                 Kind::Slider => (TRACKBAR_CLASSW, TBS_HORZ | TBS_NOTICKS | WS_TABSTOP.0, 0),
                 Kind::Check => (WC_BUTTONW, BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, 0),
@@ -564,7 +624,7 @@ impl SettingsWindow {
                 let _ = SetWindowPos(c.hwnd, None, r[0], r[1], r[2], r[3], SWP_NOZORDER | SWP_NOACTIVATE);
                 if c.item.kind == Kind::List {
                     let w = r[2] - settings_layout::scale([0, 0, 0, 24], self.dpi)[3];
-                    for (i, share) in [0.36f32, 0.24, 0.18, 0.22].iter().enumerate() {
+                    for (i, share) in [0.36f32, 0.16, 0.16, 0.32].iter().enumerate() {
                         SendMessageW(c.hwnd, LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM((w as f32 * share) as isize)));
                     }
                 }
@@ -573,7 +633,28 @@ impl SettingsWindow {
                 let _ = DeleteObject(old.into());
             }
         }
+        self.update_page_brush();
         self.check_tab_area();
+    }
+
+    /// Measures the colour of the tab page (the visual style's, which is not a system colour)
+    /// by rendering the tab control into a small bitmap, and keeps a brush of it for the
+    /// controls on the page.
+    fn update_page_brush(&mut self) {
+        let colour = page_colour(self.tabs);
+        let (old_colour, old_brush) = PAGE_BRUSH.with(Cell::get);
+        if old_brush != 0 && old_colour == colour {
+            return;
+        }
+        // SAFETY: a solid brush owned by this window; the old one is deleted after the new one
+        // is in place (controls repaint with the new one).
+        unsafe {
+            let brush = CreateSolidBrush(COLORREF(colour));
+            PAGE_BRUSH.with(|c| c.set((colour, brush.0 as isize)));
+            if old_brush != 0 {
+                let _ = DeleteObject(HBRUSH(old_brush as *mut core::ffi::c_void).into());
+            }
+        }
     }
 
     /// Logs when the tab headers would cover the first row (a much larger font than usual).
@@ -615,7 +696,9 @@ impl SettingsWindow {
             let show = c.item.page == self.page && !self.hidden.contains(&c.item.id);
             // SAFETY: showing/hiding our own children.
             unsafe {
-                let visible = IsWindowVisible(c.hwnd).as_bool();
+                // The control's own WS_VISIBLE (IsWindowVisible is false for every child while
+                // the window is hidden, so it would never hide the previous page's controls).
+                let visible = GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
                 if show != visible {
                     let _ = ShowWindow(c.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
                     focus_lost |= !show && c.hwnd == focus;
@@ -660,6 +743,15 @@ impl SettingsWindow {
         let changed = if visible { self.hidden.remove(&id) } else { self.hidden.insert(id) };
         if changed {
             self.apply_page();
+        }
+    }
+
+    /// Shows the text of control `id` as a problem (dark red) or normally.
+    pub fn set_error(&self, id: u16, error: bool) {
+        let changed = ERRORS.with(|e| e.try_borrow_mut().is_ok_and(|mut e| if error { e.insert(id) } else { e.remove(&id) }));
+        if changed && let Some(h) = self.get(id) {
+            // SAFETY: repainting our own child.
+            let _ = unsafe { InvalidateRect(Some(h), None, true) };
         }
     }
 
@@ -829,9 +921,14 @@ impl Drop for SettingsWindow {
         DIALOG.with(|c| c.set(0));
         TABS.with(|c| c.set(0));
         LAST_FOCUS.with(|c| c.set(0));
+        ERRORS.with(|e| e.borrow_mut().clear());
+        let (_, brush) = PAGE_BRUSH.with(|c| c.replace((0, 0)));
         // SAFETY: our window (destroys its children) and the GDI objects we created; each once.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
+            if brush != 0 {
+                let _ = DeleteObject(HBRUSH(brush as *mut core::ffi::c_void).into());
+            }
             if !self.font.is_invalid() {
                 let _ = DeleteObject(self.font.into());
             }
@@ -841,6 +938,10 @@ impl Drop for SettingsWindow {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "settings_snapshot.rs"]
+mod snapshot;
 
 #[cfg(test)]
 mod tests {

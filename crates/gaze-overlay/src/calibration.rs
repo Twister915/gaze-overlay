@@ -14,6 +14,16 @@
 //!                                    │ timeout, persistent run: Collect(0) anyway
 //! ```
 //!
+//! With a head-movement step ([`CalibrationFlow::with_head_movement`]) the run ends with the
+//! dot back at the centre, where the user keeps looking while moving the head:
+//!
+//! ```text
+//! … Collect(n-1) ──► HeadTravel ──BeginHeadMovement──► HeadMove ──EndHeadMovement, Finish──► Computing …
+//! ```
+//!
+//! A quick re-centre ([`CalibrationFlow::touch_up`]) is the same machine with three dots, a
+//! short intro, no reference wait and no head-movement step.
+//!
 //! The app calls [`CalibrationFlow::update`] every loop iteration and forwards the returned
 //! [`CalibrationAction`]s to the backend. Phases advance by at most one step per `update`
 //! call; if the app stalled (e.g. a tray menu was open), the next phase starts at the current
@@ -63,6 +73,25 @@ impl CalibrationTimings {
 
 /// Overshoot beyond which a late phase transition restarts timing from "now".
 const MAX_CATCH_UP: f64 = 0.1;
+
+/// Where the head-movement step's dot is.
+pub const HEAD_MOVEMENT_POS: [f32; 2] = [0.5, 0.5];
+
+/// Seconds of instructions before a quick re-centre's first dot.
+pub const TOUCH_UP_INTRO_SECONDS: f64 = 2.0;
+
+/// Shortest time a quick re-centre's result card stays up.
+pub const TOUCH_UP_RESULT_SECONDS: f64 = 5.0;
+
+/// Distance of a quick re-centre's corner dots from the screen edges (normalized).
+pub const TOUCH_UP_INSET: f32 = 0.2;
+
+/// A quick re-centre's dots: the centre, then the top-left and bottom-right corners inset by
+/// [`TOUCH_UP_INSET`] (opposite corners, so a scale error shows as well as an offset).
+pub fn touch_up_targets() -> Vec<[f32; 2]> {
+    let (lo, hi) = (TOUCH_UP_INSET, 1.0 - TOUCH_UP_INSET);
+    vec![[0.5, 0.5], [lo, lo], [hi, hi]]
+}
 
 /// Calibration target layout: the first is the screen centre, the rest are shuffled
 /// deterministically from `seed`.
@@ -155,6 +184,15 @@ pub enum CalibrationAction {
         /// Target index.
         index: usize,
     },
+    /// Call `begin_head_movement(index, pos)`.
+    BeginHeadMovement {
+        /// Dot index (one past the last target).
+        index: usize,
+        /// Normalized position.
+        pos: [f32; 2],
+    },
+    /// Call `end_head_movement()`.
+    EndHeadMovement,
     /// Call `finish_calibration()`.
     Finish,
     /// Call `begin_reference()`; if it returns `false`, call
@@ -178,6 +216,10 @@ pub enum Phase {
     WaitReference,
     /// Collecting samples for target `n`.
     Collect(usize),
+    /// The dot returns to the centre for the head-movement step.
+    HeadTravel,
+    /// The head-movement step.
+    HeadMove,
     /// Waiting for the backend's result.
     Computing,
     /// Showing the result card.
@@ -193,6 +235,21 @@ pub enum CalibrationView<'a> {
     Intro {
         /// Progress through the intro, 0..1.
         t: f32,
+        /// A quick re-centre rather than a calibration.
+        touch_up: bool,
+        /// The run ends with the head-movement step.
+        head_movement: bool,
+    },
+    /// The head-movement step's dot.
+    HeadMovement {
+        /// Where to draw it now (interpolated while it returns to the centre), normalized.
+        pos: [f32; 2],
+        /// Return progress 0..1 (1 during the step).
+        travel: f32,
+        /// Progress through the step 0..1 (0 while returning).
+        progress: f32,
+        /// Seconds left in the step.
+        remaining: f32,
     },
     /// A target.
     Target {
@@ -222,6 +279,8 @@ pub enum CalibrationView<'a> {
         result: &'a Result<CalibrationSummary, String>,
         /// Progress through the result card, 0..1.
         t: f32,
+        /// The result of a quick re-centre.
+        touch_up: bool,
     },
     /// Nothing to draw.
     Done,
@@ -250,13 +309,46 @@ pub struct CalibrationFlow {
     result: Option<Result<CalibrationSummary, String>>,
     cancelled: bool,
     wait: Option<ReferenceWait>,
+    /// Seconds of the head-movement step (0 = none).
+    head_movement: f64,
+    /// A quick re-centre.
+    touch_up: bool,
 }
 
 impl CalibrationFlow {
     /// Starts a new run at time `now` (the app must have called `begin_calibration()`).
     pub fn new(targets: Vec<[f32; 2]>, timings: CalibrationTimings, now: f64) -> Self {
         assert!(!targets.is_empty(), "calibration needs at least one target");
-        Self { targets, timings, phase: Phase::Intro, phase_start: now, result: None, cancelled: false, wait: None }
+        Self {
+            targets,
+            timings,
+            phase: Phase::Intro,
+            phase_start: now,
+            result: None,
+            cancelled: false,
+            wait: None,
+            head_movement: 0.0,
+            touch_up: false,
+        }
+    }
+
+    /// Starts a quick re-centre at `now` (the app must have called `begin_touch_up()`): the
+    /// [`touch_up_targets`], a [`TOUCH_UP_INTRO_SECONDS`] intro, `timings`' travel and collect
+    /// times.
+    pub fn touch_up(timings: CalibrationTimings, now: f64) -> Self {
+        let timings = CalibrationTimings { intro: TOUCH_UP_INTRO_SECONDS.min(timings.intro), ..timings };
+        Self { touch_up: true, ..Self::new(touch_up_targets(), timings, now) }
+    }
+
+    /// Ends the run with the head-movement step for `seconds` (0 or less: none).
+    pub fn with_head_movement(mut self, seconds: f64) -> Self {
+        self.head_movement = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+        self
+    }
+
+    /// True for a quick re-centre.
+    pub fn is_touch_up(&self) -> bool {
+        self.touch_up
     }
 
     /// Makes the first dot wait for the head reference (see the module docs): when it has
@@ -323,8 +415,12 @@ impl CalibrationFlow {
             Phase::Travel(_) => self.timings.travel,
             Phase::WaitReference => self.timings.reference_timeout,
             Phase::Collect(_) => self.timings.collect,
+            Phase::HeadTravel => self.timings.travel,
+            Phase::HeadMove => self.head_movement,
             Phase::Computing => self.timings.compute_timeout,
             Phase::Result => match &self.result {
+                // Before and after numbers take a moment to read.
+                Some(Ok(s)) if s.touch_up.is_some() => self.timings.result.max(TOUCH_UP_RESULT_SECONDS),
                 // Good news reads at a glance; problems and advice need time to read.
                 Some(Ok(s)) if matches!(s.grade, CalibrationGrade::Excellent | CalibrationGrade::Good) => self.timings.result,
                 Some(_) => self.timings.result.max(RESULT_READ_SECONDS),
@@ -376,10 +472,21 @@ impl CalibrationFlow {
                 actions.push(CalibrationAction::EndTarget { index: i });
                 if i + 1 < self.targets.len() {
                     self.enter(Phase::Travel(i + 1), end, now);
+                } else if self.head_movement > 0.0 && !self.touch_up {
+                    self.enter(Phase::HeadTravel, end, now);
                 } else {
                     actions.push(CalibrationAction::Finish);
                     self.enter(Phase::Computing, end, now);
                 }
+            }
+            Phase::HeadTravel => {
+                actions.push(CalibrationAction::BeginHeadMovement { index: self.targets.len(), pos: HEAD_MOVEMENT_POS });
+                self.enter(Phase::HeadMove, end, now);
+            }
+            Phase::HeadMove => {
+                actions.push(CalibrationAction::EndHeadMovement);
+                actions.push(CalibrationAction::Finish);
+                self.enter(Phase::Computing, end, now);
             }
             Phase::Computing => {
                 // Timed out waiting for the backend.
@@ -411,8 +518,9 @@ impl CalibrationFlow {
     pub fn fail(&mut self, reason: String, now: f64) -> Vec<CalibrationAction> {
         let mut actions = Vec::new();
         match self.phase {
-            Phase::Intro | Phase::Travel(_) | Phase::WaitReference => {}
+            Phase::Intro | Phase::Travel(_) | Phase::WaitReference | Phase::HeadTravel => {}
             Phase::Collect(i) => actions.push(CalibrationAction::EndTarget { index: i }),
+            Phase::HeadMove => actions.push(CalibrationAction::EndHeadMovement),
             Phase::Computing | Phase::Result | Phase::Done => return actions,
         }
         self.result = Some(Err(reason));
@@ -421,14 +529,17 @@ impl CalibrationFlow {
     }
 
     /// Cancels. Returns the backend calls to make *before* `cancel_calibration()` (an
-    /// `EndTarget` if a target is open) followed by `Closed`. Idempotent.
+    /// `EndTarget` if a target is open, an `EndHeadMovement` during that step) followed by
+    /// `Closed`. Idempotent.
     pub fn cancel(&mut self, now: f64) -> Vec<CalibrationAction> {
         let mut actions = Vec::new();
         if self.phase == Phase::Done {
             return actions;
         }
-        if let Phase::Collect(i) = self.phase {
-            actions.push(CalibrationAction::EndTarget { index: i });
+        match self.phase {
+            Phase::Collect(i) => actions.push(CalibrationAction::EndTarget { index: i }),
+            Phase::HeadMove => actions.push(CalibrationAction::EndHeadMovement),
+            _ => {}
         }
         actions.push(CalibrationAction::Closed);
         self.cancelled = true;
@@ -448,7 +559,10 @@ impl CalibrationFlow {
             },
             Phase::Travel(i) => CalibrationStage::Travel { index: i, pos: self.targets[i] },
             Phase::WaitReference => CalibrationStage::WaitReference { index: 0, pos: self.targets[0] },
+            Phase::Collect(i) if self.touch_up => CalibrationStage::TouchUp { index: i, pos: self.targets[i] },
             Phase::Collect(i) => CalibrationStage::Collect { index: i, pos: self.targets[i] },
+            Phase::HeadTravel => CalibrationStage::Travel { index: self.targets.len(), pos: HEAD_MOVEMENT_POS },
+            Phase::HeadMove => CalibrationStage::Posture { index: self.targets.len(), pos: HEAD_MOVEMENT_POS },
             Phase::Computing => CalibrationStage::Computing,
             Phase::Result => CalibrationStage::Result,
             Phase::Done => CalibrationStage::Closed,
@@ -466,7 +580,29 @@ impl CalibrationFlow {
         let elapsed = (now - self.phase_start).max(0.0);
         let frac = |d: f64| if d > 0.0 { (elapsed / d).clamp(0.0, 1.0) as f32 } else { 1.0 };
         match self.phase {
-            Phase::Intro => CalibrationView::Intro { t: frac(self.timings.intro) },
+            Phase::Intro => CalibrationView::Intro {
+                t: frac(self.timings.intro),
+                touch_up: self.touch_up,
+                head_movement: self.head_movement > 0.0 && !self.touch_up,
+            },
+            Phase::HeadTravel => {
+                let t = frac(self.timings.travel);
+                let from = self.targets[self.targets.len() - 1];
+                let to = HEAD_MOVEMENT_POS;
+                let k = ease_in_out((t / 0.6).min(1.0));
+                CalibrationView::HeadMovement {
+                    pos: [from[0] + (to[0] - from[0]) * k, from[1] + (to[1] - from[1]) * k],
+                    travel: t,
+                    progress: 0.0,
+                    remaining: self.head_movement as f32,
+                }
+            }
+            Phase::HeadMove => CalibrationView::HeadMovement {
+                pos: HEAD_MOVEMENT_POS,
+                travel: 1.0,
+                progress: frac(self.head_movement),
+                remaining: (self.head_movement - elapsed).max(0.0) as f32,
+            },
             Phase::Travel(i) => {
                 let t = frac(self.timings.travel);
                 // Move during the first 60% of the travel phase, then settle.
@@ -503,7 +639,7 @@ impl CalibrationFlow {
             },
             Phase::Computing => CalibrationView::Computing { elapsed: elapsed as f32 },
             Phase::Result => match &self.result {
-                Some(r) => CalibrationView::Result { result: r, t: frac(self.duration(Phase::Result)) },
+                Some(r) => CalibrationView::Result { result: r, t: frac(self.duration(Phase::Result)), touch_up: self.touch_up },
                 None => CalibrationView::Done,
             },
             Phase::Done => CalibrationView::Done,
@@ -640,7 +776,7 @@ mod tests {
     }
 
     fn summary() -> CalibrationSummary {
-        CalibrationSummary { mean_error: 0.02, grade: CalibrationGrade::Excellent, points_used: 3, points_total: 3, notes: Vec::new() }
+        CalibrationSummary { mean_error: 0.02, grade: CalibrationGrade::Excellent, points_used: 3, points_total: 3, notes: Vec::new(), touch_up: None }
     }
 
     #[test]
@@ -733,7 +869,7 @@ mod tests {
     fn views_during_sequence() {
         let targets = vec![[0.5, 0.5], [0.1, 0.9]];
         let mut f = CalibrationFlow::new(targets, timings(), 0.0);
-        assert!(matches!(f.view(1.0), CalibrationView::Intro { t } if (t - 0.5).abs() < 1e-6));
+        assert!(matches!(f.view(1.0), CalibrationView::Intro { t, .. } if (t - 0.5).abs() < 1e-6));
         f.update(2.0); // -> Travel(0)
         match f.view(2.4) {
             CalibrationView::Target { index: 0, collecting: false, pos, total: 2, .. } => assert_eq!(pos, [0.5, 0.5]),
@@ -852,6 +988,161 @@ mod tests {
         assert_eq!(a, vec![CalibrationAction::EndTarget { index: 0 }]);
         assert_eq!(f.phase(), Phase::Travel(1));
         assert!(f.update(30.5).is_empty());
+    }
+
+    /// Runs `f` to the end at 10 ms steps from `t0`, delivering `Ok(summary())` when computing;
+    /// returns the actions with their times and the stages seen (in order, without repeats).
+    fn run_through(f: &mut CalibrationFlow, t0: f64) -> (Vec<(f64, CalibrationAction)>, Vec<CalibrationStage>) {
+        let mut log = Vec::new();
+        let mut stages = vec![f.stage()];
+        let mut t = t0;
+        while t < t0 + 200.0 && !f.is_finished() {
+            for a in f.update(t) {
+                log.push((t, a));
+            }
+            if f.phase() == Phase::Computing {
+                assert!(f.deliver_result(Ok(summary()), t));
+            }
+            if stages.last() != Some(&f.stage()) {
+                stages.push(f.stage());
+            }
+            t = ((t + 0.01) * 100.0).round() / 100.0;
+        }
+        (log, stages)
+    }
+
+    #[test]
+    fn the_head_movement_step_ends_the_run() {
+        let targets = vec![[0.5, 0.5], [0.1, 0.9]];
+        let mut f = CalibrationFlow::new(targets.clone(), timings(), 0.0).with_head_movement(10.0);
+        assert!(matches!(f.view(0.5), CalibrationView::Intro { touch_up: false, head_movement: true, .. }));
+        let (log, stages) = run_through(&mut f, 0.0);
+        let actions: Vec<_> = log.iter().map(|(_, a)| a.clone()).collect();
+        assert_eq!(
+            actions,
+            vec![
+                CalibrationAction::BeginTarget { index: 0, pos: targets[0] },
+                CalibrationAction::EndTarget { index: 0 },
+                CalibrationAction::BeginTarget { index: 1, pos: targets[1] },
+                CalibrationAction::EndTarget { index: 1 },
+                CalibrationAction::BeginHeadMovement { index: 2, pos: HEAD_MOVEMENT_POS },
+                CalibrationAction::EndHeadMovement,
+                CalibrationAction::Finish,
+                CalibrationAction::Closed,
+            ]
+        );
+        // Intro 2, two dots of 0.75 + 1, the return to the centre 0.75, then 10 s.
+        let at = |a: &CalibrationAction| log.iter().find(|(_, x)| x == a).map(|(t, _)| *t).unwrap();
+        assert!((at(&CalibrationAction::BeginHeadMovement { index: 2, pos: HEAD_MOVEMENT_POS }) - 6.25).abs() < 0.02);
+        assert!((at(&CalibrationAction::Finish) - 16.25).abs() < 0.02);
+        let labels: Vec<_> = stages.iter().map(CalibrationStage::label).collect();
+        assert_eq!(labels, ["intro", "travel", "collect", "travel", "collect", "travel", "posture", "result", "closed"]);
+        assert!(stages.contains(&CalibrationStage::Posture { index: 2, pos: HEAD_MOVEMENT_POS }));
+
+        // Views: the dot returns from the last target, then shows the step's progress.
+        let mut f = CalibrationFlow::new(targets, timings(), 0.0).with_head_movement(10.0);
+        for t in [2.0, 2.75, 3.75, 4.5, 5.5] {
+            f.update(t);
+        }
+        assert_eq!(f.phase(), Phase::HeadTravel);
+        assert!(matches!(f.view(5.5), CalibrationView::HeadMovement { pos: [0.1, 0.9], progress: 0.0, .. }));
+        assert_eq!(f.update(6.25), vec![CalibrationAction::BeginHeadMovement { index: 2, pos: HEAD_MOVEMENT_POS }]);
+        match f.view(8.75) {
+            CalibrationView::HeadMovement { pos, travel, progress, remaining } => {
+                assert_eq!((pos, travel), (HEAD_MOVEMENT_POS, 1.0));
+                assert!((progress - 0.25).abs() < 1e-6 && (remaining - 7.5).abs() < 1e-5, "{progress} {remaining}");
+            }
+            v => panic!("{v:?}"),
+        }
+        assert_eq!(f.next_deadline(), Some(16.25));
+    }
+
+    #[test]
+    fn the_head_movement_step_switched_off() {
+        for seconds in [0.0, -1.0, f64::NAN] {
+            let mut f = CalibrationFlow::new(vec![[0.5, 0.5]], timings(), 0.0).with_head_movement(seconds);
+            assert!(matches!(f.view(0.5), CalibrationView::Intro { head_movement: false, .. }));
+            let (log, stages) = run_through(&mut f, 0.0);
+            assert!(log.iter().all(|(_, a)| !matches!(a, CalibrationAction::BeginHeadMovement { .. } | CalibrationAction::EndHeadMovement)));
+            assert!(stages.iter().all(|s| s.label() != "posture"));
+            assert!((log.iter().find(|(_, a)| *a == CalibrationAction::Finish).unwrap().0 - 3.75).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn cancel_and_fail_at_every_stage_of_a_run_with_the_head_movement_step() {
+        // Times inside each phase of a 2-dot run with a 10 s step (see the test above).
+        let cases: [(f64, Phase, Vec<CalibrationAction>); 8] = [
+            (1.0, Phase::Intro, vec![]),
+            (2.5, Phase::Travel(0), vec![]),
+            (3.0, Phase::Collect(0), vec![CalibrationAction::EndTarget { index: 0 }]),
+            (4.0, Phase::Travel(1), vec![]),
+            (5.0, Phase::Collect(1), vec![CalibrationAction::EndTarget { index: 1 }]),
+            (6.0, Phase::HeadTravel, vec![]),
+            (10.0, Phase::HeadMove, vec![CalibrationAction::EndHeadMovement]),
+            (16.5, Phase::Computing, vec![]),
+        ];
+        for (t, phase, open) in cases {
+            let run_to = |f: &mut CalibrationFlow| {
+                let mut s = 0.0;
+                while s <= t {
+                    f.update(s);
+                    s = ((s + 0.01) * 100.0).round() / 100.0;
+                }
+                assert_eq!(f.phase(), phase, "at {t}");
+            };
+            let mut f = CalibrationFlow::new(vec![[0.5, 0.5], [0.1, 0.9]], timings(), 0.0).with_head_movement(10.0);
+            run_to(&mut f);
+            let mut expected = open.clone();
+            expected.push(CalibrationAction::Closed);
+            assert_eq!(f.cancel(t), expected, "cancel in {phase:?}");
+            assert!(f.is_finished() && f.was_cancelled() && f.update(t + 100.0).is_empty());
+            // A backend failure ends the same open step (nothing once computing).
+            let mut f = CalibrationFlow::new(vec![[0.5, 0.5], [0.1, 0.9]], timings(), 0.0).with_head_movement(10.0);
+            run_to(&mut f);
+            assert_eq!(f.fail("lost".into(), t), open, "fail in {phase:?}");
+            if phase != Phase::Computing {
+                assert_eq!(f.phase(), Phase::Result);
+            }
+        }
+        // On the result card: nothing open, just closed.
+        let mut f = CalibrationFlow::new(vec![[0.5, 0.5]], timings(), 0.0).with_head_movement(1.0);
+        for t in [2.0, 2.75, 3.75, 4.5, 5.5] {
+            f.update(t);
+        }
+        assert!(f.deliver_result(Ok(summary()), 5.6));
+        assert_eq!(f.cancel(5.7), vec![CalibrationAction::Closed]);
+    }
+
+    #[test]
+    fn a_quick_recentre_shows_three_dots_and_reads_its_result() {
+        // The head-movement step never applies to a quick re-centre.
+        let mut f = CalibrationFlow::touch_up(timings(), 0.0).with_head_movement(10.0);
+        assert!(f.is_touch_up());
+        assert_eq!(f.targets(), touch_up_targets().as_slice());
+        assert_eq!(touch_up_targets(), vec![[0.5, 0.5], [0.2, 0.2], [0.8, 0.8]]);
+        assert!(matches!(f.view(0.1), CalibrationView::Intro { touch_up: true, head_movement: false, .. }));
+        let (log, stages) = run_through(&mut f, 0.0);
+        let begins: Vec<_> = log.iter().filter_map(|(t, a)| matches!(a, CalibrationAction::BeginTarget { .. }).then_some(*t)).collect();
+        // A 2 s intro (the configured one is longer only for calibrations), then 1.75 s a dot.
+        assert_eq!(begins.len(), 3);
+        assert!((begins[0] - 2.75).abs() < 0.02, "{begins:?}");
+        assert!(log.iter().all(|(_, a)| !matches!(a, CalibrationAction::BeginHeadMovement { .. } | CalibrationAction::StartReference)));
+        let labels: Vec<_> = stages.iter().map(CalibrationStage::label).collect();
+        assert_eq!(labels, ["intro", "travel", "touchup", "travel", "touchup", "travel", "touchup", "result", "closed"]);
+        assert!(stages.contains(&CalibrationStage::TouchUp { index: 2, pos: [0.8, 0.8] }));
+        // A configured intro shorter than 2 s is kept.
+        let short = CalibrationFlow::touch_up(CalibrationTimings { intro: 1.0, ..timings() }, 0.0);
+        assert_eq!(short.next_deadline(), Some(1.0));
+        // Its result card stays long enough to read the before and after numbers.
+        let mut f = CalibrationFlow::touch_up(timings(), 0.0);
+        for t in [2.0, 2.75, 3.75, 4.5, 5.5, 6.25, 7.25] {
+            f.update(t);
+        }
+        assert_eq!(f.phase(), Phase::Computing);
+        let s = CalibrationSummary { touch_up: Some(crate::backend::TouchUpSummary { before: 0.15, after: 0.04, applied: true }), ..summary() };
+        assert!(f.deliver_result(Ok(s), 7.5));
+        assert_eq!(f.next_deadline(), Some(7.5 + TOUCH_UP_RESULT_SECONDS));
     }
 
     #[test]

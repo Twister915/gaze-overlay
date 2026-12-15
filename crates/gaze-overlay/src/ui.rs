@@ -498,6 +498,10 @@ fn card(state: &UiState<'_>, text: &mut dyn TextMeasurer, title: &str, body: &st
 /// Human-readable calibration result text `(title, body)`.
 pub fn result_text(result: &Result<CalibrationSummary, String>, screen: [f32; 2]) -> (String, String) {
     match result {
+        Ok(CalibrationSummary { touch_up: Some(t), .. }) => {
+            let (title, lines) = crate::messages::touch_up_lines(t);
+            (title, lines.join("\n"))
+        }
         Ok(s) => {
             let pct = s.mean_error * 100.0;
             // Normalized units span width on x and height on y; quote pixels against the diagonal-ish
@@ -534,16 +538,48 @@ fn build_calibration(state: &UiState<'_>, view: &CalibrationView<'_>, text: &mut
         }
     };
     match view {
-        CalibrationView::Intro { t } => {
+        CalibrationView::Intro { t, touch_up, head_movement } => {
             let fade = (t * 8.0).min(1.0);
             backdrop(fade, out);
+            if *touch_up {
+                let body = format!("{}\nSit as you normally do. {} to cancel.", crate::messages::TOUCH_UP_PROMPT, state.cancel_hint);
+                card(state, text, "Quick re-centre", &body, fade, center, out);
+                return;
+            }
             // Not "keep your head still": a still head during calibration leaves the head-pose
             // terms unfitted, and gaze then drifts once the head moves while playing.
+            let last = if *head_movement { "\nAt the end, keep looking at the centre dot and move your head." } else { "" };
             let body = format!(
-                "Look at each dot until it fills.\nLet your head turn toward it a little, as when playing.\nSit at your normal distance. {} to cancel.",
+                "Look at each dot until it fills.\nLet your head turn toward it a little, as when playing.{last}\nSit at your normal distance. {} to cancel.",
                 state.cancel_hint
             );
             card(state, text, "Calibration", &body, fade, center, out);
+        }
+        CalibrationView::HeadMovement { pos, travel, progress, remaining } => {
+            backdrop(1.0, out);
+            let c = [(pos[0] * w).round(), (pos[1] * h).round()];
+            let r0 = state.px(34.0);
+            if *travel < 1.0 {
+                let a = 0.35 + 0.6 * ease_in_out(*travel);
+                out.push(DrawItem::Shape(Shape::ring(c, r0, state.px(3.0), [1.0, 1.0, 1.0, a], 1.0, 0.0)));
+            } else {
+                // The whole step as one slow arc around a steady ring: the dot does not shrink,
+                // so nothing suggests the eyes should move.
+                out.push(DrawItem::Shape(Shape::ring(c, r0 + state.px(9.0), state.px(3.0), [1.0, 1.0, 1.0, 0.18], 1.0, 0.0)));
+                out.push(DrawItem::Shape(Shape::ring(c, r0 + state.px(9.0), state.px(3.0), ACCENT, *progress, 0.0)));
+                out.push(DrawItem::Shape(Shape::ring(c, r0, state.px(3.0), [1.0, 1.0, 1.0, 0.95], 1.0, 0.0)));
+            }
+            out.push(DrawItem::Shape(Shape::disc(c, state.px(8.0), [0.0, 0.0, 0.0, 0.55])));
+            out.push(DrawItem::Shape(Shape::disc(c, state.px(5.0), WHITE)));
+            let prompt = TextKey::new(crate::messages::HEAD_MOVEMENT_PROMPT.to_string(), state.px(22.0), true, w * 0.8);
+            if let Some((item, _)) = text_item(text, prompt, center[0], c[1] + r0 + state.px(40.0), [1.0, 1.0, 1.0, 0.95]) {
+                out.push(item);
+            }
+            let label = format!("Last step: {:.0} s left   ·   {} to cancel", remaining.ceil(), state.cancel_hint);
+            let key = TextKey::new(label, state.px(17.0), false, w * 0.8);
+            if let Some((item, _)) = text_item(text, key, center[0], h - state.px(64.0), [1.0, 1.0, 1.0, 0.85]) {
+                out.push(item);
+            }
         }
         CalibrationView::Target { index, total, pos, collecting, progress, travel, waiting } => {
             backdrop(1.0, out);
@@ -591,10 +627,13 @@ fn build_calibration(state: &UiState<'_>, view: &CalibrationView<'_>, text: &mut
             let spinner_c = [center[0], center[1] + state.px(80.0)];
             out.push(DrawItem::Shape(Shape::ring(spinner_c, state.px(16.0), state.px(3.5), ACCENT, 0.28, elapsed * 5.0)));
         }
-        CalibrationView::Result { result, t } => {
+        CalibrationView::Result { result, t, touch_up } => {
             let fade = ((1.0 - t) / 0.15).min(1.0);
             backdrop(fade, out);
-            let (title, body) = result_text(result, state.screen);
+            let (mut title, body) = result_text(result, state.screen);
+            if *touch_up && result.is_err() {
+                title = "Quick re-centre failed".to_string();
+            }
             card(state, text, &title, &body, fade, center, out);
         }
         CalibrationView::Done => {}
@@ -864,21 +903,21 @@ pub(crate) mod tests {
     #[test]
     fn result_card_text() {
         let notes = vec!["Added to 1 earlier run (2 in total).".to_string(), "Second note.".to_string()];
-        let ok = Ok(CalibrationSummary { mean_error: 0.025, grade: CalibrationGrade::Excellent, points_used: 12, points_total: 13, notes });
+        let ok = Ok(CalibrationSummary { mean_error: 0.025, grade: CalibrationGrade::Excellent, points_used: 12, points_total: 13, notes, touch_up: None });
         let (title, body) = result_text(&ok, [1920.0, 1080.0]);
         assert_eq!(title, "Calibration: Excellent");
         assert!(body.contains("2.5%") && body.contains("about 1/40 of the screen") && body.contains("12 of 13"), "{body}");
         assert!(body.contains("about 38 px"), "{body}");
         assert!(!body.contains("To improve"), "{body}");
         assert!(body.ends_with("usable.\nAdded to 1 earlier run (2 in total).\nSecond note."), "notes last, one per line: {body}");
-        let poor = Ok(CalibrationSummary { mean_error: 0.1, grade: CalibrationGrade::Poor, points_used: 13, points_total: 13, notes: Vec::new() });
+        let poor = Ok(CalibrationSummary { mean_error: 0.1, grade: CalibrationGrade::Poor, points_used: 13, points_total: 13, notes: Vec::new(), touch_up: None });
         let (title, body) = result_text(&poor, [1920.0, 1080.0]);
         assert_eq!(title, "Calibration: Poor");
         assert!(body.contains("1/10") && body.contains("To improve") && body.contains("eye level") && !body.contains("dots usable"), "{body}");
         let err: Result<CalibrationSummary, String> = Err("no face".into());
         assert_eq!(result_text(&err, [1.0, 1.0]), ("Calibration failed".to_string(), "no face".to_string()));
         let mut s = state(&[]);
-        s.calibration = Some(CalibrationView::Result { result: &ok, t: 0.5 });
+        s.calibration = Some(CalibrationView::Result { result: &ok, t: 0.5, touch_up: false });
         let items = build(&s, &mut FakeText);
         assert!(items.iter().filter(|i| matches!(i, DrawItem::Text { .. })).count() == 2);
     }
@@ -888,7 +927,7 @@ pub(crate) mod tests {
         let mut s = state(&[]);
         s.screen = [1280.0, 720.0];
         s.cancel_hint = "Ctrl+Alt+C";
-        s.calibration = Some(CalibrationView::Intro { t: 0.5 });
+        s.calibration = Some(CalibrationView::Intro { t: 0.5, touch_up: false, head_movement: true });
         let items = build(&s, &mut FakeText);
         let body = items
             .iter()
@@ -899,8 +938,10 @@ pub(crate) mod tests {
             .expect("intro body");
         assert!(!body.to_lowercase().contains("still"), "{body}");
         assert!(body.contains("head turn toward it") && body.contains("normal distance") && body.contains("Ctrl+Alt+C to cancel"), "{body}");
-        // Three short lines: no wrapping at 20 px on a 1280 px screen (card max 70% wide).
-        assert_eq!(body.lines().count(), 3, "{body}");
+        // Four short lines, one for the last step: no wrapping at 20 px on a 1280 px screen
+        // (card max 70% wide).
+        assert_eq!(body.lines().count(), 4, "{body}");
+        assert!(body.contains("At the end, keep looking at the centre dot and move your head."), "{body}");
         assert!(body.lines().all(|l| l.chars().count() as f32 * 20.0 * 0.5 <= 0.7 * 1280.0 - 2.0 * 28.0), "{body}");
         // The card stays on screen.
         let panel = items
@@ -911,6 +952,48 @@ pub(crate) mod tests {
             })
             .expect("card");
         assert!(panel[0] >= 0.0 && panel[1] >= 0.0 && panel[2] <= 1280.0 && panel[3] <= 720.0, "{panel:?}");
+    }
+
+    #[test]
+    fn head_movement_step_and_quick_recentre_screens() {
+        let texts = |items: &[DrawItem]| -> Vec<String> {
+            items.iter().filter_map(|i| if let DrawItem::Text { key, .. } = i { Some(key.text.clone()) } else { None }).collect()
+        };
+        let mut s = state(&[]);
+        s.screen = [1280.0, 720.0];
+        s.cancel_hint = "Esc";
+        // The step: the dot, the instruction, the seconds left.
+        s.calibration = Some(CalibrationView::HeadMovement { pos: [0.5, 0.5], travel: 1.0, progress: 0.25, remaining: 7.4 });
+        let items = build(&s, &mut FakeText);
+        let t = texts(&items);
+        assert!(t.iter().any(|l| l == crate::messages::HEAD_MOVEMENT_PROMPT), "{t:?}");
+        assert!(t.iter().any(|l| l == "Last step: 8 s left   ·   Esc to cancel"), "{t:?}");
+        assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(sh) if sh.kind == ShapeKind::Disc)));
+        // The quick re-centre's intro.
+        s.calibration = Some(CalibrationView::Intro { t: 0.5, touch_up: true, head_movement: false });
+        let t = texts(&build(&s, &mut FakeText));
+        assert!(t.iter().any(|l| l == "Quick re-centre") && t.iter().any(|l| l.starts_with(crate::messages::TOUCH_UP_PROMPT)), "{t:?}");
+        // Without the step, the calibration intro does not mention it.
+        s.calibration = Some(CalibrationView::Intro { t: 0.5, touch_up: false, head_movement: false });
+        let t = texts(&build(&s, &mut FakeText));
+        assert!(t.iter().all(|l| !l.contains("At the end")), "{t:?}");
+        // Its result cards: improved, already fine, failed.
+        use crate::backend::TouchUpSummary;
+        let improved = Ok(CalibrationSummary {
+            mean_error: 0.1,
+            grade: CalibrationGrade::Poor,
+            points_used: 3,
+            points_total: 3,
+            notes: Vec::new(),
+            touch_up: Some(TouchUpSummary { before: 1.0 / 6.0, after: 0.1, applied: true }),
+        });
+        assert_eq!(result_text(&improved, s.screen), ("Re-centred".to_string(), "Was off by about 1/6 of the screen; now about 1/10.\nThe correction stays until the next full calibration.".to_string()));
+        let fine = Ok(CalibrationSummary { touch_up: Some(TouchUpSummary { before: 0.03, after: 0.02, applied: false }), ..improved.clone().unwrap() });
+        assert_eq!(result_text(&fine, s.screen).0, "Calibration is fine");
+        let failed: Result<CalibrationSummary, String> = Err(crate::messages::touch_up_failed("Ctrl+Alt+P"));
+        s.calibration = Some(CalibrationView::Result { result: &failed, t: 0.5, touch_up: true });
+        let t = texts(&build(&s, &mut FakeText));
+        assert!(t.iter().any(|l| l == "Quick re-centre failed") && t.iter().any(|l| l.contains("nothing was changed")), "{t:?}");
     }
 
     #[test]
@@ -1005,7 +1088,7 @@ pub(crate) mod tests {
         s.work_area = [0.0, 40.0, 1920.0, 1080.0];
         s.recording = Some("Recording raw frames to D:\\raw");
         assert!(build(&s, &mut FakeText).is_empty(), "not between runs");
-        s.calibration = Some(CalibrationView::Intro { t: 0.5 });
+        s.calibration = Some(CalibrationView::Intro { t: 0.5, touch_up: false, head_movement: true });
         let items = build(&s, &mut FakeText);
         let pos = items
             .iter()

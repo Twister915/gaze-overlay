@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics, HICON,
-    ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY,
+    ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
 use windows::core::{HSTRING, PCWSTR};
@@ -233,6 +233,10 @@ pub struct MenuState {
     /// Hotkey labels.
     pub calibrate_key: String,
     /// Hotkey label.
+    pub recenter_key: String,
+    /// A quick re-centre is possible (a calibration is in use, nothing running).
+    pub can_recenter: bool,
+    /// Hotkey label.
     pub heatmap_key: String,
     /// Hotkey label.
     pub preview_key: String,
@@ -247,6 +251,8 @@ pub enum MenuCommand {
     Settings,
     /// Start (or cancel) calibration.
     Calibrate,
+    /// Quick re-centre of the calibration in use.
+    Recenter,
     /// Forget the calibration and every calibration run (e.g. after moving the camera).
     ResetCalibration,
     /// Toggle the heatmap.
@@ -260,8 +266,16 @@ pub enum MenuCommand {
 }
 
 impl MenuCommand {
-    const ALL: [Self; 7] =
-        [Self::Settings, Self::Calibrate, Self::ResetCalibration, Self::ToggleHeatmap, Self::TogglePreview, Self::OpenConfigFolder, Self::Quit];
+    const ALL: [Self; 8] = [
+        Self::Settings,
+        Self::Calibrate,
+        Self::Recenter,
+        Self::ResetCalibration,
+        Self::ToggleHeatmap,
+        Self::TogglePreview,
+        Self::OpenConfigFolder,
+        Self::Quit,
+    ];
 
     fn id(self) -> usize {
         self as usize + 1
@@ -286,6 +300,9 @@ pub fn show_menu(hwnd: HWND, s: &MenuState) -> Option<MenuCommand> {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let cal = if s.calibrating { "Cancel calibration" } else { "Calibrate" };
         item(MenuCommand::Calibrate, format!("{cal}\t{}", s.calibrate_key), false);
+        let recenter = format!("Quick re-centre\t{}", s.recenter_key);
+        let flags = if s.can_recenter { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let _ = AppendMenuW(menu, flags, MenuCommand::Recenter.id(), &HSTRING::from(recenter));
         item(MenuCommand::ResetCalibration, "Reset calibration".to_string(), false);
         item(MenuCommand::ToggleHeatmap, format!("Show heatmap\t{}", s.heatmap_key), s.heatmap);
         item(MenuCommand::TogglePreview, format!("Camera preview\t{}", s.preview_key), s.preview);

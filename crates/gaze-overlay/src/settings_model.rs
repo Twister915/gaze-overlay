@@ -347,8 +347,22 @@ pub fn hotkey_text(code: u16) -> Result<String, String> {
 
 /// The hotkey keys, in the window's order, with their labels.
 /// No `&` mnemonics on that page: Alt+letter is something a hotkey box must be able to capture.
-pub const HOTKEYS: [(&str, &str); 4] =
-    [("calibrate", "Calibrate / cancel"), ("toggle_heatmap", "Show/hide heatmap"), ("toggle_preview", "Camera preview"), ("quit", "Quit")];
+pub const HOTKEYS: [(&str, &str); HOTKEY_COUNT] = [
+    ("calibrate", "Calibrate / cancel"),
+    ("recenter", "Quick re-centre"),
+    ("toggle_heatmap", "Show/hide heatmap"),
+    ("toggle_preview", "Camera preview"),
+    ("quit", "Quit"),
+];
+
+/// Number of hotkeys ([`HOTKEYS`]).
+pub const HOTKEY_COUNT: usize = 5;
+
+/// The configured hotkeys in [`HOTKEYS`] order.
+pub fn configured_hotkeys(cfg: &Config) -> [Hotkey; HOTKEY_COUNT] {
+    let k = &cfg.hotkeys;
+    [k.calibrate, k.recenter, k.toggle_heatmap, k.toggle_preview, k.quit]
+}
 
 // ---- choice lists ----------------------------------------------------------------------------
 
@@ -482,9 +496,17 @@ pub fn applies_text(spec: &KeySpec) -> &'static str {
 
 /// The Advanced table's "Applies" column: what the key is for and when it takes effect.
 pub fn applies_column(spec: &KeySpec) -> String {
+    use crate::config::KeyScope;
+    let when = match spec.apply {
+        Apply::Renderer => "at once (redraws)",
+        _ => applies_text(spec),
+    };
     match spec.scope {
-        crate::config::KeyScope::General => applies_text(spec).to_string(),
-        s => format!("{}; {}", s.label(), applies_text(spec)),
+        KeyScope::General => when.to_string(),
+        KeyScope::Classical => format!("classical tracker only; {when}"),
+        KeyScope::Landmarks => format!("landmark tracker only; {when}"),
+        KeyScope::Demo => format!("demo mode only; {when}"),
+        KeyScope::Recording => format!("recording; {when}"),
     }
 }
 
@@ -521,23 +543,47 @@ pub fn slider_label(key: &str, v: f32) -> String {
     match key {
         "decay_seconds" => format!("{} s", float_text(v)),
         "covariance_scale" => format!("{} x", float_text(v)),
-        "opacity" | "min_confidence" => format!("{:.0} %", v * 100.0),
+        "opacity" => format!("{:.0} %", v * 100.0),
+        "min_confidence" => format!("below {:.0} %", v * 100.0),
+        "head_movement_seconds" if v <= 0.0 => "off".to_string(),
+        "head_movement_seconds" => format!("{} s", float_text(v)),
         _ => float_text(v),
+    }
+}
+
+/// The head movement setting's name for people (`"steady"` / `"sharp"`, as in the config).
+pub fn posture_model_name(name: &str) -> &'static str {
+    match name {
+        "sharp" => "sharper when sitting still",
+        _ => "steadier when you move",
+    }
+}
+
+/// A tracker's name for people, from the label the backend reports (`"landmarks"`,
+/// `"classical"`, `"classical (fallback)"`).
+pub fn tracker_name(label: &str) -> String {
+    match label {
+        "landmarks" => "landmark model".to_string(),
+        "classical (fallback)" => "classical".to_string(),
+        other => other.to_string(),
     }
 }
 
 /// The Calibration page's state line.
 pub fn calibration_state_text(info: &crate::backend::BackendInfo, last: Option<&crate::backend::CalibrationSummary>) -> String {
-    let tracker = info.tracker.as_deref().unwrap_or("the tracker");
+    let tracker = info.tracker.as_deref().map_or_else(|| "current".to_string(), tracker_name);
     let mut s = match (info.calibrated, info.runs) {
-        (Some(true), Some(n)) if n > 1 => format!("Calibrated: {tracker} tracker, {n} runs combined."),
-        (Some(true), _) => format!("Calibrated: {tracker} tracker."),
-        (Some(false), _) => format!("Not calibrated yet ({tracker} tracker)."),
-        (None, _) => "Calibration state appears once tracking runs.".to_string(),
+        (Some(true), Some(n)) if n > 1 => format!("Now: calibrated for the {tracker} tracker, {n} runs combined."),
+        (Some(true), _) => format!("Now: calibrated for the {tracker} tracker."),
+        (Some(false), _) => format!("Now: not calibrated yet for the {tracker} tracker. Press Calibrate."),
+        (None, _) => "The calibration state shows once tracking runs.".to_string(),
     };
+    if let (Some(true), Some(m)) = (info.calibrated, info.posture_model) {
+        s.push_str(&format!(" Head movement: {}.", posture_model_name(m)));
+    }
     if let Some(c) = last {
         s.push_str(&format!(
-            " Last calibration this session: typical error {} ({}), {} of {} dots usable.",
+            " Last result this session: typically off by {} ({}), {} of {} dots usable.",
             crate::messages::screen_error_phrase(c.mean_error),
             c.grade.label(),
             c.points_used,
@@ -810,7 +856,7 @@ mod tests {
             assert!(help.starts_with(&k.name()) && help.contains("Default: ") && help.ends_with('.'), "{help}");
             assert!(!applies_column(k).is_empty());
         }
-        assert_eq!(applies_column(spec("tracking", "blink_ratio")), "Classical tracker only; restarts tracking");
+        assert_eq!(applies_column(spec("tracking", "blink_ratio")), "classical tracker only; restarts tracking");
         assert_eq!(applies_column(spec("overlay", "opacity")), "at once");
         assert_eq!((slider_label("decay_seconds", 2.5), slider_label("opacity", 0.75), slider_label("covariance_scale", 1.0)), ("2.5 s".into(), "75 %".into(), "1.0 x".into()));
     }
@@ -830,5 +876,50 @@ mod tests {
         }
         assert_eq!((recording_cap_key(RecordingMode::Session), recording_cap_key(RecordingMode::EveryFrame)), ("record_max_mb", "record_raw_max_mb"));
         assert!(default_recording_folder().ends_with("recordings"));
+    }
+
+    /// The quick re-centre, the head-movement step and the head movement setting in the model.
+    #[test]
+    fn recentre_head_movement_and_posture_entries() {
+        let spec = |s, k| key_spec(s, k).unwrap();
+        let mut m = model();
+        // Five hotkeys, the re-centre second, each the configured one.
+        assert_eq!(HOTKEYS.map(|(k, _)| k), ["calibrate", "recenter", "toggle_heatmap", "toggle_preview", "quit"]);
+        let cfg = m.config().clone();
+        assert_eq!(configured_hotkeys(&cfg)[1], cfg.hotkeys.recenter);
+        assert_eq!(cfg.hotkeys.recenter.to_string(), "Ctrl+Alt+R");
+        m.set("hotkeys", "recenter", Some(value_from_input(spec("hotkeys", "recenter"), "Ctrl+Shift+F7"))).unwrap();
+        assert_eq!(configured_hotkeys(m.config())[1].to_string(), "Ctrl+Shift+F7");
+        // The same combination twice is refused.
+        assert!(m.set("hotkeys", "recenter", Some(value_from_input(spec("hotkeys", "recenter"), &cfg.hotkeys.calibrate.to_string()))).is_err());
+        // The head-movement step: a live slider, 0 = off.
+        assert_eq!(applies_column(spec("calibration", "head_movement_seconds")), "landmark tracker only; at once");
+        assert_eq!(SliderScale::for_key(spec("calibration", "head_movement_seconds")).map(|s| (s.min, s.max)), Some((0.0, 30.0)));
+        assert_eq!((slider_label("head_movement_seconds", 0.0), slider_label("head_movement_seconds", 10.0)), ("off".into(), "10.0 s".into()));
+        // The head movement setting: a choice under [tracking], steady by default, applied
+        // without a restart.
+        assert_eq!(m.value("tracking", "posture_model"), "\"steady\"");
+        assert_eq!(applies_column(spec("tracking", "posture_model")), "landmark tracker only; at once");
+        let c = key_choices(spec("tracking", "posture_model"), &crate::settings_view::POSTURE_LABELS, &m.value("tracking", "posture_model"));
+        assert_eq!((c.labels[c.selected].as_str(), c.labels.len()), ("Steadier (recommended)", 2));
+        m.set("tracking", "posture_model", Some(c.values[1].clone())).unwrap();
+        assert_eq!(m.config().tracking.posture_model, crate::config::PostureModelSetting::Sharp);
+        let mut before = m.config().clone();
+        before.tracking.posture_model = crate::config::PostureModelSetting::Steady;
+        assert_eq!(actions_for(&before, m.config(), false), vec![Action::TuneBackend]);
+        // The calibration state line names the setting the calibration was made with.
+        let info = crate::backend::BackendInfo {
+            tracker: Some("landmarks".into()),
+            calibrated: Some(true),
+            runs: Some(4),
+            keeps_runs: true,
+            posture_model: Some("steady"),
+            ..Default::default()
+        };
+        assert_eq!(calibration_state_text(&info, None), "Now: calibrated for the landmark model tracker, 4 runs combined. Head movement: steadier when you move.");
+        let sharp = crate::backend::BackendInfo { posture_model: Some("sharp"), ..info.clone() };
+        assert!(calibration_state_text(&sharp, None).ends_with("Head movement: sharper when sitting still."));
+        let none = crate::backend::BackendInfo { calibrated: Some(false), ..info };
+        assert!(!calibration_state_text(&none, None).contains("Head movement"));
     }
 }

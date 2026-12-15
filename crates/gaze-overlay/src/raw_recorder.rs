@@ -416,7 +416,10 @@ fn layout_text(max_bytes: u64) -> String {
   frames.csv              one row per saved frame; columns: {}
     phase/dot_*: what the calibration screen showed when the frame was captured (intro, travel =
       dot moving/settling, wait_reference = first dot waiting for the head reference, collect,
-      computing); t = capture time and arrival_t = arrival time, seconds on the overlay's clock;
+      posture = the head-movement step at the end of a run (the user looks at the dot in dot_*
+      and moves the head; dot_index is one past the last calibration dot), touchup = a quick
+      re-centre's dot collecting, computing); t = capture time and arrival_t = arrival time,
+      seconds on the overlay's clock;
       device_time_hns = camera clock, 100 ns; camera_dropped = frames the camera mailbox dropped
       before this one (tracker busy); writer_dropped = frames dropped before this row because
       the disk queue was full; face_checked = 1 when face detection ran (face_* = its box, empty
@@ -803,6 +806,21 @@ mod tests {
         ] {
             assert_eq!(col(&cols, &r, name), want, "{name}");
         }
+        // The head-movement step and the quick re-centre's dots: their own labels, the dot
+        // (the fixation target) in the dot columns.
+        for (stage, label) in [
+            (CalibrationStage::Posture { index: 13, pos: [0.5, 0.5] }, "posture"),
+            (CalibrationStage::TouchUp { index: 1, pos: [0.2, 0.2] }, "touchup"),
+        ] {
+            let mark = StageMark { t: 1.0, label: stage.label(), target: stage.target() };
+            let row = raw_csv_row(&f, Some(&mark), 0, ["", "", ""]);
+            let r: Vec<String> = row.trim_end().split(',').map(str::to_string).collect();
+            let (index, pos) = stage.target().expect("a dot");
+            assert_eq!(col(&cols, &r, "phase"), label);
+            assert_eq!(col(&cols, &r, "dot_index"), index.to_string());
+            assert_eq!((col(&cols, &r, "dot_x"), col(&cols, &r, "dot_y")), (format!("{:.5}", pos[0]).as_str(), format!("{:.5}", pos[1]).as_str()));
+        }
+        assert!(layout_text(1 << 20).contains("posture = the head-movement step") && layout_text(1 << 20).contains("touchup = a quick"));
         // No stage yet: empty phase columns, same width.
         let row = raw_csv_row(&f, None, 0, ["", "", ""]);
         assert_eq!(row.trim_end().split(',').count(), cols.len());

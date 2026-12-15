@@ -30,6 +30,7 @@ pub enum Command {
 const NOTES: &str = "\
 Hotkeys (defaults; change them in the settings window):
   Ctrl+Alt+C  calibrate (again to cancel; Esc also cancels while calibrating)
+  Ctrl+Alt+R  quick re-centre (three dots; landmark tracker)
   Ctrl+Alt+H  show/hide heatmap
   Ctrl+Alt+P  show/hide camera preview
   Ctrl+Alt+Q  quit

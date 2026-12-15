@@ -8,9 +8,11 @@ fn main() {
     if !target.contains("windows-msvc") {
         return;
     }
-    println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+    // Every linked target (the program, and the test executables, so the settings window's
+    // snapshot test renders the controls as the program does).
+    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
     println!(
-        "cargo:rustc-link-arg-bins=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+        "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
          processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
     );
 }

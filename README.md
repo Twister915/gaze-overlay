@@ -57,6 +57,15 @@ at low priority while something else is running, use
      soon as your eyes are found. If they are not found within 10 seconds
      (`[calibration] reference_timeout_seconds`), the calibration stops with "Couldn't find
      your eyes"; open the preview (Ctrl+Alt+P) to see what the camera sees.
+   - **The last step** (landmark tracker): the dot goes back to the centre and the screen says
+     "Keep looking at the dot. Slowly turn your head, nod, lean closer and back." A ring
+     fills over about 10 seconds and the line below counts down. Keep your eyes on the dot
+     and move your head the way you do while playing: turn it, nod, lean in and back. This
+     teaches the tracker what head movement alone does to the eyes' image, so later head
+     movements move the heatmap less. If you hardly moved, the result card says "Next time
+     move your head more during the last step." (the calibration is still used). The length
+     is `[calibration] head_movement_seconds` (Settings, Calibration tab: "Head-movement
+     step"; 0 = off).
 4. A result card shows a grade and the typical error, for example "about 1/25 of the screen".
    The error is measured on dots left out of the fit, so it is a realistic estimate rather
    than a best case.
@@ -72,27 +81,73 @@ earlier ones instead of replacing them. The result card says what was combined:
 - The first calibration says **"Started fresh (1 run)."** and suggests: "Calibrate once more
   (Ctrl+Alt+C) to roughly halve the vertical error."
 - The next one says **"Added to 1 earlier run (2 in total)."** and reminds you: "Moved the
-  camera since? Use Reset calibration in the tray menu, then press Ctrl+Alt+C."
+  camera since? Press Ctrl+Alt+R for a quick re-centre; if that is not enough, use Reset
+  calibration in the tray menu, then press Ctrl+Alt+C."
 - Up to 6 runs are kept; a seventh drops the oldest.
 
 Two runs from the same camera position predict a new sitting about a quarter better than one
 (measured: 0.126 of the screen instead of 0.170), mostly in the vertical direction. Runs from
 different camera positions do not mix: pooled they are two to three times worse.
 
-**After moving the camera, or sitting very differently, reset first.** Right-click the tray
-icon and choose **Reset calibration**, then calibrate again. That forgets the calibration and
-every run of the tracker in use; the "Not calibrated yet" banner follows.
-`gaze-overlay --reset-calibration` does the same without starting the overlay.
+### Quick re-centre
 
-The app also checks each new run against the earlier ones: it tries the earlier runs'
-calibration on the new run's dots. Only when that is clearly worse than the new run on its
-own (more than twice its error, and more than 1/10 of the screen worse), it concludes the
-set-up changed, starts a fresh set with the new run, and the card says "Camera or seating
-looks different from earlier calibrations, so this one started fresh (1 run)." The check is
-deliberately cautious: when in doubt it keeps adding, so after a small camera move use Reset
-calibration yourself. The replaced runs are kept once, in
-`calibration-samples.previous.bin`. Every calibration logs the numbers behind the decision
-(lines starting with `calibration runs:`).
+When the heatmap sits a bit off everywhere, for example after the camera was nudged, press
+**Ctrl+Alt+R** (also in the tray menu and the settings window's Calibration tab). Three dots
+follow, about a second each: the centre, then the top-left and bottom-right areas. Look at
+each one. The card then says, for example, **"Was off by about 1/6 of the screen; now about
+1/10."** and the correction is used and saved at once. The "now" is never quoted better than
+the calibration's own typical error, since the correction was fitted on those same dots.
+
+- If the dots were no further off than the calibration usually is, the card says
+  **"Calibration is fine"** and nothing changes (an earlier correction is removed).
+- If your eyes were not found well enough, it says so and nothing changes.
+- If the dots ask for more than shifting or slightly stretching the estimate (for example a
+  large stretch or a mirror image), it says "Couldn't use this re-centre" and nothing
+  changes: try again looking straight at each dot, or recalibrate if the camera moved.
+- The correction stays until the next full calibration or Reset calibration. Changing the
+  head movement setting (below) refits the calibration and drops it too.
+- It needs a calibration of the landmark tracker; Esc cancels it.
+
+### After moving the camera
+
+The landmark tracker keeps a small picture of what the camera sees around you with each
+calibration run (the background's structure and your usual head pose). About once a second it
+compares the live view with the one the calibration was made with. When they have clearly
+differed for several seconds, a banner says **"The camera looks like it has moved since
+calibration — run a quick re-centre (Ctrl+Alt+R) or recalibrate (Ctrl+Alt+C)"**, once per
+change; when the check is unsure, it only writes to the log.
+
+- **Nudged a little:** a quick re-centre is usually enough.
+- **Moved a lot, or sitting very differently:** right-click the tray icon, choose **Reset
+  calibration**, then calibrate again. That forgets the calibration and every run of the
+  tracker in use; the "Not calibrated yet" banner follows. `gaze-overlay --reset-calibration`
+  does the same without starting the overlay.
+
+The app also checks each new run against the earlier ones. It tries the earlier runs'
+calibration on the new run's dots and compares the camera's view with theirs. It starts a
+fresh set with the new run only on a clear signal: the earlier runs predict the new run poorly
+(more than twice its own error, and more than 1/10 of the screen worse) and the camera's view
+does not say the set-up is the same, or the views clearly differ when there is no error
+comparison to go on. The card then says "Camera or seating looks different from earlier
+calibrations, so this one started fresh (1 run)." When in doubt it keeps adding, so after a
+camera move you are sure about, use Reset calibration yourself. The replaced runs are kept
+once, in `calibration-samples.previous.bin`. Every calibration logs the numbers and both
+signals behind the decision (lines starting with `calibration runs:`).
+
+### Head movement setting
+
+Settings, Tracking tab, **When I move my head** (`[tracking] posture_model`):
+
+- **Steadier (recommended)** (`"steady"`, the default): the heatmap moves less when you lean
+  back, sit lower or nod.
+- **Sharper when sitting still** (`"sharp"`): a little more precise while you sit as you did
+  when calibrating, but leaning or nodding moves the estimate more.
+
+Changing it applies at once: the calibration is recomputed from its saved runs, without
+calibrating again, and the log has the error before and after. At start-up, a calibration made
+with the other setting is recomputed the same way and saved (one log line); without saved runs
+it is kept as it is until the next calibration. The Calibration tab says which setting the
+calibration in use was made with.
 
 The runs are stored beside the calibration in `calibration-samples.bin` (a few MB for six
 runs). Like the calibration, they apply only to the same tracker, camera, camera resolution
@@ -194,12 +249,13 @@ being found.
 | Hotkey | Action |
 |---|---|
 | Ctrl+Alt+C | Calibrate. Press again or Esc to cancel. |
+| Ctrl+Alt+R | Quick re-centre: three dots correct an offset of the calibration in use (landmark tracker). Press again or Esc to cancel. |
 | Ctrl+Alt+H | Show/hide the heatmap. Hiding it turns the camera off. |
 | Ctrl+Alt+P | Camera preview, with the face box, eye regions, pupils and a readout of the capture size, measured frame rate and tracking quality. It sits in the bottom-right corner above the taskbar, a quarter of the screen height tall (`[overlay] preview_height`). |
 | Ctrl+Alt+Q | Quit. |
 
 - **Tray icon:** double-click it for the settings window. Click or right-click it for the
-  menu: Settings…, Calibrate, Reset calibration, Show heatmap, Camera preview, Open config
+  menu: Settings…, Calibrate, Quick re-centre, Reset calibration, Show heatmap, Camera preview, Open config
   folder and Quit. Reset calibration forgets the calibration and every calibration run of the
   tracker in use (do it after moving the camera); it has no hotkey.
 - **Tray tooltip:** always shows the current state, such as Tracking, No face in view, Needs
@@ -219,9 +275,9 @@ moment later (or when the window closes). There is no OK or Cancel.
 |---|---|---|
 | Camera | Which camera ("Default" or one from the list), the mode and measured frame rate in use, **Test camera** (opens the camera for a few seconds and shows the format, frame rate, brightness and how often a face was found) | Camera: restarts tracking. The test pauses tracking while it runs. |
 | Display | Monitor, opacity, colour map, how long heat lingers, dim uncertain estimates, blob size, gaze ring; show the heatmap and the camera preview | At once, with the overlay showing the result. Heatmap and preview are switches for this session, like their hotkeys. |
-| Tracking | Tracker (Automatic, Landmark model, Classical) with the one in use and why, if it is not the one chosen; smoothing; minimum confidence | Tracker: restarts tracking. Smoothing and confidence: at once. |
-| Calibration | State (tracker, runs combined, the last result's error and grade), **Calibrate** / **Add another run**, **Reset calibration…** with a confirmation, dots per calibration, and when to reset | At once (the dot count from the next calibration). |
-| Hotkeys | The four hotkeys: click a box and press the combination (Ctrl, Alt or Shift with a key). A combination used twice or taken by another app is reported next to its box. **Default** puts one back. | At once. The hotkeys pause while this tab is in front, so pressing one there does not trigger it. |
+| Tracking | Tracker (Automatic, Landmark model, Classical) with the one in use and why, if it is not the one chosen; smoothing; minimum confidence; **When I move my head** (Steadier / Sharper when sitting still) | Tracker: restarts tracking. Smoothing, confidence and head movement: at once (head movement recomputes the calibration from its saved runs). |
+| Calibration | State (tracker, runs combined, the head movement setting it was made with, the last result's error and grade), **Calibrate** / **Add another run**, **Quick re-centre**, **Reset calibration…** with a confirmation, dots per calibration, the head-movement step's length (off to skip it), and when to re-centre or reset | At once (dots and the last step from the next calibration). |
+| Hotkeys | The five hotkeys: click a box and press the combination (Ctrl, Alt or Shift with a key). A combination used twice or taken by another app is reported next to its box. **Default** puts one back. | At once. The hotkeys pause while this tab is in front, so pressing one there does not trigger it. |
 | Recording | Off, session data, or every frame; the folder (a folder picker) and **Open folder**; the size cap. Recordings contain webcam images of your face; they stay on this PC. | Restarts tracking. |
 | Demo mode | The gaze point follows the mouse (no camera), as `--simulate` does | At once (restarts tracking). For this session only. |
 | Advanced | Every key of `config.toml` with its value, default and when it applies, generated from the same table the file parser uses. Select one for its help, type a value and press **Set** (or Enter), or **Reset to default**. Keys of only one tracker, of demo mode or of recording say so. | As listed in the table. |
@@ -286,6 +342,7 @@ space after it. The most useful keys:
 - **`[tracking]`**
   - `engine`: `"auto"`, `"landmarks"` or `"classical"` (see "Eye tracker" above).
   - `landmark_model`: path of the landmark model file; empty means the default location.
+  - `posture_model`: `"steady"` (default) or `"sharp"` (see "Head movement setting" above).
   - `smoothing`: how much the gaze point is smoothed.
   - `min_confidence`: hide low-confidence estimates.
   - `covariance_scale`: makes the blobs wider or narrower.
@@ -303,6 +360,7 @@ space after it. The most useful keys:
     tracker uses its own values for these.
 - **`[calibration]`**
   - `reference_timeout_seconds`: how long the first dot waits for your eyes (default 10 s).
+  - `head_movement_seconds`: the last step of a landmark calibration (default 10 s, 0 = off).
 - **`[debug]`**
   - `record_dir`: record calibrations for diagnosis (see Troubleshooting).
   - `record_raw_dir` and `record_raw_max_mb`: save every camera frame of each calibration
@@ -385,6 +443,7 @@ Options:
 
 Hotkeys (defaults; change them in the settings window):
   Ctrl+Alt+C  calibrate (again to cancel; Esc also cancels while calibrating)
+  Ctrl+Alt+R  quick re-centre (three dots; landmark tracker)
   Ctrl+Alt+H  show/hide heatmap
   Ctrl+Alt+P  show/hide camera preview
   Ctrl+Alt+Q  quit
@@ -514,7 +573,9 @@ Each calibration creates a `gaze-raw-<UTC date and time>` folder that contains:
   colour, and each sample covers a 2x2 block of luma pixels. They are missing for cameras
   that deliver RGB.
 - `frames.csv`: one row per saved frame. It has the same columns as the `--record` CSV, plus:
-  - `phase`: intro, travel, wait_reference, collect or computing;
+  - `phase`: intro, travel, wait_reference, collect, posture (the last step; the dot columns
+    hold the dot looked at while the head moves), touchup (a quick re-centre's dots, recorded
+    in a folder of their own) or computing;
   - the dot shown (`dot_index`, `dot_x`, `dot_y`);
   - the arrival time and the camera's own timestamp;
   - frames dropped by the tracker and by the disk queue;

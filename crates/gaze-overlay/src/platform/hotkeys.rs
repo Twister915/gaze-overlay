@@ -15,6 +15,8 @@ pub mod ids {
     pub const TOGGLE_PREVIEW: i32 = 3;
     /// Quit.
     pub const QUIT: i32 = 4;
+    /// Quick re-centre.
+    pub const RECENTER: i32 = 5;
     /// Esc, only while calibrating.
     pub const CANCEL: i32 = 10;
 }

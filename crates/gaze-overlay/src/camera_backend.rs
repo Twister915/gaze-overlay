@@ -34,6 +34,7 @@ use crate::pipeline::{Fitted, Pipeline, PipelineConfig};
 use crate::raw_recorder::{RawConfig, RawFrame, RawRecorder};
 use crate::recorder::{Recorder, RecorderConfig};
 use crate::saved;
+use crate::setup_watch::{SetupEvent, SetupWatch};
 use crate::status::{DebounceTimes, StatusDebouncer};
 
 /// Most estimates queued for the UI (≈ 8 s at 30 fps); older ones are dropped.
@@ -166,6 +167,10 @@ enum Cmd {
     Stage(f64, CalibrationStage),
     BeginTarget(u64, usize, [f32; 2]),
     EndTarget(u64, usize),
+    /// Run `g`'s head-movement step starts (dot index and position) or ends (`None`).
+    HeadMovement(u64, Option<(usize, [f32; 2])>),
+    /// Run `g` is a quick re-centre rather than a calibration.
+    BeginTouchUp(u64),
     Finish(u64),
     /// The shell took run `g`'s successful result: activate and save it.
     Commit(u64),
@@ -187,6 +192,8 @@ struct Outbox {
     reference: Option<(u64, u64)>,
     /// A one-time message for the user (the tracker fallback).
     notice: Option<String>,
+    /// A one-time message: the camera seems to have moved.
+    camera_moved: Option<String>,
     /// For the settings window.
     info: BackendInfo,
 }
@@ -200,6 +207,7 @@ impl Outbox {
             result: None,
             reference: None,
             notice: None,
+            camera_moved: None,
             info: BackendInfo::default(),
         }
     }
@@ -321,6 +329,7 @@ impl GazeBackend for CameraBackend {
             calibration_result: result,
             reference_ready,
             notice: o.notice.take(),
+            camera_moved: o.camera_moved.take(),
         };
         drop(o);
         if let Some(g) = commit {
@@ -363,6 +372,24 @@ impl GazeBackend for CameraBackend {
         if let Some(g) = self.current {
             self.send(Cmd::EndTarget(g, index));
         }
+    }
+
+    fn begin_head_movement(&mut self, index: usize, pos: [f32; 2]) {
+        if let Some(g) = self.current {
+            self.send(Cmd::HeadMovement(g, Some((index, pos))));
+        }
+    }
+
+    fn end_head_movement(&mut self) {
+        if let Some(g) = self.current {
+            self.send(Cmd::HeadMovement(g, None));
+        }
+    }
+
+    fn begin_touch_up(&mut self) {
+        self.generation += 1;
+        self.current = Some(self.generation);
+        self.send(Cmd::BeginTouchUp(self.generation));
     }
 
     fn finish_calibration(&mut self) {
@@ -492,6 +519,13 @@ struct Worker {
     run: Option<u64>,
     /// A successful fit delivered to the shell but not yet accepted: its run and file.
     unconfirmed: Option<(u64, Fitted)>,
+    /// A quick re-centre delivered but not yet accepted: its run and the calibration file
+    /// (`None`: nothing changes).
+    unconfirmed_touch: Option<(u64, Option<Vec<u8>>)>,
+    /// Whether the camera moved since the calibration.
+    setup_watch: SetupWatch,
+    /// Shell time of the next look at the set-up check.
+    next_setup_check: f64,
     monitor: [u32; 2],
 }
 
@@ -524,6 +558,9 @@ impl Worker {
             last_error: None,
             run: None,
             unconfirmed: None,
+            unconfirmed_touch: None,
+            setup_watch: SetupWatch::new(),
+            next_setup_check: f64::NEG_INFINITY,
             monitor,
         }
     }
@@ -600,6 +637,9 @@ impl Worker {
             calibrated: Some(self.pipeline.is_calibrated()),
             runs: self.pipeline.calibration_runs(),
             keeps_runs: self.pipeline.engine_keeps_runs(),
+            head_movement: self.pipeline.wants_head_movement(),
+            touch_up: self.pipeline.can_touch_up(),
+            posture_model: self.pipeline.calibration_posture_model().map(|m| m.name()),
         };
         let mut o = lock(&self.outbox);
         if o.info != info {
@@ -629,6 +669,19 @@ impl Worker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => tracing::info!("no saved calibration runs yet"),
             Err(e) => tracing::warn!("cannot read the saved calibration runs {}: {e}; the next calibration starts a new set", path.display()),
         }
+        // A calibration made under the other head movement setting is refitted from its runs.
+        if let Some(file) = self.pipeline.upgrade_posture_model() {
+            self.save_calibration(&file, "refitted for the head movement setting");
+        }
+    }
+
+    /// Writes `calibration.bin`; `why` for the log.
+    fn save_calibration(&self, file: &[u8], why: &str) {
+        let path = &self.settings.calibration_path;
+        match saved::save_atomic(path, file) {
+            Ok(()) => tracing::info!("calibration ({why}) saved to {}", path.display()),
+            Err(e) => tracing::warn!("could not save the calibration ({why}) to {}: {e}", path.display()),
+        }
     }
 
     /// After a commit: the pooled runs beside the calibration. A new set (`new_set`: an
@@ -654,6 +707,8 @@ impl Worker {
     fn reset_calibration(&mut self) {
         self.run = None;
         self.unconfirmed = None;
+        self.unconfirmed_touch = None;
+        self.setup_watch.reset();
         self.pipeline.reset_calibration();
         match saved::reset_files(&self.settings.calibration_path, self.pipeline.engine_kind()) {
             Ok(removed) if removed.is_empty() => tracing::info!("calibration reset: no saved files to remove"),
@@ -697,6 +752,9 @@ impl Worker {
 
     fn handle(&mut self, c: Cmd) -> bool {
         let now = self.clock.now();
+        // A calibration or re-centre that ends may leave a calibration made under another head
+        // movement setting than the one chosen meanwhile (see `Pipeline::refit_saved`).
+        let ends_a_run = matches!(c, Cmd::Commit(_) | Cmd::Cancel(_));
         match c {
             Cmd::Shutdown => return false,
             Cmd::Monitor(size) => {
@@ -723,10 +781,36 @@ impl Worker {
                     lock(&self.outbox).preview = None;
                 }
             }
+            Cmd::BeginTouchUp(g) => {
+                self.unconfirmed = None;
+                self.unconfirmed_touch = None;
+                if self.run.take().is_some() {
+                    self.pipeline.cancel_calibration();
+                }
+                match self.pipeline.begin_touch_up() {
+                    Ok(()) => {
+                        self.run = Some(g);
+                        if let Some(r) = &mut self.raw {
+                            let chroma = self.settings.request.capture_chroma || self.pipeline.wants_color();
+                            let header = raw_header(self.pipeline.engine_label(), &self.camera_desc, self.frame_size, self.monitor, chroma);
+                            r.start(&format!("{header}session: quick re-centre (dots in the \"touchup\" phase)\n"));
+                        }
+                    }
+                    Err(msg) => {
+                        tracing::info!("quick re-centre not started: {msg}");
+                        self.deliver(g, Err(msg));
+                    }
+                }
+            }
+            Cmd::HeadMovement(g, step) if self.run == Some(g) => match step {
+                Some((i, pos)) => self.pipeline.begin_head_movement(i, pos),
+                None => self.pipeline.end_head_movement(),
+            },
             Cmd::Begin(g) => {
                 self.run = Some(g);
                 // An uncommitted fit of an earlier run is dropped by `begin_calibration` too.
                 self.unconfirmed = None;
+                self.unconfirmed_touch = None;
                 self.reference_request = None;
                 lock(&self.outbox).reference = None;
                 self.pipeline.begin_calibration();
@@ -763,6 +847,17 @@ impl Worker {
                     self.deliver(g, Err(msg));
                 }
             }
+            Cmd::Finish(g) if self.run == Some(g) && self.pipeline.is_touching_up() => {
+                self.run = None;
+                let result = self.pipeline.finish_touch_up().map(|(summary, file)| {
+                    self.unconfirmed_touch = Some((g, file));
+                    summary
+                });
+                if let Some(r) = &mut self.raw {
+                    r.stop(if result.is_ok() { "quick re-centre finished" } else { "quick re-centre failed" });
+                }
+                self.deliver(g, result);
+            }
             Cmd::Finish(g) if self.run == Some(g) => {
                 self.run = None;
                 // Activated and saved only on `Commit`: the shell may have given up waiting
@@ -789,6 +884,16 @@ impl Worker {
                         Err(e) => tracing::warn!("could not save the calibration to {}: {e}", path.display()),
                     }
                     self.save_pool(f.pool.is_some_and(|p| p.earlier == 0));
+                    // The new calibration carries this run's camera view.
+                    self.setup_watch.reset();
+                }
+            }
+            Cmd::Commit(g) if self.unconfirmed_touch.as_ref().is_some_and(|(r, _)| *r == g) => {
+                let Some((_, file)) = self.unconfirmed_touch.take() else { return true };
+                match file {
+                    Some(file) if self.pipeline.commit_touch_up() => self.save_calibration(&file, "quick re-centre"),
+                    Some(_) => {}
+                    None => tracing::info!("quick re-centre: the calibration is unchanged"),
                 }
             }
             Cmd::Cancel(g) if self.run == Some(g) => {
@@ -807,6 +912,11 @@ impl Worker {
                 self.pipeline.cancel_calibration();
                 tracing::warn!("calibration run {g} finished after the overlay stopped waiting for it; discarded, previous calibration kept");
             }
+            Cmd::Cancel(g) if self.unconfirmed_touch.as_ref().is_some_and(|(r, _)| *r == g) => {
+                self.unconfirmed_touch = None;
+                self.pipeline.cancel_calibration();
+                tracing::warn!("quick re-centre {g} finished after the overlay stopped waiting for it; discarded");
+            }
             Cmd::ResetCalibration => {
                 // A run still open ends as a cancelled one (recordings closed too).
                 if let Some(g) = self.run {
@@ -814,8 +924,21 @@ impl Worker {
                 }
                 self.reset_calibration();
             }
-            Cmd::Tuning(t) => self.pipeline.set_tuning(&t),
-            Cmd::Reference(..) | Cmd::BeginTarget(..) | Cmd::EndTarget(..) | Cmd::Finish(_) | Cmd::Commit(_) | Cmd::Cancel(_) => {}
+            Cmd::Tuning(t) => {
+                if let Some(file) = self.pipeline.set_tuning(&t) {
+                    self.save_calibration(&file, "refitted for the head movement setting");
+                }
+            }
+            Cmd::Reference(..)
+            | Cmd::BeginTarget(..)
+            | Cmd::EndTarget(..)
+            | Cmd::HeadMovement(..)
+            | Cmd::Finish(_)
+            | Cmd::Commit(_)
+            | Cmd::Cancel(_) => {}
+        }
+        if ends_a_run && let Some(file) = self.pipeline.upgrade_posture_model() {
+            self.save_calibration(&file, "refitted for the head movement setting chosen during the run");
         }
         true
     }
@@ -945,6 +1068,23 @@ impl Worker {
         self.set_capture_info(self.rate.rate());
     }
 
+    /// About once a second: has the camera moved since the calibration in use? (Also keeps
+    /// the settings window's calibration state current: it changes with the frames.)
+    fn watch_setup(&mut self, now: f64) {
+        self.publish_info();
+        let check = self.pipeline.setup_check();
+        match self.setup_watch.update(now, check.as_ref()) {
+            Some(SetupEvent::Warn(line)) => {
+                tracing::warn!("{line}");
+                let cfg = self.pipeline.config();
+                lock(&self.outbox).camera_moved = Some(messages::camera_moved(&cfg.recenter_key, &cfg.calibrate_key));
+                self.waker.wake();
+            }
+            Some(SetupEvent::Log(line)) => tracing::info!("{line}"),
+            None => {}
+        }
+    }
+
     fn on_frame(&mut self, frame: Frame) {
         let now = self.clock.now();
         // Shell time of capture: increasing, never in the future.
@@ -971,6 +1111,10 @@ impl Worker {
         };
         let mut ev = self.pipeline.process_frame(&frame.image, frame.chroma.as_ref(), face, t);
         ev.record.sequence = frame.sequence;
+        if now >= self.next_setup_check {
+            self.next_setup_check = now + 1.0;
+            self.watch_setup(now);
+        }
         if let Some(r) = &mut self.recorder {
             r.record(&ev.record, &frame.image);
         }
@@ -1104,7 +1248,7 @@ mod tests {
     #[test]
     fn only_results_the_shell_takes_are_committed() {
         use crate::backend::CalibrationGrade;
-        let ok = || Ok(CalibrationSummary { mean_error: 0.05, grade: CalibrationGrade::Fair, points_used: 13, points_total: 13, notes: Vec::new() });
+        let ok = || Ok(CalibrationSummary { mean_error: 0.05, grade: CalibrationGrade::Fair, points_used: 13, points_total: 13, notes: Vec::new(), touch_up: None });
         let mut b = CameraBackend::new(CameraSettings::from_config(&Config::default()));
         let (tx, rx) = mpsc::channel();
         b.tx = Some(tx);

@@ -209,6 +209,38 @@ fn calibrate_on(p: &mut Pipeline, rows: &[Row], t0: f64) -> (Result<crate::pipel
     (p.finish_calibration().map_err(|e| e.to_string()), last_t)
 }
 
+/// A quick re-centre on the first `dots` collected dots of a recorded run (times shifted by
+/// `t0`), as the app drives it. Returns the result and the last time fed.
+type TouchUpResult = Result<(crate::backend::CalibrationSummary, Option<Vec<u8>>), String>;
+
+fn touch_up_on(p: &mut Pipeline, rows: &[Row], t0: f64, dots: usize) -> (TouchUpResult, f64) {
+    p.begin_touch_up().expect("a calibration to correct");
+    assert!(p.is_touching_up());
+    // (recorded dot, index shown) of the dot collecting.
+    let (mut current, mut shown, mut last_t) = (None::<(usize, usize)>, 0, t0);
+    for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.phase == "collect") {
+        let Some((d, pos)) = r.dot else { continue };
+        if current.map(|c| c.0) != Some(d) {
+            if let Some((_, k)) = current.take() {
+                assert_eq!(p.end_target(k), None);
+            }
+            if shown == dots {
+                break;
+            }
+            p.begin_target(shown, pos);
+            current = Some((d, shown));
+            shown += 1;
+        }
+        last_t = t0 + r.t;
+        let face = if p.needs_face(last_t) { face_for(rows, i) } else { None };
+        p.process(&read_pgm(&r.file), face, last_t);
+    }
+    if let Some((_, k)) = current {
+        p.end_target(k);
+    }
+    (p.finish_touch_up(), last_t)
+}
+
 /// Rows of the named session under recordings/, when it is there with thirteen dots.
 fn session(name: &str) -> Option<Vec<Row>> {
     let rows = read_rows(&repo().join("recordings").join(name))?;
@@ -239,6 +271,7 @@ fn landmark_runs_pool_across_recorded_sessions() {
     p.set_camera(CAMERA);
     let mut t0 = 0.0;
     let mut outcomes = Vec::new();
+    let mut last_file = Vec::new();
     for (k, rows) in [&sessions[0], &sessions[1]].into_iter().enumerate() {
         let started = std::time::Instant::now();
         let (fitted, end) = calibrate_on(&mut p, rows, t0);
@@ -255,6 +288,7 @@ fn landmark_runs_pool_across_recorded_sessions() {
         );
         assert!(p.commit_calibration());
         outcomes.push(fitted.pool);
+        last_file = fitted.file;
         t0 = end + 10.0;
     }
     assert_eq!(outcomes[0], Some(PoolOutcome { earlier: 0, total: 1, fresh_start: false }));
@@ -262,7 +296,66 @@ fn landmark_runs_pool_across_recorded_sessions() {
     let pool_file = p.pool_file().expect("a pool file");
     let (ctx, blob) = saved::decode(&pool_file).expect("pool file decodes");
     assert_eq!((ctx.engine, ctx.frame_size), (EngineKind::Landmarks, [1920, 1080]));
-    assert_eq!(crate::landmark_pool::RunPool::from_bytes(blob).expect("pool decodes").len(), 2);
+    let pool = crate::landmark_pool::RunPool::from_bytes(blob).expect("pool decodes");
+    assert_eq!(pool.len(), 2);
+    assert!(pool.runs().iter().all(|r| r.setup.is_some()), "each run keeps its camera set-up signature");
+
+    // A start with the other head movement setting refits the saved runs (no recalibration),
+    // a start with the same one keeps the file, and without the runs the file is kept too.
+    let posture_of = |file: &[u8]| {
+        let (_, blob) = saved::decode(file).expect("decodes");
+        gaze_landmarks::LandmarkCalibration::from_bytes(blob).expect("calibration").posture_model()
+    };
+    assert_eq!(posture_of(&last_file), gaze_landmarks::PostureModel::STEADY, "the default");
+    let mut sharp_file = None;
+    for (setting, with_pool, refits) in [
+        (crate::config::PostureModelSetting::Sharp, true, true),
+        (crate::config::PostureModelSetting::Steady, true, false),
+        (crate::config::PostureModelSetting::Sharp, false, false),
+    ] {
+        let c = PipelineConfig { posture_model: setting, ..cfg.clone() };
+        let mut q = Pipeline::with_engine(c.clone(), engine_landmarks::load(&model, &c).expect("model loads"), MONITOR);
+        q.set_camera(CAMERA);
+        q.load_saved(&last_file).expect("loads");
+        if with_pool {
+            q.load_pool(&pool_file).expect("pool loads");
+        }
+        let started = std::time::Instant::now();
+        let upgraded = q.upgrade_posture_model();
+        eprintln!("start with {setting:?} (saved runs: {with_pool}): refitted {} in {:.1} s", upgraded.is_some(), started.elapsed().as_secs_f64());
+        assert_eq!(upgraded.is_some(), refits, "{setting:?}, runs {with_pool}");
+        if let Some(file) = upgraded {
+            assert_eq!(posture_of(&file), gaze_landmarks::PostureModel::SHARP);
+            assert_eq!(saved::decode(&file).unwrap().0, saved::decode(&last_file).unwrap().0, "same context");
+            sharp_file = Some(file);
+        }
+    }
+
+    // The quick re-centre predicts as the tracker does (head terms on or off, `use_parallax`),
+    // and is refused when another calibration was installed (or none left) while its dots
+    // were shown; the same calibration reinstalled does not count as a change.
+    {
+        use crate::engine::{GazeEngine, TouchUpFailure};
+        let steady = saved::decode(&last_file).unwrap().1.to_vec();
+        let sharp = saved::decode(sharp_file.as_ref().expect("a refitted file")).unwrap().1.to_vec();
+        for parallax in [true, false] {
+            let mut c = cfg.clone();
+            c.calibration.use_parallax = parallax;
+            let mut e = engine_landmarks::load_engine(&model, &c).expect("model loads");
+            assert!(!e.begin_touch_up(), "nothing to correct yet");
+            e.install_calibration(&steady).expect("installs");
+            assert!(e.begin_touch_up());
+            assert_eq!(e.touch_up_head_terms(), Some(parallax), "use_parallax {parallax}");
+            e.install_calibration(&steady).expect("installs");
+            assert!(matches!(e.finish_touch_up(), Err(TouchUpFailure::TooFewFrames(_))), "same calibration, no frames");
+            assert!(e.begin_touch_up());
+            e.install_calibration(&sharp).expect("installs");
+            assert!(matches!(e.finish_touch_up(), Err(TouchUpFailure::CalibrationChanged)), "another calibration installed");
+            assert!(e.begin_touch_up());
+            e.clear_calibration();
+            assert!(matches!(e.finish_touch_up(), Err(TouchUpFailure::CalibrationChanged)), "calibration cleared");
+        }
+    }
 
     // A third sitting at the same position, tracked with the pooled calibration.
     let third = &sessions[2];
@@ -279,7 +372,62 @@ fn landmark_runs_pool_across_recorded_sessions() {
     }
     eprintln!("{}: {estimates}/{frames} frames with an estimate, mean distance to the dot {:.3}", names[2], err_sum / f64::from(estimates.max(1)));
     assert!(p.is_calibrated() && estimates * 2 >= frames, "{estimates}/{frames} frames with an estimate");
+    eprintln!("{}: camera view against the calibration: {}", names[2], crate::landmark_pool::describe_setup(p.setup_check().as_ref()));
     t0 += third.last().map_or(0.0, |r| r.t) + 10.0;
+
+    // A quick re-centre on the first three dots of that held-out run, then on the run recorded
+    // with the camera elsewhere (before calibrating on it): the result either improves the
+    // calibration (and is installed and saved) or finds it fine (and leaves no correction).
+    for (k, rows) in [(2, third), (3, &sessions[3])] {
+        let (result, end) = touch_up_on(&mut p, rows, t0, 3);
+        let (summary, file) = result.unwrap_or_else(|e| panic!("quick re-centre on {} failed: {e}", names[k]));
+        let t = summary.touch_up.expect("a quick re-centre summary");
+        eprintln!("{}: quick re-centre: {:?}; card: {:?}", names[k], t, crate::messages::touch_up_lines(&t));
+        assert!(t.before.is_finite() && (!t.applied || t.after <= t.before), "{t:?}");
+        if k == 3 {
+            // The camera moved: far off before, corrected.
+            assert!(t.applied && t.before > 0.2, "{t:?}");
+        }
+        assert!(summary.points_used <= 3 && summary.points_total == 3);
+        if let Some(file) = &file {
+            let (_, blob) = saved::decode(file).expect("decodes");
+            let cal = gaze_landmarks::LandmarkCalibration::from_bytes(blob).expect("calibration decodes");
+            assert_eq!(cal.correction().is_some(), t.applied, "the file holds the correction exactly when it is applied");
+            assert!(p.commit_touch_up());
+        } else {
+            assert!(!p.commit_touch_up());
+        }
+        assert!(p.is_calibrated() && !p.is_touching_up());
+        t0 = end + 10.0;
+    }
+
+    // The head movement setting changed while a quick re-centre's dots are shown: the saved
+    // runs are refitted and installed at once, and the re-centre (measured against the old
+    // calibration) fails cleanly instead of correcting the new one. Then back to the default.
+    {
+        use crate::config::PostureModelSetting;
+        let tuning = |posture_model| crate::backend::LiveTuning {
+            posture_model,
+            ..crate::backend::LiveTuning::from_config(&crate::config::Config::default())
+        };
+        p.begin_touch_up().expect("a calibration to correct");
+        let rows = &sessions[2];
+        p.begin_target(0, [0.5; 2]);
+        for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.phase == "collect").take(20) {
+            let t = t0 + r.t;
+            let face = if p.needs_face(t) { face_for(rows, i) } else { None };
+            p.process(&read_pgm(&r.file), face, t);
+        }
+        assert!(p.set_tuning(&tuning(PostureModelSetting::Sharp)).is_some(), "refitted during the re-centre");
+        p.end_target(0);
+        let err = p.finish_touch_up().expect_err("the calibration changed under it");
+        assert!(err.starts_with("The calibration changed during the re-centre"), "{err}");
+        assert!(p.is_calibrated() && !p.is_touching_up());
+        assert_eq!(p.calibration_posture_model(), Some(PostureModelSetting::Sharp), "the refitted calibration is in use");
+        assert!(p.set_tuning(&tuning(PostureModelSetting::Steady)).is_some());
+        assert_eq!(p.calibration_posture_model(), Some(PostureModelSetting::Steady));
+        t0 += rows.last().map_or(0.0, |r| r.t) + 10.0;
+    }
 
     // The camera elsewhere: a fresh set with that run alone.
     let (fitted, _) = calibrate_on(&mut p, &sessions[3], t0);

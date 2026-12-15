@@ -183,6 +183,7 @@ impl SimCore {
             points_used: self.targets_done,
             points_total: self.targets_done,
             notes: Vec::new(),
+            touch_up: None,
         })
     }
 
@@ -417,6 +418,7 @@ impl GazeBackend for SimulatedBackend {
             calibration_result: s.out.result.take(),
             reference_ready: s.core.reference_ready(),
             notice: None,
+            camera_moved: None,
         }
     }
 

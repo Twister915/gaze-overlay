@@ -4,8 +4,8 @@
 use gaze_capture::CaptureError;
 use gaze_core::CalibrationError;
 
-use crate::backend::{BackendStatus, CalibrationGrade};
-use crate::engine::{FitFailure, PoolOutcome};
+use crate::backend::{BackendStatus, CalibrationGrade, TouchUpSummary};
+use crate::engine::{FitFailure, HeadMovementCheck, PoolOutcome};
 
 /// Seconds between camera open attempts for problems that usually clear up by themselves
 /// (camera busy, unplugged, slow to start).
@@ -49,8 +49,8 @@ pub const FACE_DETECTION_MISSING: &str =
 pub const CAMERA_STALLED: &str = "Camera stopped sending video. Retrying…";
 
 /// The result card's lines about pooled calibration runs: what this calibration integrated,
-/// and what to do next. `calibrate_key` is the configured hotkey text.
-pub fn pool_notes(p: &PoolOutcome, calibrate_key: &str) -> Vec<String> {
+/// and what to do next. `calibrate_key` and `recenter_key` are the configured hotkey texts.
+pub fn pool_notes(p: &PoolOutcome, calibrate_key: &str, recenter_key: &str) -> Vec<String> {
     let mut v = Vec::new();
     if p.fresh_start {
         v.push("Camera or seating looks different from earlier calibrations, so this one started fresh (1 run). The earlier runs are kept in a backup file.".to_string());
@@ -59,12 +59,82 @@ pub fn pool_notes(p: &PoolOutcome, calibrate_key: &str) -> Vec<String> {
     } else {
         let s = if p.earlier == 1 { "" } else { "s" };
         v.push(format!("Added to {} earlier run{s} ({} in total).", p.earlier, p.total));
-        v.push(format!("Moved the camera since? Use Reset calibration in the tray menu, then press {calibrate_key}."));
+        v.push(format!(
+            "Moved the camera since? Press {recenter_key} for a quick re-centre; if that is not enough, use Reset calibration in the tray menu, then press {calibrate_key}."
+        ));
     }
     if p.total < 2 {
         v.push(format!("Calibrate once more ({calibrate_key}) to roughly halve the vertical error."));
     }
     v
+}
+
+/// The result card's line about the head-movement step, when there is advice.
+pub fn head_movement_note(check: HeadMovementCheck) -> Option<&'static str> {
+    match check {
+        HeadMovementCheck::Enough => None,
+        HeadMovementCheck::TooLittle => Some("Next time move your head more during the last step."),
+        HeadMovementCheck::TooFewFrames => Some("Next time keep your eyes on the dot during the last step."),
+    }
+}
+
+/// The text on the screen during the head-movement step.
+pub const HEAD_MOVEMENT_PROMPT: &str = "Keep looking at the dot. Slowly turn your head, nod, lean closer and back.";
+
+/// The text on the screen during a quick re-centre.
+pub const TOUCH_UP_PROMPT: &str = "Quick re-centre: look at each dot until it moves on.";
+
+/// A quick re-centre was asked for without a calibration in use.
+pub fn touch_up_needs_calibration(calibrate_key: &str) -> String {
+    format!("A quick re-centre adjusts a calibration, and there is none in use yet. Press {calibrate_key} to calibrate.")
+}
+
+/// A quick re-centre was asked for with a tracker that has none.
+pub const TOUCH_UP_UNSUPPORTED: &str = "Quick re-centre works with the landmark tracker only. Recalibrate instead.";
+
+/// The quick re-centre could not be fitted (too few usable frames on the dots).
+pub fn touch_up_failed(preview_key: &str) -> String {
+    format!(
+        "Couldn't see your eyes well enough on the dots, so nothing was changed. Check the lighting and that your face is in view ({preview_key} shows the camera), then try again."
+    )
+}
+
+/// The quick re-centre's dots asked for more than an offset (a large stretch or a flip): the
+/// library refuses such a correction.
+pub fn touch_up_implausible(recenter_key: &str, calibrate_key: &str) -> String {
+    format!(
+        "Couldn't use this re-centre, so nothing was changed. Try again ({recenter_key}), looking straight at each dot; if the camera moved, recalibrate ({calibrate_key})."
+    )
+}
+
+/// Another calibration was installed while the quick re-centre's dots were shown.
+pub fn touch_up_calibration_changed(recenter_key: &str) -> String {
+    format!("The calibration changed during the re-centre, so nothing was changed. Try again ({recenter_key}).")
+}
+
+/// The result card's headline and lines for a quick re-centre.
+pub fn touch_up_lines(t: &TouchUpSummary) -> (String, Vec<String>) {
+    if t.applied {
+        let after = screen_error_phrase(t.after);
+        let after = after.strip_suffix(" of the screen").unwrap_or(&after);
+        (
+            "Re-centred".to_string(),
+            vec![
+                format!("Was off by {}; now {after}.", screen_error_phrase(t.before)),
+                "The correction stays until the next full calibration.".to_string(),
+            ],
+        )
+    } else {
+        (
+            "Calibration is fine".to_string(),
+            vec![format!("Off by only {}, so nothing was changed.", screen_error_phrase(t.before))],
+        )
+    }
+}
+
+/// Banner: the camera's view no longer matches the calibration's.
+pub fn camera_moved(recenter_key: &str, calibrate_key: &str) -> String {
+    format!("The camera looks like it has moved since calibration — run a quick re-centre ({recenter_key}) or recalibrate ({calibrate_key})")
 }
 
 /// Shown after "Reset calibration".
@@ -152,17 +222,42 @@ mod tests {
     #[test]
     fn pool_notes_say_what_was_integrated() {
         let key = "Ctrl+Shift+F9";
-        let first = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: false }, key);
+        let re = "Ctrl+Alt+R";
+        let first = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: false }, key, re);
         assert_eq!(first, ["Started fresh (1 run).", "Calibrate once more (Ctrl+Shift+F9) to roughly halve the vertical error."]);
-        let second = pool_notes(&PoolOutcome { earlier: 1, total: 2, fresh_start: false }, key);
+        let second = pool_notes(&PoolOutcome { earlier: 1, total: 2, fresh_start: false }, key, re);
         assert_eq!(second[0], "Added to 1 earlier run (2 in total).");
-        assert!(second[1].contains("Reset calibration") && second[1].contains(key));
+        assert!(second[1].contains("Reset calibration") && second[1].contains(key) && second[1].contains("Press Ctrl+Alt+R for a quick re-centre"), "{second:?}");
         assert_eq!(second.len(), 2, "no 'calibrate once more' with two runs");
-        assert_eq!(pool_notes(&PoolOutcome { earlier: 3, total: 4, fresh_start: false }, key)[0], "Added to 3 earlier runs (4 in total).");
-        let moved = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: true }, key);
+        assert_eq!(pool_notes(&PoolOutcome { earlier: 3, total: 4, fresh_start: false }, key, re)[0], "Added to 3 earlier runs (4 in total).");
+        let moved = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: true }, key, re);
         assert!(moved[0].starts_with("Camera or seating looks different") && moved[0].contains("started fresh (1 run)"), "{moved:?}");
         assert!(moved[1].starts_with("Calibrate once more"));
         assert!(calibration_reset(key).contains(key));
+    }
+
+    #[test]
+    fn head_movement_and_quick_recentre_texts() {
+        assert_eq!(head_movement_note(HeadMovementCheck::Enough), None);
+        assert_eq!(head_movement_note(HeadMovementCheck::TooLittle), Some("Next time move your head more during the last step."));
+        assert!(head_movement_note(HeadMovementCheck::TooFewFrames).is_some_and(|t| t.contains("eyes on the dot")));
+        // Improved: the task's own example.
+        let (head, lines) = touch_up_lines(&TouchUpSummary { before: 1.0 / 6.0, after: 0.1, applied: true });
+        assert_eq!(head, "Re-centred");
+        assert_eq!(lines[0], "Was off by about 1/6 of the screen; now about 1/10.");
+        let (_, lines) = touch_up_lines(&TouchUpSummary { before: 0.5, after: 0.005, applied: true });
+        assert_eq!(lines[0], "Was off by about half the screen; now less than 1/100.");
+        // Already fine.
+        let (head, lines) = touch_up_lines(&TouchUpSummary { before: 0.03, after: 0.02, applied: false });
+        assert_eq!(head, "Calibration is fine");
+        assert_eq!(lines, ["Off by only about 1/33 of the screen, so nothing was changed."]);
+        // Failed / impossible.
+        assert!(touch_up_failed("Ctrl+Alt+P").contains("nothing was changed") && touch_up_failed("Ctrl+Alt+P").contains("Ctrl+Alt+P"));
+        assert!(touch_up_needs_calibration("Ctrl+Alt+C").ends_with("Press Ctrl+Alt+C to calibrate."));
+        assert_eq!(
+            camera_moved("Ctrl+Alt+R", "Ctrl+Alt+C"),
+            "The camera looks like it has moved since calibration — run a quick re-centre (Ctrl+Alt+R) or recalibrate (Ctrl+Alt+C)"
+        );
     }
 
     #[test]

@@ -79,8 +79,10 @@ pub enum Kind {
     Edit,
     /// A one-line text box for whole numbers.
     NumberEdit,
-    /// A read-only one-line text box (selectable, e.g. a path).
+    /// A read-only one-line text box (selectable).
     ReadOnly,
+    /// A file or folder path, shortened in the middle to fit.
+    Path,
     /// The Advanced page's table.
     List,
 }
@@ -88,7 +90,7 @@ pub enum Kind {
 impl Kind {
     /// Reached with Tab.
     pub fn tab_stop(self) -> bool {
-        !matches!(self, Kind::Label | Kind::Text | Kind::Value)
+        !matches!(self, Kind::Label | Kind::Text | Kind::Value | Kind::Path)
     }
 }
 
@@ -166,6 +168,8 @@ pub mod ids {
     pub const CONFIDENCE_VALUE: u16 = 305;
     /// Note on restarts.
     pub const TRACKING_NOTE: u16 = 306;
+    /// Head-movement (posture model) drop-down.
+    pub const POSTURE: u16 = 307;
 
     /// Calibration state (text).
     pub const CAL_STATE: u16 = 400;
@@ -183,16 +187,24 @@ pub mod ids {
     pub const CAL_GUIDANCE: u16 = 406;
     /// Dots per calibration drop-down.
     pub const CAL_POINTS: u16 = 407;
+    /// What a calibration is (text).
+    pub const CAL_INTRO: u16 = 408;
+    /// Quick re-centre.
+    pub const CAL_RECENTER: u16 = 409;
+    /// Head-movement step slider and value.
+    pub const CAL_HEAD: u16 = 410;
+    /// .
+    pub const CAL_HEAD_VALUE: u16 = 411;
 
     /// Hotkey controls, by [`crate::settings_model::HOTKEYS`] index: control, "Default"
     /// button, status text.
-    pub const HOTKEY: [u16; 4] = [500, 510, 520, 530];
+    pub const HOTKEY: [u16; 5] = [500, 510, 520, 530, 540];
     /// .
-    pub const HOTKEY_DEFAULT: [u16; 4] = [501, 511, 521, 531];
+    pub const HOTKEY_DEFAULT: [u16; 5] = [501, 511, 521, 531, 541];
     /// .
-    pub const HOTKEY_STATUS: [u16; 4] = [502, 512, 522, 532];
+    pub const HOTKEY_STATUS: [u16; 5] = [502, 512, 522, 532, 542];
     /// Note on the page.
-    pub const HOTKEY_NOTE: u16 = 540;
+    pub const HOTKEY_NOTE: u16 = 590;
 
     /// Recording mode drop-down.
     pub const REC_MODE: u16 = 600;
@@ -239,20 +251,21 @@ pub mod ids {
 }
 
 /// Client area size.
-pub const CLIENT: [i32; 2] = [640, 488];
+pub const CLIENT: [i32; 2] = [720, 488];
 /// The tab control's rectangle.
-pub const TABS_RECT: [i32; 4] = [8, 8, 624, 472];
+pub const TABS_RECT: [i32; 4] = [8, 8, 704, 472];
 /// Where page content starts (below the tab headers) and its margins.
 const TOP: i32 = 46;
 const LEFT: i32 = 24;
-const RIGHT: i32 = 616;
+const RIGHT: i32 = 696;
 const LABEL_W: i32 = 176;
 const CTRL_X: i32 = LEFT + LABEL_W;
 const CTRL_W: i32 = RIGHT - CTRL_X;
 /// The bottom of the page area.
 pub const PAGE_BOTTOM: i32 = TABS_RECT[1] + TABS_RECT[3] - 10;
-/// Height of a line of text.
-pub const LINE: i32 = 15;
+/// Height of a line of text (the message font, Segoe UI 9 pt, needs 16 logical pixels; 15 cut
+/// the descenders of the third line at 150 %).
+pub const LINE: i32 = 16;
 
 struct Builder {
     page: Page,
@@ -335,28 +348,32 @@ pub fn layout() -> Vec<Item> {
     b.slider("&Opacity:", OPACITY, OPACITY_VALUE);
     b.row("Colour m&ap:", COLORMAP, Kind::Combo, 200);
     b.slider("How long heat &lingers:", DECAY, DECAY_VALUE);
-    b.slider("&Dim uncertain estimates:", DIMMING, DIMMING_VALUE);
-    b.slider("&Blob size:", BLOB, BLOB_VALUE);
+    b.slider("&Fade unsure spots:", DIMMING, DIMMING_VALUE);
+    b.slider("&Spot size:", BLOB, BLOB_VALUE);
     b.check(RING, "Show the &gaze ring");
     b.check(HEATMAP_ON, "Show the &heatmap (overlay on)");
     b.check(PREVIEW_ON, "Show the camera &preview");
     b.text(DISPLAY_NOTE, LEFT, 3);
 
     b.page(Page::Tracking);
-    b.row("&Tracker:", TRACKER, Kind::Combo, 200);
+    b.row("&Tracker:", TRACKER, Kind::Combo, 320);
     b.text(TRACKER_IN_USE, CTRL_X, 3);
     b.slider("&Smoothing:", SMOOTHING, SMOOTHING_VALUE);
-    b.slider("Minimum &confidence:", CONFIDENCE, CONFIDENCE_VALUE);
-    b.text(TRACKING_NOTE, LEFT, 4);
+    b.slider("Hide &unsure estimates:", CONFIDENCE, CONFIDENCE_VALUE);
+    b.row("When I &move my head:", POSTURE, Kind::Combo, 320);
+    b.text(TRACKING_NOTE, LEFT, 6);
 
     b.page(Page::Calibration);
+    b.text(CAL_INTRO, LEFT, 3);
     b.text(CAL_STATE, LEFT, 3);
-    b.buttons(LEFT, &[(CAL_START, "&Calibrate", 150), (CAL_RESET, "&Reset calibration…", 150)]);
+    b.buttons(LEFT, &[(CAL_START, "&Calibrate", 150), (CAL_RECENTER, "&Quick re-centre", 150), (CAL_RESET, "&Reset calibration…", 150)]);
+    b.row("&Dots per calibration:", CAL_POINTS, Kind::Combo, 120);
+    b.slider("&Head-movement step:", CAL_HEAD, CAL_HEAD_VALUE);
+    b.gap(4);
+    b.text(CAL_GUIDANCE, LEFT, 5);
+    // The reset question, shown only after "Reset calibration…".
     b.text(CAL_CONFIRM_TEXT, LEFT, 2);
     b.buttons(LEFT, &[(CAL_CONFIRM_YES, "&Yes, forget it", 150), (CAL_CONFIRM_NO, "&Keep it", 150)]);
-    b.row("&Dots per calibration:", CAL_POINTS, Kind::Combo, 120);
-    b.gap(4);
-    b.text(CAL_GUIDANCE, LEFT, 4);
 
     b.page(Page::Hotkeys);
     for (i, (_, label)) in crate::settings_model::HOTKEYS.iter().enumerate() {
@@ -364,14 +381,18 @@ pub fn layout() -> Vec<Item> {
         b.label(&format!("{label}:"), [LEFT, y + 4, LABEL_W - 8, LINE + 1]);
         b.add(HOTKEY[i], Kind::Hotkey, "", [CTRL_X, y, 180, 23]);
         b.add(HOTKEY_DEFAULT[i], Kind::Button, "Default", [CTRL_X + 188, y - 1, 76, 25]);
-        b.add(HOTKEY_STATUS[i], Kind::Text, "", [CTRL_X + 272, y, RIGHT - CTRL_X - 272, 2 * LINE + 2]);
-        b.y += 40;
+        // A problem with the combination, on its own line under the box.
+        b.add(HOTKEY_STATUS[i], Kind::Text, "", [CTRL_X, y + 27, RIGHT - CTRL_X, LINE + 1]);
+        b.y += 52;
     }
     b.text(HOTKEY_NOTE, LEFT, 5);
 
     b.page(Page::Recording);
-    b.row("&Recording:", REC_MODE, Kind::Combo, 240);
-    b.row("&Folder:", REC_FOLDER, Kind::ReadOnly, 0);
+    b.row("&Recording:", REC_MODE, Kind::Combo, 0);
+    // The folder as text, shortened in the middle when long ("C:\Users\…\December 2026").
+    b.label("Folder:", [LEFT, b.y + 4, LABEL_W - 8, LINE + 1]);
+    b.add(REC_FOLDER, Kind::Path, "", [CTRL_X, b.y + 4, CTRL_W, LINE + 1]);
+    b.y += 27;
     b.buttons(CTRL_X, &[(REC_BROWSE, "&Browse…", 110), (REC_OPEN, "&Open folder", 110)]);
     b.row("Size &cap (MB):", REC_CAP, Kind::NumberEdit, 100);
     b.text(REC_STATUS, CTRL_X, 2);

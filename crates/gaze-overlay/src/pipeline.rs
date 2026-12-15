@@ -65,6 +65,10 @@ pub struct PipelineConfig {
     pub preview_key: String,
     /// Hotkey text for "calibrate" in the calibration result.
     pub calibrate_key: String,
+    /// Hotkey text for the quick re-centre in messages.
+    pub recenter_key: String,
+    /// How the landmark tracker's calibrations treat head pose.
+    pub posture_model: crate::config::PostureModelSetting,
     /// End a run early ([`messages::no_eyes`]) when the first dot closes without a head
     /// reference. Off for raw recording, where every dot is shown regardless.
     pub abort_without_eyes: bool,
@@ -116,6 +120,8 @@ impl PipelineConfig {
             preview_max: [640, 480],
             preview_key: cfg.hotkeys.toggle_preview.to_string(),
             calibrate_key: cfg.hotkeys.calibrate.to_string(),
+            recenter_key: cfg.hotkeys.recenter.to_string(),
+            posture_model: t.posture_model,
             abort_without_eyes: true,
             track_in_color: TRACK_IN_COLOR,
         }
@@ -149,8 +155,52 @@ struct Session {
     /// The reference capture for this run has been (re)started at the first dot.
     capture_started: bool,
     target: Option<(usize, [f32; 2])>,
+    /// The head-movement step's fixation dot while it runs.
+    head_movement: Option<(usize, [f32; 2])>,
     shown: usize,
     failure: Option<String>,
+    /// A quick re-centre of the calibration in use rather than a calibration run.
+    touch_up: bool,
+}
+
+/// Mean dot error (normalized screen units) below which a quick re-centre always leaves the
+/// calibration uncorrected: "the calibration is fine" (the Good grade ends here). A calibration
+/// whose own typical error is larger keeps that larger limit (see [`touch_up_verdict`]).
+pub const TOUCH_UP_FINE: f32 = 0.05;
+
+/// What a quick re-centre found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchUpVerdict {
+    /// The correction is applied.
+    Improved,
+    /// The calibration was already close: no correction (any earlier one is removed).
+    AlreadyFine,
+}
+
+/// The decision of a quick re-centre from its mean dot error before any correction and the
+/// calibration's own typical error: dots no further off than the calibration usually is (or
+/// than [`TOUCH_UP_FINE`]) show nothing a correction fitted on a few seconds of data could
+/// fix, and it might make the rest of the screen worse.
+pub fn touch_up_verdict(before: f32, typical: f32) -> TouchUpVerdict {
+    let limit = if typical.is_finite() { typical.max(TOUCH_UP_FINE) } else { TOUCH_UP_FINE };
+    if before.is_finite() && before < limit { TouchUpVerdict::AlreadyFine } else { TouchUpVerdict::Improved }
+}
+
+/// The user's message for a quick re-centre that produced no correction.
+fn touch_up_failure_message(e: &crate::engine::TouchUpFailure, cfg: &PipelineConfig) -> String {
+    use crate::engine::TouchUpFailure as F;
+    match e {
+        F::TooFewFrames(_) | F::Other(_) => messages::touch_up_failed(&cfg.preview_key),
+        F::Implausible => messages::touch_up_implausible(&cfg.recenter_key, &cfg.calibrate_key),
+        F::CalibrationChanged => messages::touch_up_calibration_changed(&cfg.recenter_key),
+    }
+}
+
+/// The error a quick re-centre's card quotes for "now": the in-sample error after the
+/// correction is optimistic (the correction was fitted on those very dots), so it is never
+/// quoted below the calibration's own typical error.
+pub fn touch_up_after(after: f32, typical: f32) -> f32 {
+    if typical.is_finite() { after.max(typical) } else { after }
 }
 
 /// Result of a successful calibration: the summary for the user and the file to save.
@@ -205,6 +255,8 @@ pub struct Pipeline {
     active: bool,
     /// Fitted by `finish_calibration`, waiting for `commit_calibration` or `cancel_calibration`.
     unconfirmed: Option<Saved>,
+    /// A quick re-centre's calibration from `finish_touch_up`, waiting for `commit_touch_up`.
+    unconfirmed_touch: Option<Saved>,
     mismatch_logged: Option<CalibrationContext>,
     session: Option<Session>,
     last_face_check: Option<f64>,
@@ -218,6 +270,8 @@ pub struct Pipeline {
     /// The saved pool of calibration runs (pooling engines): read from disk or written by the
     /// last commit.
     pool_file: Option<Saved>,
+    /// How many runs `pool_file` holds (counted once when it is set; `None`: unreadable).
+    pool_runs: Option<usize>,
     /// The context the engine's in-memory pool belongs to (`None`: not set up yet).
     pool_ctx: Option<CalibrationContext>,
     /// After a calibration is installed: the first estimates' covariance, for one log line.
@@ -290,6 +344,7 @@ impl Pipeline {
             saved: None,
             active: false,
             unconfirmed: None,
+            unconfirmed_touch: None,
             mismatch_logged: None,
             session: None,
             last_face_check: None,
@@ -301,6 +356,7 @@ impl Pipeline {
             preview_note: None,
             capture_info: None,
             pool_file: None,
+            pool_runs: None,
             pool_ctx: None,
             blob_log: None,
         }
@@ -390,6 +446,7 @@ impl Pipeline {
         if ctx.engine != self.engine.kind() || !self.engine.keeps_runs() {
             return Err(format!("the saved calibration runs belong to the {} tracker, not the one in use", ctx.engine));
         }
+        self.pool_runs = self.engine.pool_len(blob);
         self.pool_file = Some(Saved { ctx: ctx.clone(), blob: blob.to_vec() });
         self.pool_ctx = None;
         Ok(ctx)
@@ -442,6 +499,7 @@ impl Pipeline {
         }
         self.engine.clear_pool();
         self.pool_file = None;
+        self.pool_runs = None;
         self.pool_ctx = None;
         self.mismatch_logged = None;
         tracing::info!("calibration reset: the {} tracker has no calibration and no calibration runs", self.engine.kind());
@@ -456,13 +514,14 @@ impl Pipeline {
     /// saved pool counts when it belongs to the calibration in use).
     pub fn calibration_runs(&self) -> Option<usize> {
         let saved = self.saved.as_ref().filter(|_| self.active)?;
-        let pool = self.pool_file.as_ref().filter(|p| p.ctx == saved.ctx)?;
-        self.engine.pool_len(&pool.blob)
+        self.pool_file.as_ref().filter(|p| p.ctx == saved.ctx)?;
+        self.pool_runs
     }
 
     /// Settings window: smoothing, confidence gate, blob size, face-detection rate and hotkey
-    /// names take effect at once.
-    pub fn set_tuning(&mut self, t: &crate::backend::LiveTuning) {
+    /// names take effect at once; a changed posture model refits the saved calibration runs.
+    /// Returns the `calibration.bin` to save when the calibration in use changed.
+    pub fn set_tuning(&mut self, t: &crate::backend::LiveTuning) -> Option<Vec<u8>> {
         let temporal = TemporalConfig::with_smoothing(t.smoothing);
         self.cfg.tracker.temporal = temporal;
         self.engine.set_temporal(temporal);
@@ -471,6 +530,7 @@ impl Pipeline {
         self.cfg.face_interval = 1.0 / f64::from(t.face_detect_hz.max(0.1));
         self.cfg.preview_key = t.preview_key.clone();
         self.cfg.calibrate_key = t.calibrate_key.clone();
+        self.cfg.recenter_key = t.recenter_key.clone();
         tracing::debug!(
             "tracking settings changed: smoothing {}, min_confidence {}, covariance_scale {}, face_detect_hz {}",
             t.smoothing,
@@ -478,6 +538,109 @@ impl Pipeline {
             t.covariance_scale,
             t.face_detect_hz
         );
+        self.cfg.posture_model = t.posture_model;
+        if self.engine.set_posture_model(t.posture_model) {
+            tracing::info!("head movement setting changed to \"{}\"", t.posture_model.name());
+            return self.refit_saved();
+        }
+        None
+    }
+
+    /// At start-up, after [`Self::load_saved`] and [`Self::load_pool`]: a saved calibration
+    /// fitted under another posture model than the configured one is refitted from its saved
+    /// runs. Returns the `calibration.bin` to save.
+    pub fn upgrade_posture_model(&mut self) -> Option<Vec<u8>> {
+        let saved = self.saved.as_ref().filter(|s| s.ctx.engine == self.engine.kind())?;
+        let made_with = self.engine.posture_model_of(&saved.blob)?;
+        if made_with == self.cfg.posture_model {
+            return None;
+        }
+        tracing::info!(
+            "the saved calibration was made with the \"{}\" head movement setting, \"{}\" is configured",
+            made_with.name(),
+            self.cfg.posture_model.name()
+        );
+        self.refit_saved()
+    }
+
+    /// The head movement setting of the calibration in use (trackers that offer it).
+    pub fn calibration_posture_model(&self) -> Option<crate::config::PostureModelSetting> {
+        let s = self.saved.as_ref().filter(|_| self.active)?;
+        self.engine.posture_model_of(&s.blob)
+    }
+
+    /// Refits the saved calibration from its saved runs under the current settings, installs
+    /// it (when in use) and returns the file to save. Without runs for it, keeps it and says so.
+    fn refit_saved(&mut self) -> Option<Vec<u8>> {
+        let saved = self.saved.as_ref().filter(|s| s.ctx.engine == self.engine.kind())?.clone();
+        // A full calibration in progress (or awaiting its result card) is fitted, or was, under
+        // the setting of its own; the backend calls `upgrade_posture_model` once it ends. A
+        // quick re-centre in progress is not waited for: it was measured against the calibration
+        // being replaced, so it fails cleanly ("the calibration changed") when it finishes.
+        if self.session.as_ref().is_some_and(|s| !s.touch_up) || self.unconfirmed.is_some() || self.unconfirmed_touch.is_some() {
+            tracing::info!(
+                "a calibration or re-centre is in progress: the saved calibration is refitted for the \"{}\" head movement setting when it ends",
+                self.cfg.posture_model.name()
+            );
+            return None;
+        }
+        let Some(pool) = self.pool_file.as_ref().filter(|p| p.ctx == saved.ctx).cloned() else {
+            tracing::info!(
+                "no saved calibration runs for the calibration in use ({}): keeping it as it is; the next calibration uses the \"{}\" head movement setting",
+                saved.ctx,
+                self.cfg.posture_model.name()
+            );
+            return None;
+        };
+        if self.pool_ctx.as_ref() != Some(&saved.ctx) {
+            self.engine.clear_pool();
+            if let Err(e) = self.engine.load_pool(&pool.blob) {
+                tracing::warn!("the saved calibration runs cannot be read ({e}); keeping the calibration in use");
+                return None;
+            }
+            self.pool_ctx = Some(saved.ctx.clone());
+        }
+        let before = self.engine.describe_calibration(&saved.blob).unwrap_or_default();
+        match self.engine.refit_pool() {
+            crate::engine::PostureRefit::Refitted(f) => {
+                let after = self.engine.describe_calibration(&f.calibration).unwrap_or_default();
+                tracing::info!(
+                    "calibration refitted from {} saved run(s) for the \"{}\" head movement setting: before {before}; after {after} (a quick re-centre correction, if there was one, is dropped)",
+                    f.pool.map_or(0, |p| p.total),
+                    self.cfg.posture_model.name(),
+                );
+                let new = Saved { ctx: saved.ctx.clone(), blob: f.calibration };
+                if self.active {
+                    self.engine.clear_calibration();
+                    self.active = false;
+                }
+                self.saved = Some(new.clone());
+                self.sync_calibration();
+                Some(saved::encode(&new.ctx, &new.blob))
+            }
+            crate::engine::PostureRefit::Failed(e) => {
+                tracing::warn!("refitting the saved calibration runs failed ({e}); keeping the calibration in use");
+                None
+            }
+            crate::engine::PostureRefit::Nothing => None,
+        }
+    }
+
+    /// The camera set-up now against the calibration in use (see
+    /// [`GazeEngine::setup_check`]).
+    pub fn setup_check(&self) -> Option<gaze_landmarks::SetupMatch> {
+        if self.active && self.session.is_none() { self.engine.setup_check() } else { None }
+    }
+
+    /// Whether the tracker uses the head-movement step.
+    pub fn wants_head_movement(&self) -> bool {
+        self.engine.wants_head_movement()
+    }
+
+    /// Whether a quick re-centre is possible now (a calibration is in use and the tracker has
+    /// one).
+    pub fn can_touch_up(&self) -> bool {
+        self.active && self.engine.kind() == EngineKind::Landmarks
     }
 
     /// The installed calibration's bytes (tests).
@@ -599,18 +762,26 @@ impl Pipeline {
         self.last_state = out.state;
 
         if let Some(s) = &mut self.session {
-            if out.reference_captured && s.capture_started && !s.collecting {
-                s.collecting = self.engine.start_samples();
-                if s.collecting {
-                    tracing::info!("calibration: head reference captured");
+            if s.touch_up {
+                if let Some((_, pos)) = s.target {
+                    let _ = self.engine.add_touch_up_sample(pos);
                 }
-            }
-            if let Some((_, pos)) = s.target
-                && s.collecting
-            {
-                // Frames without a measurement, or still measured against the previous
-                // reference, are skipped by the engine.
-                let _ = self.engine.add_sample(pos);
+            } else {
+                if out.reference_captured && s.capture_started && !s.collecting {
+                    s.collecting = self.engine.start_samples();
+                    if s.collecting {
+                        tracing::info!("calibration: head reference captured");
+                    }
+                }
+                if s.collecting {
+                    // Frames without a measurement, or still measured against the previous
+                    // reference, are skipped by the engine.
+                    if let Some((_, pos)) = s.target {
+                        let _ = self.engine.add_sample(pos);
+                    } else if let Some((_, pos)) = s.head_movement {
+                        let _ = self.engine.add_head_movement_sample(pos);
+                    }
+                }
             }
         }
 
@@ -639,7 +810,7 @@ impl Pipeline {
             t,
             sequence: 0,
             calibrating: self.session.is_some(),
-            target: self.session.as_ref().and_then(|s| s.target),
+            target: self.session.as_ref().and_then(|s| s.target.or(s.head_movement)),
             state: out.state,
             face,
             quality: out.quality,
@@ -691,7 +862,130 @@ impl Pipeline {
         self.prepare_pool();
         self.engine.begin_reference_capture();
         self.active = false;
-        self.session = Some(Session { collecting: false, capture_started: false, target: None, shown: 0, failure: None });
+        self.session = Some(Session {
+            collecting: false,
+            capture_started: false,
+            target: None,
+            head_movement: None,
+            shown: 0,
+            failure: None,
+            touch_up: false,
+        });
+    }
+
+    /// The head-movement step begins: the user looks at `pos` (shown as dot `index`) while
+    /// moving the head, until [`Self::end_head_movement`].
+    pub fn begin_head_movement(&mut self, index: usize, pos: [f32; 2]) {
+        if let Some(s) = self.session.as_mut().filter(|s| !s.touch_up) {
+            s.target = None;
+            s.head_movement = Some((index, pos));
+            tracing::info!("calibration: head-movement step started");
+        }
+    }
+
+    /// The head-movement step is over.
+    pub fn end_head_movement(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.head_movement = None;
+        }
+    }
+
+    /// Starts a quick re-centre of the calibration in use (dots through `begin_target` /
+    /// `end_target`, then [`Self::finish_touch_up`]). Err (the user's message) when there is no
+    /// calibration to correct or the tracker has no quick re-centre.
+    pub fn begin_touch_up(&mut self) -> Result<(), String> {
+        if self.session.is_some() || self.unconfirmed.is_some() {
+            self.cancel_calibration();
+        }
+        self.unconfirmed_touch = None;
+        if !self.active {
+            return Err(messages::touch_up_needs_calibration(&self.cfg.calibrate_key));
+        }
+        if !self.engine.begin_touch_up() {
+            return Err(messages::TOUCH_UP_UNSUPPORTED.to_string());
+        }
+        self.session = Some(Session {
+            collecting: true,
+            capture_started: true,
+            target: None,
+            head_movement: None,
+            shown: 0,
+            failure: None,
+            touch_up: true,
+        });
+        tracing::info!("quick re-centre started");
+        Ok(())
+    }
+
+    /// True while a quick re-centre runs.
+    pub fn is_touching_up(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.touch_up)
+    }
+
+    /// Fits the quick re-centre. On success the result card's summary and the calibration
+    /// file to save (when the calibration changes) are returned; the calibration is installed
+    /// only by [`Self::commit_touch_up`]. On failure nothing changes.
+    pub fn finish_touch_up(&mut self) -> Result<(CalibrationSummary, Option<Vec<u8>>), String> {
+        let Some(s) = self.session.take_if(|s| s.touch_up) else { return Err("No quick re-centre is running.".to_string()) };
+        let fit = self.engine.finish_touch_up();
+        // A refit during the dots replaced the calibration (and failed this re-centre): the
+        // new one goes in now.
+        self.sync_calibration();
+        let fit = match fit {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("quick re-centre failed: {e}");
+                return Err(touch_up_failure_message(&e, &self.cfg));
+            }
+        };
+        let Some(saved) = self.saved.clone() else { return Err("No calibration is in use.".to_string()) };
+        let verdict = touch_up_verdict(fit.before, fit.typical);
+        let blob = match verdict {
+            TouchUpVerdict::Improved => fit.corrected,
+            TouchUpVerdict::AlreadyFine => fit.uncorrected,
+        };
+        let after = touch_up_after(fit.after, fit.typical);
+        tracing::info!(
+            "quick re-centre: {} of {} dots usable, {} correction; mean dot error {:.4} before, {:.4} after (in-sample; quoted as {after:.4}, the calibration's typical error being {:.4}); {}",
+            fit.dots,
+            s.shown,
+            fit.kind,
+            fit.before,
+            fit.after,
+            fit.typical,
+            match verdict {
+                TouchUpVerdict::Improved => "correction applied",
+                TouchUpVerdict::AlreadyFine => "the calibration is fine: no correction",
+            }
+        );
+        let changed = blob != saved.blob;
+        let file = changed.then(|| saved::encode(&saved.ctx, &blob));
+        if changed {
+            self.unconfirmed_touch = Some(Saved { ctx: saved.ctx, blob });
+        }
+        let shown_error = if verdict == TouchUpVerdict::Improved { after } else { fit.before };
+        let summary = CalibrationSummary {
+            mean_error: shown_error,
+            grade: CalibrationGrade::from_mean_error(shown_error),
+            points_used: fit.dots,
+            points_total: s.shown.max(fit.dots),
+            notes: Vec::new(),
+            touch_up: Some(crate::backend::TouchUpSummary { before: fit.before, after, applied: verdict == TouchUpVerdict::Improved }),
+        };
+        Ok((summary, file))
+    }
+
+    /// Installs the calibration of the last successful [`Self::finish_touch_up`] (if it
+    /// changed anything). False when there is none.
+    pub fn commit_touch_up(&mut self) -> bool {
+        let Some(s) = self.unconfirmed_touch.take() else { return false };
+        if self.active {
+            self.engine.clear_calibration();
+            self.active = false;
+        }
+        self.saved = Some(s);
+        self.sync_calibration();
+        true
     }
 
     /// The first dot has settled: (re)start the head-reference capture now, while the user
@@ -772,12 +1066,15 @@ impl Pipeline {
                     // reference (the session left no calibration installed), so committing
                     // needs no re-acquisition.
                     self.unconfirmed = Some(Saved { ctx: ctx.clone(), blob: fit.calibration });
+                    let mut notes = fit.pool.map(|p| messages::pool_notes(&p, &self.cfg.calibrate_key, &self.cfg.recenter_key)).unwrap_or_default();
+                    notes.extend(fit.head_movement.and_then(messages::head_movement_note).map(String::from));
                     let summary = CalibrationSummary {
                         mean_error: error,
                         grade: CalibrationGrade::from_mean_error(error),
                         points_used: used,
                         points_total: shown.max(used),
-                        notes: fit.pool.map(|p| messages::pool_notes(&p, &self.cfg.calibrate_key)).unwrap_or_default(),
+                        notes,
+                        touch_up: None,
                     };
                     return Ok(Fitted {
                         summary,
@@ -810,6 +1107,7 @@ impl Pipeline {
         if self.engine.keeps_runs() {
             self.engine.commit_run();
             self.pool_file = self.engine.pool_bytes().map(|blob| Saved { ctx: s.ctx.clone(), blob });
+            self.pool_runs = self.pool_file.as_ref().and_then(|f| self.engine.pool_len(&f.blob));
             self.pool_ctx = Some(s.ctx.clone());
         }
         self.saved = Some(s);
@@ -821,6 +1119,15 @@ impl Pipeline {
     /// Abandons a run, or a fitted calibration that was not committed, and restores the
     /// previous calibration. No-op when there is neither.
     pub fn cancel_calibration(&mut self) {
+        self.unconfirmed_touch = None;
+        if self.session.take_if(|s| s.touch_up).is_some() {
+            // The calibration in use stayed installed throughout, unless a refit replaced it
+            // meanwhile: that one is installed now.
+            self.engine.cancel_touch_up();
+            self.sync_calibration();
+            tracing::info!("quick re-centre cancelled");
+            return;
+        }
         let fitted = self.unconfirmed.take().is_some();
         if self.session.take().is_some() || fitted {
             self.restore_previous();
@@ -951,17 +1258,53 @@ mod tests {
             face_detect_hz: 4.0,
             preview_key: "Ctrl+F1".into(),
             calibrate_key: "Ctrl+F2".into(),
+            recenter_key: "Ctrl+F3".into(),
+            posture_model: crate::config::PostureModelSetting::Sharp,
         };
-        p.set_tuning(&t);
+        // The classical tracker has no head movement setting: nothing to refit or save.
+        assert_eq!(p.set_tuning(&t), None);
         let c = p.config();
         assert_eq!(c.tracker.temporal, TemporalConfig::with_smoothing(0.8));
         assert_eq!((c.min_confidence, c.covariance_scale, c.face_interval), (0.4, 2.5, 0.25));
-        assert_eq!((c.preview_key.as_str(), c.calibrate_key.as_str()), ("Ctrl+F1", "Ctrl+F2"));
+        assert_eq!((c.preview_key.as_str(), c.calibrate_key.as_str(), c.recenter_key.as_str()), ("Ctrl+F1", "Ctrl+F2", "Ctrl+F3"));
+        assert_eq!(c.posture_model, crate::config::PostureModelSetting::Sharp);
         // The same values as the config gives at start-up.
         let mut cfg = crate::config::Config::default();
         cfg.tracking.smoothing = 0.8;
         assert_eq!(crate::backend::LiveTuning::from_config(&cfg).smoothing, 0.8);
         assert_eq!(p.calibration_runs(), None, "nothing installed");
+    }
+
+    /// The quick re-centre's decisions that need no tracker: when the correction is kept off,
+    /// and the refusals before any dot is shown.
+    #[test]
+    fn quick_recentre_decisions_and_refusals() {
+        // A good calibration: dots within 0.05 are fine.
+        assert_eq!(touch_up_verdict(0.2, 0.03), TouchUpVerdict::Improved);
+        assert_eq!(touch_up_verdict(TOUCH_UP_FINE, 0.03), TouchUpVerdict::Improved);
+        assert_eq!(touch_up_verdict(TOUCH_UP_FINE - 1e-4, 0.03), TouchUpVerdict::AlreadyFine);
+        // A calibration typically off by 0.09: dots off by 0.08 are as good as it gets.
+        assert_eq!(touch_up_verdict(0.08, 0.09), TouchUpVerdict::AlreadyFine);
+        assert_eq!(touch_up_verdict(0.128, 0.09), TouchUpVerdict::Improved);
+        assert_eq!(touch_up_verdict(f32::NAN, 0.03), TouchUpVerdict::Improved, "unknown is not 'fine'");
+        assert_eq!(touch_up_verdict(0.04, f32::NAN), TouchUpVerdict::AlreadyFine);
+        // "Now" is never quoted better than the calibration itself is.
+        assert_eq!(touch_up_after(0.009, 0.09), 0.09);
+        assert_eq!(touch_up_after(0.12, 0.09), 0.12);
+        assert_eq!(touch_up_after(0.02, f32::NAN), 0.02);
+        let mut p = Pipeline::new(PipelineConfig::default(), [1920, 1080]);
+        assert!(!p.can_touch_up() && !p.wants_head_movement());
+        let err = p.begin_touch_up().unwrap_err();
+        assert_eq!(err, messages::touch_up_needs_calibration(&p.config().calibrate_key));
+        assert!(!p.is_touching_up());
+        assert!(p.finish_touch_up().is_err());
+        assert!(!p.commit_touch_up());
+        // No head-movement samples reach a tracker without the step, and nothing breaks.
+        p.begin_calibration();
+        p.begin_head_movement(13, [0.5, 0.5]);
+        p.end_head_movement();
+        p.cancel_calibration();
+        assert!(p.setup_check().is_none());
     }
 
     #[test]

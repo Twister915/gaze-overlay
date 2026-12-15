@@ -74,6 +74,28 @@ impl EngineSetting {
     }
 }
 
+/// `[tracking] posture_model`: how the landmark tracker's calibration treats head pose (its
+/// two presets, `gaze_landmarks::PostureModel::STEADY` and `SHARP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PostureModelSetting {
+    /// Vertical gaze from geometry: steadier when you lean back, sit lower or nod (the
+    /// library's default).
+    #[default]
+    Steady,
+    /// Head turns and nods fitted freely: sharpest while you sit as during calibration.
+    Sharp,
+}
+
+impl PostureModelSetting {
+    /// Config-file spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Steady => "steady",
+            Self::Sharp => "sharp",
+        }
+    }
+}
+
 /// `[overlay]`
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayConfig {
@@ -145,6 +167,9 @@ pub struct CalibrationConfig {
     pub backdrop_alpha: f32,
     /// The first dot waits this long for the eyes to be found before the run gives up (s).
     pub reference_timeout_seconds: f32,
+    /// The head-movement step at the end of each run (landmark tracker): seconds of looking at
+    /// the centre dot while moving the head; 0 = off.
+    pub head_movement_seconds: f32,
 }
 
 /// `[hotkeys]`
@@ -152,6 +177,8 @@ pub struct CalibrationConfig {
 pub struct HotkeysConfig {
     /// Start/cancel calibration.
     pub calibrate: Hotkey,
+    /// Quick re-centre (three dots) of the calibration in use.
+    pub recenter: Hotkey,
     /// Show/hide the heatmap.
     pub toggle_heatmap: Hotkey,
     /// Show/hide the camera preview.
@@ -178,6 +205,8 @@ pub struct TrackingConfig {
     /// The face-landmark model file; `None` = [`crate::engine::DEFAULT_LANDMARK_MODEL`] next to
     /// the executable, then in the current folder. A relative path is looked up the same way.
     pub landmark_model: Option<PathBuf>,
+    /// How the landmark tracker's calibration treats head pose.
+    pub posture_model: PostureModelSetting,
     /// Temporal smoothing of the gaze estimate, 0 (none) ..= 0.99 (very heavy).
     pub smoothing: f32,
     /// Windows face detections per second while tracking (also run at once when tracking is lost).
@@ -311,9 +340,11 @@ impl Default for Config {
                 compute_timeout_seconds: 20.0,
                 backdrop_alpha: 0.6,
                 reference_timeout_seconds: 10.0,
+                head_movement_seconds: 10.0,
             },
             hotkeys: HotkeysConfig {
                 calibrate: parse_hotkey("Ctrl+Alt+C").expect("valid default"),
+                recenter: parse_hotkey("Ctrl+Alt+R").expect("valid default"),
                 toggle_heatmap: parse_hotkey("Ctrl+Alt+H").expect("valid default"),
                 toggle_preview: parse_hotkey("Ctrl+Alt+P").expect("valid default"),
                 quit: parse_hotkey("Ctrl+Alt+Q").expect("valid default"),
@@ -322,6 +353,7 @@ impl Default for Config {
             tracking: TrackingConfig {
                 engine: EngineSetting::Auto,
                 landmark_model: None,
+                posture_model: PostureModelSetting::Steady,
                 smoothing: 0.5,
                 face_detect_hz: 6.0,
                 min_confidence: 0.15,
@@ -499,6 +531,8 @@ pub enum KeyScope {
     General,
     /// The classical tracker only (the landmark tracker has its own values).
     Classical,
+    /// The landmark tracker only.
+    Landmarks,
     /// Demo mode (`--simulate`) only.
     Demo,
     /// Recording for offline diagnosis.
@@ -511,6 +545,7 @@ impl KeyScope {
         match self {
             Self::General => "Both trackers",
             Self::Classical => "Classical tracker only",
+            Self::Landmarks => "Landmark tracker only",
             Self::Demo => "Demo mode",
             Self::Recording => "Recording",
         }
@@ -570,12 +605,14 @@ pub const ENGINES: &[&str] = &["auto", "landmarks", "classical"];
 pub const COLORMAPS: &[&str] = &["inferno", "viridis", "glow"];
 /// `[calibration] points`.
 pub const CALIBRATION_POINTS: &[u32] = &[5, 9, 13];
+/// Spelling of `[tracking] posture_model`.
+pub const POSTURE_MODELS: &[&str] = &["steady", "sharp"];
 
 /// Every key the parser reads, in file order.
 pub const KEYS: &[KeySpec] = {
     use Apply::*;
     use KeyKind::*;
-    use KeyScope::{Classical as C, Demo as D, General as G, Recording as R};
+    use KeyScope::{Classical as C, Demo as D, General as G, Landmarks as L, Recording as R};
     const fn k(section: &'static str, key: &'static str, kind: KeyKind, scope: KeyScope, apply: Apply, help: &'static str) -> KeySpec {
         KeySpec { section, key, kind, scope, apply, help }
     }
@@ -587,23 +624,23 @@ pub const KEYS: &[KeySpec] = {
     }
     &[
         k("overlay", "monitor", KeyKind::Monitor, G, Apply::Monitor, "Which monitor the overlay covers: \"primary\" or a monitor number."),
-        k("overlay", "opacity", f(0.0, 1.0), G, Live, "Overall heatmap opacity."),
+        k("overlay", "opacity", f(0.0, 1.0), G, Live, "How solid the heatmap looks: 0 = invisible, 1 = fully solid where the heat is highest."),
         k("overlay", "colormap", Choice(COLORMAPS), G, Colormap, "Heatmap colours."),
         k("overlay", "show_gaze_ring", Bool, G, Live, "Draw a small ring where you are looking right now."),
         k("overlay", "power_preference", Choice(POWER_PREFERENCES), G, Renderer, "Which GPU draws the overlay: the one driving the monitor (auto), the integrated or the discrete one."),
-        k("overlay", "max_fps", i(10, 240), G, Live, "Frame-rate cap while the overlay is animating."),
+        k("overlay", "max_fps", i(10, 240), G, Live, "Most overlay redraws per second while it changes (lower saves a little GPU time)."),
         k("overlay", "hide_when_idle", Bool, G, Live, "Hide the overlay window completely while there is nothing to draw."),
         k("overlay", "click_through", Bool, G, Renderer, "DIAGNOSTIC ONLY: false makes the overlay swallow every mouse click on its monitor."),
         k("overlay", "preview_height", f(0.1, 0.6), G, Live, "Camera preview height as a fraction of the monitor height."),
-        k("heatmap", "decay_seconds", f(0.1, 60.0), G, Live, "Seconds for the heat to fade to about 37%."),
-        k("heatmap", "min_sigma", f(0.005, 0.3), G, Live, "Smallest blob size, fraction of the screen height."),
-        k("heatmap", "max_sigma", f(0.01, 1.0), G, Live, "Largest blob size, fraction of the screen height."),
-        k("heatmap", "intensity", f(0.05, 10.0), G, Live, "Heat added by a steady, confident gaze."),
-        k("heatmap", "threshold", f(0.001, 0.9), G, Live, "Heat below this is fully transparent."),
-        k("heatmap", "softness", f(0.001, 2.0), G, Live, "Heat fades in over this much above the threshold."),
-        k("heatmap", "resolution_divisor", i(2, 16), G, Renderer, "The heat buffer is 1/N of the screen resolution per axis."),
+        k("heatmap", "decay_seconds", f(0.1, 60.0), G, Live, "How long the heat lingers: seconds until a spot has faded to about a third."),
+        k("heatmap", "min_sigma", f(0.005, 0.3), G, Live, "Smallest spot size, as a fraction of the screen height."),
+        k("heatmap", "max_sigma", f(0.01, 1.0), G, Live, "Largest spot size, as a fraction of the screen height."),
+        k("heatmap", "intensity", f(0.05, 10.0), G, Live, "Heat a steady, confident look adds; mainly moves where the faint edge of a spot ends."),
+        k("heatmap", "threshold", f(0.001, 0.9), G, Live, "Heat below this level is not drawn at all."),
+        k("heatmap", "softness", f(0.001, 2.0), G, Live, "How gradually faint heat fades in above that level."),
+        k("heatmap", "resolution_divisor", i(2, 16), G, Renderer, "Heatmap detail: it is computed at 1/N of the screen resolution (higher = less GPU work, blurrier)."),
         k("heatmap", "fixation_seconds", f(0.1, 30.0), G, Live, "Seconds of steady looking that reach the warm colours (lower = hotter heatmap)."),
-        k("heatmap", "uncertainty_dimming", f(0.0, 1.0), G, Live, "How much less certain (wider) estimates are dimmed: 0 = not at all, 1 = a wide blob spreads the same heat thinner."),
+        k("heatmap", "uncertainty_dimming", f(0.0, 1.0), G, Live, "When the tracker is unsure where you look, its spot is drawn bigger; this also makes it fainter: 0 = only bigger, 1 = bigger and much fainter."),
         k("calibration", "points", IntChoice(CALIBRATION_POINTS), G, Backend, "Number of calibration dots."),
         k("calibration", "margin", f(0.02, 0.3), G, Live, "Distance of the outer dots from the screen edge, fraction of the screen."),
         k("calibration", "intro_seconds", f(0.0, 15.0), G, Live, "Seconds of instructions before the first dot."),
@@ -613,36 +650,39 @@ pub const KEYS: &[KeySpec] = {
         k("calibration", "compute_timeout_seconds", f(1.0, 300.0), G, Live, "Give up waiting for the calibration result after this many seconds."),
         k("calibration", "backdrop_alpha", f(0.0, 1.0), G, Live, "Darkness of the backdrop during calibration."),
         k("calibration", "reference_timeout_seconds", f(1.0, 120.0), G, Live, "How long the first dot waits for your eyes to be found."),
+        k("calibration", "head_movement_seconds", f(0.0, 30.0), L, Live, "The last step of each calibration: seconds of looking at the centre dot while moving your head (0 = skip it)."),
         k("hotkeys", "calibrate", Hotkey, G, Hotkeys, "Start or cancel calibration."),
+        k("hotkeys", "recenter", Hotkey, L, Hotkeys, "Quick re-centre: three dots that correct the calibration after the camera or you moved."),
         k("hotkeys", "toggle_heatmap", Hotkey, G, Hotkeys, "Show or hide the heatmap."),
         k("hotkeys", "toggle_preview", Hotkey, G, Hotkeys, "Show or hide the camera preview."),
         k("hotkeys", "quit", Hotkey, G, Hotkeys, "Quit gaze-overlay."),
         k("camera", "device", Camera, G, Backend, "\"default\" (the first camera), a camera number or part of the camera's name."),
         k("tracking", "engine", Choice(ENGINES), G, Backend, "Which eye tracker runs: auto (the landmark model when it loads), landmarks or classical."),
         k("tracking", "landmark_model", ModelFile, G, Backend, "The face-landmark model file (empty = the one in the app's models folder)."),
+        k("tracking", "posture_model", Choice(POSTURE_MODELS), L, Tuning, "When you move your head: steady = the heatmap moves less when you lean back, sit lower or nod; sharp = a little more precise while you sit as you did when calibrating."),
         k("tracking", "smoothing", f(0.0, 0.99), G, Tuning, "Smoothing of the gaze point: 0 = jittery but fast, 0.99 = very smooth but laggy."),
-        k("tracking", "face_detect_hz", f(0.5, 30.0), G, Tuning, "Windows face detections per second while tracking."),
-        k("tracking", "min_confidence", f(0.0, 1.0), G, Tuning, "Estimates less confident than this are not drawn."),
-        k("tracking", "covariance_scale", f(0.1, 25.0), G, Tuning, "Multiplies every estimate's uncertainty (4 = blobs twice as wide)."),
+        k("tracking", "face_detect_hz", f(0.5, 30.0), G, Tuning, "How often per second Windows looks for your face while tracking (more costs CPU)."),
+        k("tracking", "min_confidence", f(0.0, 1.0), G, Tuning, "Moments when the tracker is less sure than this are not drawn (0 = draw everything)."),
+        k("tracking", "covariance_scale", f(0.1, 25.0), G, Tuning, "Makes every spot bigger or smaller (4 = twice as wide)."),
         k("tracking", "lower_priority", Bool, G, Backend, "Run tracking below normal thread priority so the game gets the CPU first."),
-        k("tracking", "anchor_lost_ncc", f(0.2, 0.95), C, Backend, "Head-anchor match below which tracking is lost."),
-        k("tracking", "anchor_good_ncc", f(0.25, 0.99), C, Backend, "Head-anchor match at which it is fully trusted."),
-        k("tracking", "min_eye_quality", f(0.0, 1.0), C, Backend, "Minimum iris-detection quality for an eye to be used."),
+        k("tracking", "anchor_lost_ncc", f(0.2, 0.95), C, Backend, "How closely the patch between the eyes must still match its first look before tracking counts as lost."),
+        k("tracking", "anchor_good_ncc", f(0.25, 0.99), C, Backend, "How closely that patch must match to be fully trusted."),
+        k("tracking", "min_eye_quality", f(0.0, 1.0), C, Backend, "How clearly an iris must be found for that eye to be used."),
         k("tracking", "blink_ratio", f(0.1, 0.95), C, Backend, "An eye counts as closed below this fraction of its normal openness."),
         k("tracking", "reference_frames", i(3, 60), C, Backend, "Camera frames averaged at the first calibration dot."),
         k("tracking", "max_coast_seconds", f(0.0, 3.0), G, Backend, "Seconds the gaze point is held through a blink or a lost frame."),
         k("tracking", "face_box_eye_y", f(0.15, 0.65), C, Backend, "Eye line in the Windows face box, fraction of its height from the top."),
         k("tracking", "face_box_eye_dx", f(0.1, 0.4), C, Backend, "Each eye's distance from the face-box centre, fraction of its width."),
-        k("tracking", "calibration_min_confidence", f(0.0, 1.0), G, Backend, "Calibration samples below this tracking confidence are discarded."),
-        k("tracking", "calibration_max_error", f(0.02, 1.0), C, Backend, "A calibration worse than this mean error (fraction of the screen) is rejected."),
+        k("tracking", "calibration_min_confidence", f(0.0, 1.0), G, Backend, "During calibration, measurements the tracker is less sure of than this are left out."),
+        k("tracking", "calibration_max_error", f(0.02, 1.0), C, Backend, "A calibration that is off by more than this on average (fraction of the screen) is refused."),
         k("tracking", "calibration_min_points", i(3, 13), G, Backend, "Calibration dots that must give usable data."),
         k("tracking", "parallax_gain", f(0.0, 2.0), C, Backend, "Strength of the head-rotation correction (1 = full, 0 = none)."),
         k("tracking", "max_parallax_shift", f(0.0, 2.0), C, Backend, "Largest shift the head-rotation correction may apply, fraction of the screen."),
         k("tracking", "use_parallax", Bool, G, Backend, "Use head rotation at all (calibrate again after changing this)."),
-        k("simulate", "noise", f(0.0, 0.5), D, Demo, "Position noise, fraction of the screen height."),
-        k("simulate", "sigma", f(0.001, 0.5), D, Demo, "Reported uncertainty, fraction of the screen height."),
+        k("simulate", "noise", f(0.0, 0.5), D, Demo, "How much the demo gaze point wobbles, as a fraction of the screen height."),
+        k("simulate", "sigma", f(0.001, 0.5), D, Demo, "How unsure the demo gaze claims to be (its spot size), as a fraction of the screen height."),
         k("simulate", "rate_hz", f(1.0, 240.0), D, Demo, "Gaze estimates per second."),
-        k("simulate", "calibration_error", f(0.0, 0.5), D, Demo, "Mean error the fake calibration reports."),
+        k("simulate", "calibration_error", f(0.0, 0.5), D, Demo, "The error the demo calibration pretends to have."),
         k("debug", "record_dir", Folder, R, Backend, "Session recording: each calibration plus the seconds after it (CSV and every Nth frame). Empty = off."),
         k("debug", "record_frame_every", i(1, 10_000), R, Backend, "Session recording saves every Nth camera frame."),
         k("debug", "record_max_mb", i(10, 1_000_000), R, Backend, "Session recording stops at this many megabytes."),
@@ -722,13 +762,16 @@ pub fn value_text(cfg: &Config, section: &str, key: &str) -> Option<String> {
         ("calibration", "compute_timeout_seconds") => f(c.compute_timeout_seconds),
         ("calibration", "backdrop_alpha") => f(c.backdrop_alpha),
         ("calibration", "reference_timeout_seconds") => f(c.reference_timeout_seconds),
+        ("calibration", "head_movement_seconds") => f(c.head_movement_seconds),
         ("hotkeys", "calibrate") => toml_string(&k.calibrate.to_string()),
+        ("hotkeys", "recenter") => toml_string(&k.recenter.to_string()),
         ("hotkeys", "toggle_heatmap") => toml_string(&k.toggle_heatmap.to_string()),
         ("hotkeys", "toggle_preview") => toml_string(&k.toggle_preview.to_string()),
         ("hotkeys", "quit") => toml_string(&k.quit.to_string()),
         ("camera", "device") => toml_string(&cfg.camera.device),
         ("tracking", "engine") => toml_string(t.engine.name()),
         ("tracking", "landmark_model") => path_text(t.landmark_model.as_deref()),
+        ("tracking", "posture_model") => toml_string(t.posture_model.name()),
         ("tracking", "smoothing") => f(t.smoothing),
         ("tracking", "face_detect_hz") => f(t.face_detect_hz),
         ("tracking", "min_confidence") => f(t.min_confidence),
@@ -1048,18 +1091,21 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
         compute_timeout_seconds: s.f32("compute_timeout_seconds", d.calibration.compute_timeout_seconds),
         backdrop_alpha: s.f32("backdrop_alpha", d.calibration.backdrop_alpha),
         reference_timeout_seconds: s.f32("reference_timeout_seconds", d.calibration.reference_timeout_seconds),
+        head_movement_seconds: s.f32("head_movement_seconds", d.calibration.head_movement_seconds),
     };
     s.finish();
 
     let mut s = Section::new(root, "hotkeys", warnings, unpinned_in("hotkeys"));
     let hotkeys = HotkeysConfig {
         calibrate: s.hotkey("calibrate", d.hotkeys.calibrate),
+        recenter: s.hotkey("recenter", d.hotkeys.recenter),
         toggle_heatmap: s.hotkey("toggle_heatmap", d.hotkeys.toggle_heatmap),
         toggle_preview: s.hotkey("toggle_preview", d.hotkeys.toggle_preview),
         quit: s.hotkey("quit", d.hotkeys.quit),
     };
     let all = [
         ("calibrate", hotkeys.calibrate),
+        ("recenter", hotkeys.recenter),
         ("toggle_heatmap", hotkeys.toggle_heatmap),
         ("toggle_preview", hotkeys.toggle_preview),
         ("quit", hotkeys.quit),
@@ -1114,6 +1160,11 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
                 }
             }
             other => Err(format!("expected the path of the .onnx model (\"\" = the default location), found {}", other.type_str())),
+        }),
+        posture_model: s.parse("posture_model", t.posture_model, |v| match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("steady") => Ok(PostureModelSetting::Steady),
+            Some("sharp") => Ok(PostureModelSetting::Sharp),
+            _ => Err("expected \"steady\" or \"sharp\"".to_string()),
         }),
         smoothing: s.f32("smoothing", t.smoothing),
         face_detect_hz: s.f32("face_detect_hz", t.face_detect_hz),
@@ -1416,10 +1467,18 @@ colormap = "{colormap}"
 # The first (centre) dot waits up to this many seconds for your eyes to be found before the
 # run gives up (1 - 120).
 # reference_timeout_seconds = {ref_timeout}
+# The last step of each calibration (landmark tracker): you keep looking at the centre dot for
+# this many seconds while slowly turning your head, nodding and leaning closer and back. It
+# teaches the tracker what a head movement looks like without a change of gaze, so the heatmap
+# moves less when you shift in your seat. 0 = skip the step (0 - 30).
+# head_movement_seconds = {head_move}
 
 [hotkeys]
 # Global hotkeys: modifiers (Ctrl, Alt, Shift, Win) plus one key, e.g. "Ctrl+Shift+F9".
 calibrate = "{hk_cal}"
+# Quick re-centre (landmark tracker): three dots, about five seconds, that correct the
+# calibration in use after the camera or you moved a little.
+recenter = "{hk_recenter}"
 toggle_heatmap = "{hk_heat}"
 toggle_preview = "{hk_prev}"
 quit = "{hk_quit}"
@@ -1440,6 +1499,11 @@ engine = "{engine}"
 # The face-landmark model file. "" = {default_model} in the app's folder (or in the current
 # folder, or in a folder above the app's). A relative path is looked up the same way.
 # landmark_model = "{landmark_model}"
+# How the landmark tracker's calibration treats head pose: "steady" keeps the heatmap steadier
+# when you lean back, sit lower or nod; "sharp" is a little more precise while you sit as you
+# did when calibrating. Changing it refits the saved calibration runs at once (no new
+# calibration needed).
+# posture_model = "{posture_model}"
 #
 # Tuning. Settings marked "classical engine only" do nothing for the landmark tracker, which
 # uses its own built-in values for those; the rest apply to both trackers. Record a session
@@ -1548,6 +1612,9 @@ engine = "{engine}"
         fixation = fmt_f32(h.fixation_seconds),
         dimming = fmt_f32(h.uncertainty_dimming),
         ref_timeout = fmt_f32(c.reference_timeout_seconds),
+        head_move = fmt_f32(c.head_movement_seconds),
+        posture_model = t.posture_model.name(),
+        hk_recenter = k.recenter,
         raw_dir = dbg.record_raw_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default().replace('\\', "\\\\"),
         raw_mb = dbg.record_raw_max_mb,
         decay = fmt_f32(h.decay_seconds),
@@ -1606,7 +1673,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// Commented-out keys the first template never wrote (so never pinned).
-    const ADDED_AFTER_TEMPLATE_1: &[&str] = &["landmark_model", "uncertainty_dimming"];
+    const ADDED_AFTER_TEMPLATE_1: &[&str] = &["landmark_model", "uncertainty_dimming", "head_movement_seconds", "posture_model"];
 
     #[test]
     fn default_text_round_trips_without_warnings() {
@@ -1626,10 +1693,10 @@ pub(crate) mod tests {
         let expected = [
             ("overlay", 9),
             ("heatmap", 9),
-            ("calibration", 9),
-            ("hotkeys", 4),
+            ("calibration", 10),
+            ("hotkeys", 5),
             ("camera", 1),
-            ("tracking", 21),
+            ("tracking", 22),
             ("simulate", 4),
             ("debug", 6),
         ];
@@ -1655,14 +1722,17 @@ pub(crate) mod tests {
         let k = &mut c.calibration;
         (k.points, k.margin, k.intro_seconds, k.travel_seconds, k.collect_seconds) = (9, 0.1, 2.0, 1.0, 1.5);
         (k.result_seconds, k.compute_timeout_seconds, k.backdrop_alpha, k.reference_timeout_seconds) = (5.0, 30.0, 0.4, 20.0);
+        k.head_movement_seconds = 0.0;
         let hk = &mut c.hotkeys;
         hk.calibrate = parse_hotkey("Ctrl+Shift+F9").unwrap();
+        hk.recenter = parse_hotkey("Ctrl+Shift+F8").unwrap();
         hk.toggle_heatmap = parse_hotkey("Alt+F10").unwrap();
         hk.toggle_preview = parse_hotkey("Win+Shift+P").unwrap();
         hk.quit = parse_hotkey("Ctrl+Alt+End").unwrap();
         c.camera.device = "Logitech \"BRIO\" 4K".into();
         let t = &mut c.tracking;
         (t.engine, t.landmark_model, t.smoothing, t.face_detect_hz) = (EngineSetting::Classical, Some(PathBuf::from("D:\\m\\mesh.onnx")), 0.7, 10.0);
+        t.posture_model = PostureModelSetting::Sharp;
         (t.min_confidence, t.covariance_scale, t.lower_priority, t.anchor_lost_ncc, t.anchor_good_ncc) = (0.3, 2.0, false, 0.5, 0.8);
         (t.min_eye_quality, t.blink_ratio, t.reference_frames, t.max_coast_seconds) = (0.3, 0.5, 20, 0.3);
         (t.face_box_eye_y, t.face_box_eye_dx, t.calibration_min_confidence, t.calibration_max_error) = (0.4, 0.2, 0.25, 0.15);
@@ -1749,6 +1819,7 @@ pub(crate) mod tests {
             "overlay.opacity",
             "overlay.colormap",
             "hotkeys.calibrate",
+            "hotkeys.recenter",
             "hotkeys.toggle_heatmap",
             "hotkeys.toggle_preview",
             "hotkeys.quit",

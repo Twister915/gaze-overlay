@@ -153,6 +153,8 @@ fn run_dots_logged(
                 }
                 CalibrationAction::Finish => return Some(Ok(())),
                 CalibrationAction::StartReference => p.begin_reference(),
+                CalibrationAction::BeginHeadMovement { index, pos } => p.begin_head_movement(index, pos),
+                CalibrationAction::EndHeadMovement => p.end_head_movement(),
                 CalibrationAction::CancelBackend => {
                     p.cancel_calibration();
                     return Some(Err(flow.result().cloned().expect("a reason").expect_err("a failure")));
@@ -172,7 +174,7 @@ fn run_dots_logged(
         }
         // The user reads the intro card in the middle of the screen, then follows the dot.
         let look = match flow.view(now) {
-            CalibrationView::Target { pos, .. } => pos,
+            CalibrationView::Target { pos, .. } | CalibrationView::HeadMovement { pos, .. } => pos,
             _ => [0.5, 0.5],
         };
         let ev = sim.feed(p, look);

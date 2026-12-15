@@ -338,6 +338,19 @@ pub struct CalibrationSummary {
     /// Further lines for the result card, in order (e.g. how many calibration runs the result
     /// combines and what to do next).
     pub notes: Vec<String>,
+    /// Set for a quick re-centre ([`GazeBackend::begin_touch_up`]) instead of a calibration.
+    pub touch_up: Option<TouchUpSummary>,
+}
+
+/// What a quick re-centre found ([`CalibrationSummary::touch_up`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TouchUpSummary {
+    /// Mean distance from the dots before (normalized screen units).
+    pub before: f32,
+    /// The same with the correction.
+    pub after: f32,
+    /// The correction is in use; false: the calibration was already close, so none is.
+    pub applied: bool,
 }
 
 /// Everything that happened since the previous [`GazeBackend::poll`].
@@ -358,12 +371,14 @@ pub struct BackendUpdate {
     pub reference_ready: bool,
     /// A one-time message for a warning banner (e.g. which tracker runs as a fallback).
     pub notice: Option<String>,
+    /// A one-time message: the camera seems to have moved since the calibration.
+    pub camera_moved: Option<String>,
 }
 
 impl BackendUpdate {
     /// An update carrying only a status.
     pub fn status(status: BackendStatus) -> Self {
-        Self { estimates: Vec::new(), status, preview: None, calibration_result: None, reference_ready: false, notice: None }
+        Self { estimates: Vec::new(), status, preview: None, calibration_result: None, reference_ready: false, notice: None, camera_moved: None }
     }
 }
 
@@ -387,6 +402,12 @@ pub struct BackendInfo {
     pub runs: Option<usize>,
     /// The tracker combines calibration runs ("Add another run").
     pub keeps_runs: bool,
+    /// Calibration runs end with the head-movement step.
+    pub head_movement: bool,
+    /// A quick re-centre is possible now (a calibration is in use and the tracker has one).
+    pub touch_up: bool,
+    /// The head movement setting the calibration in use was made with (`"steady"`/`"sharp"`).
+    pub posture_model: Option<&'static str>,
 }
 
 /// The settings a running backend takes without a restart ([`GazeBackend::set_tuning`]).
@@ -404,6 +425,10 @@ pub struct LiveTuning {
     pub preview_key: String,
     /// Hotkey text in messages: calibrate.
     pub calibrate_key: String,
+    /// Hotkey text in messages: quick re-centre.
+    pub recenter_key: String,
+    /// `[tracking] posture_model` (a change refits the saved calibration runs).
+    pub posture_model: crate::config::PostureModelSetting,
 }
 
 impl LiveTuning {
@@ -417,6 +442,8 @@ impl LiveTuning {
             face_detect_hz: t.face_detect_hz,
             preview_key: cfg.hotkeys.toggle_preview.to_string(),
             calibrate_key: cfg.hotkeys.calibrate.to_string(),
+            recenter_key: cfg.hotkeys.recenter.to_string(),
+            posture_model: t.posture_model,
         }
     }
 }
@@ -459,6 +486,20 @@ pub enum CalibrationStage {
         /// Its position.
         pos: [f32; 2],
     },
+    /// The head-movement step: the user keeps looking at the dot at `pos` and moves the head.
+    Posture {
+        /// Dot index (one past the last calibration dot).
+        index: usize,
+        /// Its position.
+        pos: [f32; 2],
+    },
+    /// A quick re-centre's dot `index` collects samples.
+    TouchUp {
+        /// Dot index.
+        index: usize,
+        /// Its position.
+        pos: [f32; 2],
+    },
     /// Waiting for the fit.
     Computing,
     /// The result card (success or failure).
@@ -469,13 +510,15 @@ pub enum CalibrationStage {
 
 impl CalibrationStage {
     /// Short label for logs and CSV files: `intro`, `travel`, `wait_reference`, `collect`,
-    /// `computing`, `result` or `closed`.
+    /// `posture`, `touchup`, `computing`, `result` or `closed`.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Intro { .. } => "intro",
             Self::Travel { .. } => "travel",
             Self::WaitReference { .. } => "wait_reference",
             Self::Collect { .. } => "collect",
+            Self::Posture { .. } => "posture",
+            Self::TouchUp { .. } => "touchup",
             Self::Computing => "computing",
             Self::Result => "result",
             Self::Closed => "closed",
@@ -485,7 +528,11 @@ impl CalibrationStage {
     /// The dot shown, if any.
     pub fn target(&self) -> Option<(usize, [f32; 2])> {
         match *self {
-            Self::Travel { index, pos } | Self::WaitReference { index, pos } | Self::Collect { index, pos } => Some((index, pos)),
+            Self::Travel { index, pos }
+            | Self::WaitReference { index, pos }
+            | Self::Collect { index, pos }
+            | Self::Posture { index, pos }
+            | Self::TouchUp { index, pos } => Some((index, pos)),
             _ => None,
         }
     }
@@ -615,6 +662,23 @@ pub trait GazeBackend: Send {
 
     /// Stop collecting samples for target `index`.
     fn end_target(&mut self, index: usize);
+
+    /// After the last target, when [`BackendInfo::head_movement`] is set and the step is
+    /// switched on: the user keeps looking at `pos` (shown as dot `index`) and moves the head
+    /// until [`Self::end_head_movement`]. Default: ignored.
+    fn begin_head_movement(&mut self, index: usize, pos: [f32; 2]) {
+        let _ = (index, pos);
+    }
+
+    /// The head-movement step is over. Default: ignored.
+    fn end_head_movement(&mut self) {}
+
+    /// A quick re-centre starts instead of a calibration run (when [`BackendInfo::touch_up`]
+    /// says one is possible): the dots follow through `begin_target` / `end_target`, then
+    /// `finish_calibration` delivers a [`CalibrationSummary`] with
+    /// [`touch_up`](CalibrationSummary::touch_up) set; `cancel_calibration` keeps the
+    /// calibration as it was. Default: ignored (the shell checks `info().touch_up` first).
+    fn begin_touch_up(&mut self) {}
 
     /// All targets shown; fit the model and deliver the result through `poll` (non-blocking).
     fn finish_calibration(&mut self);

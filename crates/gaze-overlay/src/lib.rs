@@ -52,6 +52,8 @@ pub mod recorder;
 pub mod saved;
 pub mod settings_layout;
 pub mod settings_model;
+pub mod settings_view;
+pub mod setup_watch;
 pub mod simulate;
 pub mod status;
 pub mod toml_lite;

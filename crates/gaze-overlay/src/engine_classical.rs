@@ -174,6 +174,7 @@ impl GazeEngine for ClassicalEngine {
                     dots_used: used,
                     fit_seconds,
                     pool: None,
+                    head_movement: None,
                 })
             }
             Err(e) => Err(FitFailure::from(&e)),

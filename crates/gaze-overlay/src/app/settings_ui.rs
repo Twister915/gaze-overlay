@@ -8,16 +8,16 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use super::App;
 use crate::backend::{BackendInfo, BackendStatus, LiveTuning};
-use crate::config::{CALIBRATION_POINTS, COLORMAPS, KEYS, key_spec};
+use crate::config::{KEYS, key_spec};
 use crate::config_edit::write_edits;
 use crate::platform::settings_window::{SettingsWindow, UiEvent};
 use crate::platform::{monitor, shell};
 use crate::settings_layout::{Page, ids};
 use crate::settings_model::{
-    Action, HOTKEYS, RecordingMode, SliderScale, applies_column, calibration_state_text, camera_choices, default_recording_folder, float_text,
-    hotkey_text, hotkey_to_control, key_choices, key_help, monitor_choices, recording_cap_key, recording_mode, recording_settings, slider_label,
-    value_from_input,
+    Action, HOTKEY_COUNT, HOTKEYS, RecordingMode, SliderScale, camera_choices, default_recording_folder, float_text, hotkey_text, key_choices, monitor_choices,
+    recording_cap_key, recording_mode, recording_settings, slider_label, value_from_input,
 };
+use crate::settings_view::SLIDERS;
 use crate::ui::BannerKind;
 
 /// Seconds after the last change before `config.toml` is written.
@@ -35,18 +35,6 @@ const EN_CHANGE: u16 = 0x300;
 const EN_KILLFOCUS: u16 = 0x200;
 /// `IDOK`: Enter in the window.
 const IDOK: u16 = 1;
-
-/// The sliders: control, value text, key.
-const SLIDERS: [(u16, u16, &str, &str); 6] = [
-    (ids::OPACITY, ids::OPACITY_VALUE, "overlay", "opacity"),
-    (ids::DECAY, ids::DECAY_VALUE, "heatmap", "decay_seconds"),
-    (ids::DIMMING, ids::DIMMING_VALUE, "heatmap", "uncertainty_dimming"),
-    (ids::BLOB, ids::BLOB_VALUE, "tracking", "covariance_scale"),
-    (ids::SMOOTHING, ids::SMOOTHING_VALUE, "tracking", "smoothing"),
-    (ids::CONFIDENCE, ids::CONFIDENCE_VALUE, "tracking", "min_confidence"),
-];
-
-const TRACKER_LABELS: [&str; 3] = ["Automatic (the landmark model when it loads)", "Landmark model", "Classical"];
 
 /// The settings window and what it shows besides the model.
 #[derive(Default)]
@@ -72,9 +60,11 @@ pub(super) struct SettingsUi {
     /// The Advanced row being edited.
     adv_row: Option<usize>,
     adv_status: String,
+    /// The Advanced status line reports a problem.
+    adv_error: bool,
     /// Registration failures and input errors per hotkey.
-    pub(super) hotkey_errors: [Option<String>; 4],
-    hotkey_input: [Option<String>; 4],
+    pub(super) hotkey_errors: [Option<String>; HOTKEY_COUNT],
+    hotkey_input: [Option<String>; HOTKEY_COUNT],
     active: bool,
     pub(super) hotkeys_suspended: bool,
     last_info: BackendInfo,
@@ -279,6 +269,7 @@ impl App<'_> {
                 self.apply_settings_actions(&actions);
                 match status {
                     Some(ids::ADV_STATUS) => {
+                        self.ui.adv_error = false;
                         self.ui.adv_status = if actions.contains(&Action::RestartBackend) {
                             "Applied; tracking restarts in a moment.".into()
                         } else if actions.is_empty() {
@@ -295,7 +286,10 @@ impl App<'_> {
                 tracing::info!("setting {section}.{key} refused: {e}");
                 let hotkey = status.and_then(|id| ids::HOTKEY_STATUS.iter().position(|s| *s == id));
                 match (status, hotkey) {
-                    (Some(ids::ADV_STATUS), _) => self.ui.adv_status = e,
+                    (Some(ids::ADV_STATUS), _) => {
+                        self.ui.adv_status = e;
+                        self.ui.adv_error = true;
+                    }
                     (Some(ids::REC_STATUS), _) => self.ui.rec_status = e,
                     (_, Some(i)) => self.ui.hotkey_input[i] = Some(e),
                     _ => {
@@ -339,6 +333,7 @@ impl App<'_> {
                 if row != self.ui.adv_row {
                     self.ui.adv_row = row;
                     self.ui.adv_status.clear();
+                    self.ui.adv_error = false;
                     if let (Some(w), Some(k)) = (&mut self.ui.window, row.and_then(|r| KEYS.get(r))) {
                         w.forget_text(ids::ADV_VALUE);
                         let v = self.settings.value(k.section, k.key);
@@ -400,6 +395,7 @@ impl App<'_> {
             }
             (ids::COLORMAP, CBN_SELCHANGE) => self.choice_changed(id, "overlay", "colormap"),
             (ids::TRACKER, CBN_SELCHANGE) => self.choice_changed(id, "tracking", "engine"),
+            (ids::POSTURE, CBN_SELCHANGE) => self.choice_changed(id, "tracking", "posture_model"),
             (ids::CAL_POINTS, CBN_SELCHANGE) => self.choice_changed(id, "calibration", "points"),
             (ids::RING, BN_CLICKED) => {
                 let on = self.checked(id);
@@ -417,6 +413,10 @@ impl App<'_> {
             }
             (ids::CAL_START, BN_CLICKED) => {
                 self.toggle_calibration();
+                self.refresh_settings();
+            }
+            (ids::CAL_RECENTER, BN_CLICKED) => {
+                self.start_touch_up();
                 self.refresh_settings();
             }
             (ids::CAL_RESET, BN_CLICKED) => {
@@ -529,12 +529,14 @@ impl App<'_> {
     fn apply_advanced(&mut self) {
         let Some(k) = self.ui.adv_row.and_then(|r| KEYS.get(r)) else {
             self.ui.adv_status = "Select a setting in the list first.".into();
+            self.ui.adv_error = true;
             self.refresh_settings();
             return;
         };
         let typed = self.ui.window.as_ref().map(|w| w.text(ids::ADV_VALUE)).unwrap_or_default();
         if typed.trim().is_empty() {
             self.ui.adv_status = "Type a value, or use Reset to default.".into();
+            self.ui.adv_error = true;
             self.refresh_settings();
             return;
         }
@@ -678,237 +680,34 @@ impl App<'_> {
                 .map(|m| format!("{}x{}, {}%{}", m.rect.width(), m.rect.height(), (m.dpi * 100 + 48) / 96, if m.primary { ", primary" } else { "" }))
                 .collect();
         }
-        let cfg = self.settings.config().clone();
-        let demo = self.settings.demo();
-        let info = self.ui.last_info.clone();
-        let calibrating = self.calibration.is_some() || self.pending_calibration.is_some();
-        let status = self.status.describe();
-        let ui = &self.ui;
-        // Texts computed first (borrowing self), then written.
-        let camera_in_use = if demo {
-            "Demo mode is on: no camera in use (see the Demo mode tab).".to_string()
-        } else if ui.camera_test.is_some() {
-            "Tracking is paused while the camera test runs.".to_string()
-        } else {
-            match (&info.camera, &info.mode) {
-                (Some(name), Some(mode)) => {
-                    let fps = info.fps.map_or_else(|| "rate not measured yet".to_string(), |f| format!("measured {f:.1} fps"));
-                    format!("In use: {name}\r\n{mode}, {fps}")
-                }
-                _ => format!("Not open: {status}"),
-            }
-        };
-        let tracker_in_use = match (&info.tracker, &info.tracker_note) {
-            (_, _) if demo => "Demo mode: no eye tracker runs.".to_string(),
-            (Some(t), Some(note)) => format!("In use: {t}\r\n{note}"),
-            (Some(t), None) => format!("In use: {t}"),
-            (None, _) => format!("Starting ({status})"),
-        };
-        let cal_state = if demo {
-            "Demo mode: calibration is simulated (follow the dots with the mouse).".to_string()
-        } else {
-            calibration_state_text(&info, self.last_calibration.as_ref())
-        };
-        let cal_start = if calibrating {
-            "&Cancel calibration"
-        } else if info.keeps_runs && info.calibrated == Some(true) {
-            "&Add another run"
-        } else {
-            "&Calibrate"
-        };
-        let tracker_name = info.tracker.clone().unwrap_or_else(|| "current".into());
-        let guidance = if info.keeps_runs {
-            "Calibrating again adds a run: the result gets steadier with every run. Moved the camera, the screen or where you sit? \
-             Reset the calibration first, then calibrate: runs from an old setup make the result worse. Each tracker keeps its own calibration."
-        } else {
-            "Calibrating again replaces the calibration. Moved the camera, the screen or where you sit? Calibrate again. \
-             Each tracker keeps its own calibration."
-        };
-        let (rec_mode, _) = recording_mode(&cfg);
         let rec_folder = self.recording_folder();
-        let cap_key = recording_cap_key(rec_mode);
-        let rec_status = if !ui.rec_status.is_empty() {
-            ui.rec_status.clone()
-        } else if self.settings.override_of("debug", "record_dir").is_some() || self.settings.override_of("debug", "record_raw_dir").is_some() {
-            "Recording was switched on by the command line for this session; choosing here replaces that.".into()
-        } else {
-            String::new()
-        };
-        let hotkey_status: Vec<String> = (0..4)
-            .map(|i| {
-                let h = [cfg.hotkeys.calibrate, cfg.hotkeys.toggle_heatmap, cfg.hotkeys.toggle_preview, cfg.hotkeys.quit][i];
-                if let Some(e) = &ui.hotkey_input[i] {
-                    e.clone()
-                } else if let Some(e) = &ui.hotkey_errors[i] {
-                    format!("{h} is taken by another app: {}", e.trim_end_matches('.'))
-                } else if hotkey_to_control(h).is_none() {
-                    format!("{h} (with the Windows key; set in config.toml)")
-                } else {
-                    String::new()
-                }
-            })
-            .collect();
-        let rows: Vec<[String; 4]> = KEYS
-            .iter()
-            .map(|k| {
-                let mut v = self.settings.value(k.section, k.key);
-                if self.settings.override_of(k.section, k.key).is_some() {
-                    v.push_str(" (command line)");
-                }
-                [k.name(), v, self.settings.default_value(k.section, k.key), applies_column(k)]
-            })
-            .collect();
-        let adv_help = match ui.adv_row.and_then(|r| KEYS.get(r)) {
-            Some(k) => key_help(k),
-            None => "Every setting of config.toml. Select one to see what it does, change it below, or put it back to its default.".into(),
-        };
-        let about = format!(
-            "gaze-overlay {}\r\nMemory allocator: {}\r\nSettings file: {}\r\nLog file: {}\r\nCalibrations: {}\r\n\r\n\
-             Everything here is also in the settings file, and the command line has options for developers (see the README).",
-            env!("CARGO_PKG_VERSION"),
-            crate::allocator_name(),
-            self.config_path.display(),
-            self.log_path.as_ref().map_or_else(|| "none (logging to the console)".to_string(), |p| p.display().to_string()),
-            crate::config::app_data_dir().display(),
-        );
-        let camera = camera_choices(&ui.cameras, &cfg.camera.device);
-        let monitor_c = monitor_choices(&ui.monitors, cfg.overlay.monitor);
-        let colormap_labels: Vec<&str> = vec!["Inferno", "Viridis", "Glow"];
-        debug_assert_eq!(colormap_labels.len(), COLORMAPS.len());
-        let colormap = key_spec("overlay", "colormap").map(|s| key_choices(s, &colormap_labels, &self.settings.value("overlay", "colormap")));
-        let tracker = key_spec("tracking", "engine").map(|s| key_choices(s, &TRACKER_LABELS, &self.settings.value("tracking", "engine")));
-        let point_labels: Vec<String> = CALIBRATION_POINTS.iter().map(|n| format!("{n} dots")).collect();
-        let point_refs: Vec<&str> = point_labels.iter().map(String::as_str).collect();
-        let points = key_spec("calibration", "points").map(|s| key_choices(s, &point_refs, &self.settings.value("calibration", "points")));
-        let rec_labels = vec![
-            "Off".to_string(),
-            format!("Session data: tracking data and 1 frame in {}", cfg.debug.record_frame_every.max(1)),
-            "Every frame of each calibration run (about 2.8 GB a run)".to_string(),
-        ];
-        let sliders: Vec<(u16, u16, u32, String)> = SLIDERS
-            .iter()
-            .filter_map(|&(id, value_id, section, key)| {
-                let scale = SliderScale::for_key(key_spec(section, key)?)?;
-                let v: f32 = self.settings.value(section, key).parse().ok()?;
-                Some((id, value_id, scale.to_pos(v), slider_label(key, v)))
-            })
-            .collect();
-        let heat = self.heat_enabled;
-        let preview = self.preview_enabled;
-        let camera_test_running = ui.camera_test.is_some();
-        let camera_test_text = ui.camera_test_text.clone();
-        let confirm = ui.confirm_reset;
-        let adv_status = ui.adv_status.clone();
-        let codes: Vec<u16> = [cfg.hotkeys.calibrate, cfg.hotkeys.toggle_heatmap, cfg.hotkeys.toggle_preview, cfg.hotkeys.quit]
-            .iter()
-            .map(|h| hotkey_to_control(*h).unwrap_or(0))
-            .collect();
-        let suspended = ui.hotkeys_suspended;
-        let cap = self.settings.value("debug", cap_key);
-
-        let Some(w) = self.ui.window.as_mut() else { return };
-        // Camera.
-        w.set_combo(ids::CAMERA, &camera.labels, camera.selected);
-        w.enable(ids::CAMERA, !demo);
-        w.set_text(ids::CAMERA_IN_USE, &camera_in_use);
-        w.enable(ids::CAMERA_TEST, !camera_test_running && !demo);
-        w.set_text(ids::CAMERA_TEST_RESULT, &camera_test_text);
-        w.set_text(
-            ids::CAMERA_NOTE,
-            "Changing the camera restarts tracking. The camera runs in automatic mode: its highest resolution up to 1920x1080, at 30 fps. \
-             The test stops tracking for a few seconds.",
-        );
-        // Display.
-        w.set_combo(ids::MONITOR, &monitor_c.labels, monitor_c.selected);
-        if let Some(c) = &colormap {
-            w.set_combo(ids::COLORMAP, &c.labels, c.selected);
+        let view = crate::settings_view::build(&crate::settings_view::ViewInputs {
+            model: &self.settings,
+            info: &self.ui.last_info,
+            status: self.status.describe(),
+            cameras: &self.ui.cameras,
+            monitors: &self.ui.monitors,
+            calibrating: self.calibration.is_some() || self.pending_calibration.is_some(),
+            last_calibration: self.last_calibration.as_ref(),
+            camera_test_running: self.ui.camera_test.is_some(),
+            camera_test_text: &self.ui.camera_test_text,
+            rec_folder,
+            rec_status: &self.ui.rec_status,
+            confirm_reset: self.ui.confirm_reset,
+            adv_row: self.ui.adv_row,
+            adv_status: &self.ui.adv_status,
+            adv_error: self.ui.adv_error,
+            hotkey_errors: &self.ui.hotkey_errors,
+            hotkey_input: &self.ui.hotkey_input,
+            hotkeys_suspended: self.ui.hotkeys_suspended,
+            heat_enabled: self.heat_enabled,
+            preview_enabled: self.preview_enabled,
+            config_path: &self.config_path,
+            log_path: self.log_path.as_deref(),
+            data_dir: crate::config::app_data_dir(),
+        });
+        if let Some(w) = self.ui.window.as_mut() {
+            view.apply(w);
         }
-        for (id, value_id, pos, label) in &sliders {
-            w.set_slider(*id, *pos);
-            w.set_text(*value_id, label);
-        }
-        w.set_check(ids::RING, cfg.overlay.show_gaze_ring);
-        w.set_check(ids::HEATMAP_ON, heat);
-        w.set_check(ids::PREVIEW_ON, preview);
-        w.set_text(
-            ids::DISPLAY_NOTE,
-            "Changes show at once. \"Show the heatmap\" and \"Show the camera preview\" are for this session, like their hotkeys and \
-             tray items; everything else is saved. Dim uncertain estimates: 0 = an uncertain estimate is only drawn wider; 1 = also fainter.",
-        );
-        // Tracking.
-        if let Some(c) = &tracker {
-            w.set_combo(ids::TRACKER, &c.labels, c.selected);
-        }
-        w.set_text(ids::TRACKER_IN_USE, &tracker_in_use);
-        w.set_text(
-            ids::TRACKING_NOTE,
-            "Changing the tracker restarts tracking; each tracker keeps its own calibration. Smoothing: more is steadier but lags. \
-             Minimum confidence: estimates below it are not drawn. Both apply at once.",
-        );
-        // Calibration.
-        w.set_text(ids::CAL_STATE, &cal_state);
-        w.set_text(ids::CAL_START, cal_start);
-        w.set_text(
-            ids::CAL_CONFIRM_TEXT,
-            &format!("Forget the calibration and every calibration run of the {tracker_name} tracker? This cannot be undone."),
-        );
-        w.set_visible(ids::CAL_CONFIRM_TEXT, confirm);
-        w.set_visible(ids::CAL_CONFIRM_YES, confirm);
-        w.set_visible(ids::CAL_CONFIRM_NO, confirm);
-        w.enable(ids::CAL_RESET, !confirm);
-        if let Some(c) = &points {
-            w.set_combo(ids::CAL_POINTS, &c.labels, c.selected);
-        }
-        w.set_text(ids::CAL_GUIDANCE, guidance);
-        // Hotkeys.
-        for i in 0..4 {
-            // The setting in force, except in the box being typed into (a refused combination
-            // stays there, the status says why).
-            if w.focused() != Some(ids::HOTKEY[i]) {
-                w.set_hotkey(ids::HOTKEY[i], codes[i]);
-            }
-            w.set_text(ids::HOTKEY_STATUS[i], &hotkey_status[i]);
-        }
-        w.set_text(
-            ids::HOTKEY_NOTE,
-            if suspended {
-                "Click a box and press the new combination (Ctrl, Alt or Shift with a key); it applies at once. \"Default\" puts one \
-                 back. The hotkeys are paused while this page is in front, so pressing one here does not trigger it."
-            } else {
-                "Click a box and press the new combination (Ctrl, Alt or Shift with a key); it applies at once. \"Default\" puts one \
-                 back. The hotkeys pause while this page is in front, so pressing one here does not trigger it."
-            },
-        );
-        // Recording.
-        let rec_index = match rec_mode {
-            RecordingMode::Off => 0,
-            RecordingMode::Session => 1,
-            RecordingMode::EveryFrame => 2,
-        };
-        w.set_combo(ids::REC_MODE, &rec_labels, rec_index);
-        w.set_text(ids::REC_FOLDER, &rec_folder.display().to_string());
-        if w.focused() != Some(ids::REC_CAP) {
-            w.set_text(ids::REC_CAP, &cap);
-        }
-        w.set_text(ids::REC_STATUS, &rec_status);
-        w.set_text(
-            ids::REC_PRIVACY,
-            "Privacy: recordings contain images from your webcam (your face) and where you looked. They stay on this PC, in the folder \
-             above; nothing is uploaded. Delete the folder to remove them. Recording is for diagnosing tracking problems; changing it \
-             restarts tracking. The size cap applies to the selected kind of recording.",
-        );
-        // Demo mode.
-        w.set_check(ids::DEMO, demo);
-        w.set_text(
-            ids::DEMO_NOTE,
-            "Try the overlay without a camera: the gaze point follows the mouse. This is for this session only (the next start uses the \
-             camera again; start with --simulate to begin in demo mode). Switching restarts tracking.",
-        );
-        // Advanced.
-        w.set_rows(rows);
-        w.set_text(ids::ADV_HELP, &adv_help);
-        w.set_text(ids::ADV_STATUS, &adv_status);
-        // About.
-        w.set_text(ids::ABOUT_TEXT, &about);
     }
 }

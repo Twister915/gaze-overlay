@@ -177,6 +177,8 @@ pub struct App<'a> {
     active_sent: Option<bool>,
     /// A calibration was requested while the camera was starting: when it was asked for.
     pending_calibration: Option<f64>,
+    /// That request is a quick re-centre.
+    pending_touch_up: bool,
     /// `banners.revision()` at the last render.
     banner_rev_drawn: u64,
     /// The "not calibrated" hint was shown once this session.
@@ -277,6 +279,7 @@ impl<'a> App<'a> {
             backend_shut_down: false,
             active_sent: None,
             pending_calibration: None,
+            pending_touch_up: false,
             banner_rev_drawn: u64::MAX,
             calibration_hint_shown: false,
             tray: None,
@@ -477,20 +480,17 @@ impl<'a> App<'a> {
         self.visible = false;
     }
 
-    /// Registers the four hotkeys from the config. While the settings window's Hotkeys page is
-    /// in use they are only tried (registered and released at once), so pressing one there
+    /// Registers the hotkeys from the config. While the settings window's Hotkeys page is in
+    /// use they are only tried (registered and released at once), so pressing one there
     /// reaches the hotkey box instead of triggering it; the outcome is shown on that page.
     fn register_hotkeys(&mut self) {
         let now = self.now();
-        let keys: [(i32, Hotkey, &str); 4] = [
-            (ids::CALIBRATE, self.cfg.hotkeys.calibrate, "calibrate"),
-            (ids::TOGGLE_HEATMAP, self.cfg.hotkeys.toggle_heatmap, "toggle_heatmap"),
-            (ids::TOGGLE_PREVIEW, self.cfg.hotkeys.toggle_preview, "toggle_preview"),
-            (ids::QUIT, self.cfg.hotkeys.quit, "quit"),
-        ];
+        // In [`crate::settings_model::HOTKEYS`] order.
+        const IDS: [i32; crate::settings_model::HOTKEY_COUNT] = [ids::CALIBRATE, ids::RECENTER, ids::TOGGLE_HEATMAP, ids::TOGGLE_PREVIEW, ids::QUIT];
+        let configured = crate::settings_model::configured_hotkeys(&self.cfg);
         let suspended = self.ui.hotkeys_suspended;
         let mut failed = Vec::new();
-        for (i, (id, key, name)) in keys.into_iter().enumerate() {
+        for (i, ((id, key), (name, _))) in IDS.into_iter().zip(configured).zip(crate::settings_model::HOTKEYS).enumerate() {
             match self.hotkeys.register(id, key) {
                 Ok(()) => self.ui.hotkey_errors[i] = None,
                 Err(e) => {
@@ -582,6 +582,7 @@ impl<'a> App<'a> {
         match ev {
             WinEvent::Hotkey(id) => match id {
                 ids::CALIBRATE => self.toggle_calibration(),
+                ids::RECENTER => self.start_touch_up(),
                 ids::TOGGLE_HEATMAP => self.toggle_heatmap(),
                 ids::TOGGLE_PREVIEW => self.toggle_preview(),
                 ids::QUIT => self.quit = true,
@@ -621,6 +622,8 @@ impl<'a> App<'a> {
             heatmap: self.heat_enabled,
             preview: self.preview_enabled,
             calibrate_key: self.cfg.hotkeys.calibrate.to_string(),
+            recenter_key: self.cfg.hotkeys.recenter.to_string(),
+            can_recenter: self.calibration.is_none() && self.backend.info().touch_up,
             heatmap_key: self.cfg.hotkeys.toggle_heatmap.to_string(),
             preview_key: self.cfg.hotkeys.toggle_preview.to_string(),
             quit_key: self.cfg.hotkeys.quit.to_string(),
@@ -628,6 +631,7 @@ impl<'a> App<'a> {
         match crate::platform::tray::show_menu(self.control.hwnd(), &s) {
             Some(MenuCommand::Settings) => self.open_settings(),
             Some(MenuCommand::Calibrate) => self.toggle_calibration(),
+            Some(MenuCommand::Recenter) => self.start_touch_up(),
             Some(MenuCommand::ResetCalibration) => self.reset_calibration(),
             Some(MenuCommand::ToggleHeatmap) => self.toggle_heatmap(),
             Some(MenuCommand::TogglePreview) => self.toggle_preview(),
@@ -718,11 +722,85 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Quick re-centre (hotkey, tray, settings): three dots correct the calibration in use. A
+    /// second press while one runs cancels it; during a calibration it does nothing.
+    pub(crate) fn start_touch_up(&mut self) {
+        let now = self.now();
+        if let Some(flow) = &self.calibration {
+            if flow.is_touch_up() {
+                self.cancel_calibration();
+            } else {
+                tracing::info!("quick re-centre ignored: a calibration is running");
+            }
+            return;
+        }
+        if self.pending_calibration.is_some() {
+            return;
+        }
+        if self.settings.demo() {
+            self.banners.push("Quick re-centre needs the camera; demo mode has none.", BannerKind::Info, now, BANNER_INFO, Some("calibration"));
+            self.dirty = true;
+            return;
+        }
+        if self.status.is_warming_up() {
+            self.pending_calibration = Some(now);
+            self.pending_touch_up = true;
+            self.sync_active();
+            self.banners.push("Starting the camera for a quick re-centre…", BannerKind::Info, now, CALIBRATION_WAIT, Some("calibration"));
+            self.dirty = true;
+            return;
+        }
+        if !self.status.can_calibrate() {
+            self.banners.push(format!("Can't re-centre: {}", self.status.describe()), BannerKind::Warning, now, BANNER_WARN, Some("calibration"));
+            self.dirty = true;
+            return;
+        }
+        self.pending_calibration = None;
+        let info = self.backend.info();
+        if !info.touch_up {
+            let text = if info.calibrated == Some(false) || info.keeps_runs {
+                crate::messages::touch_up_needs_calibration(&self.cfg.hotkeys.calibrate.to_string())
+            } else {
+                crate::messages::TOUCH_UP_UNSUPPORTED.to_string()
+            };
+            tracing::info!("quick re-centre not possible: {text}");
+            self.banners.push(text, BannerKind::Info, now, BANNER_INFO, Some("calibration"));
+            self.dirty = true;
+            return;
+        }
+        self.backend.begin_touch_up();
+        self.calibration = Some(CalibrationFlow::touch_up(CalibrationTimings::from_config(&self.cfg.calibration), now));
+        self.begin_flow();
+        tracing::info!("quick re-centre started");
+    }
+
+    /// What every calibration screen (a run or a quick re-centre) starts with.
+    fn begin_flow(&mut self) {
+        self.awaiting_result = false;
+        self.stage_sent = None;
+        self.report_stage();
+        if let Err(e) = self.hotkeys.register(ids::CANCEL, Hotkey::ESCAPE) {
+            tracing::warn!("Esc hotkey unavailable during calibration ({e}); use {} to cancel", self.cfg.hotkeys.calibrate);
+        }
+        self.banners.remove_key("calibration");
+        self.banners.remove_key("setup");
+        // Gaze during calibration is not "real" viewing; start the heatmap fresh afterwards.
+        self.pending.clear();
+        self.bound.clear();
+        if let Some(g) = &mut self.gpu {
+            g.renderer.clear_heat();
+        }
+        self.sync_active();
+        self.update_tooltip();
+        self.dirty = true;
+    }
+
     fn start_calibration(&mut self) {
         let now = self.now();
         if self.status.is_warming_up() {
             // The camera is off (paused) or still opening: turn it on and start once it runs.
             self.pending_calibration = Some(now);
+            self.pending_touch_up = false;
             self.sync_active();
             self.banners.push("Starting the camera for calibration…", BannerKind::Info, now, CALIBRATION_WAIT, Some("calibration"));
             self.dirty = true;
@@ -741,25 +819,18 @@ impl<'a> App<'a> {
         // without one (every dot is shown, for the data).
         let no_eyes = crate::messages::no_eyes(&self.cfg.hotkeys.toggle_preview.to_string());
         let persistent = self.backend.raw_recording().is_some();
+        // The head-movement step, for trackers that use it.
+        let head = if self.backend.info().head_movement { f64::from(c.head_movement_seconds) } else { 0.0 };
         self.backend.begin_calibration();
-        self.calibration = Some(CalibrationFlow::new(targets, CalibrationTimings::from_config(c), now).with_reference_wait(no_eyes, persistent));
-        self.awaiting_result = false;
-        self.stage_sent = None;
-        self.report_stage();
-        if let Err(e) = self.hotkeys.register(ids::CANCEL, Hotkey::ESCAPE) {
-            tracing::warn!("Esc hotkey unavailable during calibration ({e}); use {} to cancel", self.cfg.hotkeys.calibrate);
-        }
-        self.banners.remove_key("calibration");
-        // Gaze during calibration is not "real" viewing; start the heatmap fresh afterwards.
-        self.pending.clear();
-        self.bound.clear();
-        if let Some(g) = &mut self.gpu {
-            g.renderer.clear_heat();
-        }
-        self.sync_active();
-        self.update_tooltip();
-        self.dirty = true;
-        tracing::info!("calibration started ({} points)", self.calibration.as_ref().map_or(0, |f| f.targets().len()));
+        self.calibration = Some(
+            CalibrationFlow::new(targets, CalibrationTimings::from_config(c), now).with_reference_wait(no_eyes, persistent).with_head_movement(head),
+        );
+        self.begin_flow();
+        tracing::info!(
+            "calibration started ({} points{})",
+            self.calibration.as_ref().map_or(0, |f| f.targets().len()),
+            if head > 0.0 { format!(", then {head:.0} s of head movement") } else { String::new() }
+        );
     }
 
     /// A calibration request waiting for the camera: start it, or give up.
@@ -767,7 +838,11 @@ impl<'a> App<'a> {
         let Some(asked) = self.pending_calibration else { return };
         if self.status.can_calibrate() {
             self.pending_calibration = None;
-            self.start_calibration();
+            if self.pending_touch_up {
+                self.start_touch_up();
+            } else {
+                self.start_calibration();
+            }
         } else if matches!(self.status, BackendStatus::NoCamera(_) | BackendStatus::Error(_)) {
             // The status banner already says what is wrong.
             self.pending_calibration = None;
@@ -806,12 +881,13 @@ impl<'a> App<'a> {
         let Some(flow) = &mut self.calibration else { return };
         // Once the result is in, "cancel" just dismisses the card: the new calibration stays.
         let in_progress = !matches!(flow.phase(), Phase::Result | Phase::Done);
+        let what = if flow.is_touch_up() { "Quick re-centre" } else { "Calibration" };
         let actions = flow.cancel(now);
         self.apply_calibration_actions(actions);
         if in_progress {
             self.backend.cancel_calibration();
-            self.banners.push("Calibration cancelled", BannerKind::Info, now, 2.0, Some("calibration"));
-            tracing::info!("calibration cancelled");
+            self.banners.push(format!("{what} cancelled"), BannerKind::Info, now, 2.0, Some("calibration"));
+            tracing::info!("{} cancelled", what.to_lowercase());
         }
         self.awaiting_result = false;
         self.calibration = None;
@@ -826,6 +902,8 @@ impl<'a> App<'a> {
             match a {
                 CalibrationAction::BeginTarget { index, pos } => self.backend.begin_target(index, pos),
                 CalibrationAction::EndTarget { index } => self.backend.end_target(index),
+                CalibrationAction::BeginHeadMovement { index, pos } => self.backend.begin_head_movement(index, pos),
+                CalibrationAction::EndHeadMovement => self.backend.end_head_movement(),
                 CalibrationAction::Finish => {
                     self.awaiting_result = true;
                     self.backend.finish_calibration();
@@ -911,6 +989,12 @@ impl<'a> App<'a> {
             self.banners.push(text, BannerKind::Warning, now, BANNER_WARN, Some("engine"));
             self.dirty = true;
         }
+        if let Some(text) = u.camera_moved
+            && self.calibration.is_none()
+        {
+            self.banners.push(text, BannerKind::Warning, now, BANNER_ERROR, Some("setup"));
+            self.dirty = true;
+        }
         self.check_pending_calibration(now);
         if u.reference_ready
             && let Some(flow) = &mut self.calibration
@@ -926,7 +1010,13 @@ impl<'a> App<'a> {
             let delivered = match &mut self.calibration {
                 Some(flow) if self.awaiting_result => flow.deliver_result(r.clone(), now),
                 // The backend gave up while dots were still shown (e.g. eyes never found).
-                Some(flow) if !self.awaiting_result && matches!(flow.phase(), Phase::Intro | Phase::Travel(_) | Phase::WaitReference | Phase::Collect(_)) => {
+                Some(flow)
+                    if !self.awaiting_result
+                        && matches!(
+                            flow.phase(),
+                            Phase::Intro | Phase::Travel(_) | Phase::WaitReference | Phase::Collect(_) | Phase::HeadTravel | Phase::HeadMove
+                        ) =>
+                {
                     match &r {
                         Err(e) => {
                             early_fail = flow.fail(e.clone(), now);
@@ -939,9 +1029,14 @@ impl<'a> App<'a> {
             };
             let early = delivered && !self.awaiting_result;
             match (&r, delivered) {
+                (Ok(s), true) if s.touch_up.is_some() => {
+                    tracing::info!("quick re-centre result: {}", crate::messages::touch_up_lines(s.touch_up.as_ref().expect("checked")).1.join(" "));
+                }
                 (Ok(s), true) => {
                     tracing::info!("calibration result: mean error {:.4} ({}), {}/{} points", s.mean_error, s.grade.label(), s.points_used, s.points_total);
                     self.last_calibration = Some(s.clone());
+                    // A new calibration carries the camera view it was made with.
+                    self.banners.remove_key("setup");
                 }
                 (Err(e), true) => tracing::warn!("calibration failed: {e}"),
                 (_, false) => tracing::debug!("ignoring calibration result outside the computing phase"),
