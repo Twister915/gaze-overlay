@@ -3,12 +3,24 @@
 //! fit → report → predict, within each run and across runs.
 //!
 //! ```text
-//! gaze_replay <session dir>... [--model PATH] [--device cpu|gpu] [--modes gray,rgb,grayx]
-//!             [--out DIR] [--max-frames N] [--groups A,A,B,..] [--investigate] [--png]
+//! gaze_replay <session dir>... [--model PATH] [--device cpu|gpu]
+//!             [--modes gray,rgb,grayx,gray720,rgb720] [--out DIR] [--max-frames N]
+//!             [--groups A,A,B,..] [--investigate] [--dots] [--appearance] [--pooled-only]
+//!             [--learning-all] [--curves] [--png]
 //! ```
 //!
 //! `--groups` labels each session with its camera position; cross-run summaries only pair
-//! sessions with the same label. `--investigate` scores single feature sets.
+//! sessions with the same label. Without it, sessions are grouped automatically by comparing
+//! the background of their first collect frame (the face region masked out). `--investigate`
+//! scores single feature sets, `--dots` prints per-dot feature means, `--appearance` runs the
+//! eye-patch regression study (`appearance.rs`): within-run and same-camera pairs, then
+//! for every camera group of three or more runs the pooled study (leave one run out, fit on one
+//! run and predict each other, learning curve over the number of calibration runs, travel-phase
+//! check). `--pooled-only` skips the per-run part; the learning curve runs for the first mode
+//! only unless `--learning-all`. Any frame size works (720p, 1080p with 960x540 chroma);
+//! `gray720` / `rgb720` feed the same frames area-downscaled to 1280 wide. `--curves` adds the
+//! library's learning curve (fit on n runs of the held-out run's camera group, through
+//! `LandmarkCalibrationBuilder::begin_run`) to the model comparison.
 //!
 //! Reads both layouts:
 //! * raw recordings: `frames.csv` with `phase`, `dot_index`, `dot_x`, `dot_y`, `frame_file`,
@@ -21,18 +33,20 @@
 //! face detection ran on it, else (only while the detector is not tracking, as the app asks for
 //! a detection at once when tracking is lost) the nearest box within 0.5 s.
 //!
-//! Colour modes: `gray` = luma as the app passes it (R = G = B = Y code values); `rgb` = BT.601
-//! limited-range Y'CbCr → RGB (chroma upsampled by replication); `grayx` = the same luma
-//! range-expanded like the RGB path (separates the range effect from the colour effect).
+//! Colour modes: `gray` = luma as the app passes it (R = G = B = Y code values); `rgb` = the
+//! camera's planes as `Frame::Yuv420` (BT.601 limited range, converted inside the crops only);
+//! `grayx` = the luma range-expanded like the RGB path (separates range from colour).
 //!
 //! The recordings are webcam images of the user: PNGs go to the scratch directory only.
+
+mod appearance;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gaze_landmarks::{
-    DetectorOptions, DevicePreference, FaceLandmarks, FeatureSet, Frame, GazeEstimator, LandmarkCalibration, LandmarkCalibrationBuilder,
+    DetectorOptions, DevicePreference, EyePatch, FaceLandmarks, eye_patch, FeatureSet, Frame, GazeEstimator, LandmarkCalibration, LandmarkCalibrationBuilder,
     LandmarkCalibrationConfig, LandmarkCalibrationReport, LandmarkDetector, LandmarkFrameOutput, LandmarkTrackerConfig,
 };
 use gaze_types::{FaceBox, GrayImage};
@@ -159,29 +173,6 @@ fn read_pgm(path: &Path) -> Result<GrayImage, String> {
     GrayImage::from_raw(w, h, data).ok_or_else(|| "size".to_string())
 }
 
-/// BT.601 limited range Y'CbCr → RGB, chroma replicated over 2x2 luma pixels.
-fn yuv_to_rgb(y: &GrayImage, u: &GrayImage, v: &GrayImage, out: &mut Vec<u8>) -> bool {
-    let (w, h) = (y.width as usize, y.height as usize);
-    let (cw, ch) = (u.width as usize, u.height as usize);
-    if cw * 2 < w || ch * 2 < h || v.width != u.width || v.height != u.height {
-        return false;
-    }
-    out.resize(w * h * 3, 0);
-    let clamp = |x: f32| x.round().clamp(0.0, 255.0) as u8;
-    for j in 0..h {
-        for i in 0..w {
-            let yy = 1.164 * (f32::from(y.data[j * w + i]) - 16.0);
-            let c = (j / 2) * cw + i / 2;
-            let (cb, cr) = (f32::from(u.data[c]) - 128.0, f32::from(v.data[c]) - 128.0);
-            let k = (j * w + i) * 3;
-            out[k] = clamp(yy + 1.596 * cr);
-            out[k + 1] = clamp(yy - 0.392 * cb - 0.813 * cr);
-            out[k + 2] = clamp(yy + 2.017 * cb);
-        }
-    }
-    true
-}
-
 fn write_png(path: &Path, w: usize, h: usize, gray: &[u8]) -> std::io::Result<()> {
     let mut table = [0u32; 256];
     for (n, e) in table.iter_mut().enumerate() {
@@ -237,6 +228,9 @@ enum Mode {
     Gray,
     Rgb,
     GrayX,
+    /// The same frames downscaled to 1280 wide (area filter), gray / colour.
+    Gray720,
+    Rgb720,
 }
 
 impl Mode {
@@ -245,21 +239,32 @@ impl Mode {
             Self::Gray => "gray",
             Self::Rgb => "rgb",
             Self::GrayX => "grayx",
+            Self::Gray720 => "gray720",
+            Self::Rgb720 => "rgb720",
         }
     }
 }
 
 struct Detected {
+    /// Size of the frames this mode fed the detector.
+    frame_size: [u32; 2],
     landmarks: Vec<Option<FaceLandmarks>>,
+    /// The tracker's eye patch per frame (what `LandmarkGazeTracker::process` attaches).
+    eye: Vec<Option<EyePatch>>,
     faces: Vec<Option<FaceBox>>,
     /// Per frame: colour conversion and detect, ms.
     convert_ms: Vec<f64>,
     detect_ms: Vec<f64>,
+    /// `[spec][frame]`: both eyes' normalised patches (right, then mirrored left), see
+    /// `appearance::SPECS`; empty unless `--appearance`.
+    patches: Vec<Vec<Option<Vec<f32>>>>,
 }
 
 struct Run {
     session: Session,
-    frame_size: [u32; 2],
+    /// Background thumbnail of the first collect frame with a face (block means, face blocks
+    /// NaN) for grouping runs by camera position.
+    thumb: Vec<f32>,
     modes: Vec<(Mode, Detected)>,
 }
 
@@ -267,18 +272,18 @@ fn nearest_box(boxes: &[(f64, FaceBox)], t: f64) -> Option<FaceBox> {
     boxes.iter().min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())).filter(|(bt, _)| (bt - t).abs() <= 0.5).map(|&(_, b)| b)
 }
 
-fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePreference, png_dir: Option<&Path>) -> Run {
+fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePreference, png_dir: Option<&Path>, with_patches: bool) -> Run {
     let mut dets: Vec<(Mode, LandmarkDetector, Detected)> = modes
         .iter()
         .map(|&m| {
             let d = LandmarkDetector::with_options(model, DetectorOptions { device, ..DetectorOptions::default() }).expect("load model");
-            (m, d, Detected { landmarks: Vec::new(), faces: Vec::new(), convert_ms: Vec::new(), detect_ms: Vec::new() })
+            let patches = if with_patches { vec![Vec::new(); appearance::SPECS.len()] } else { Vec::new() };
+            (m, d, Detected { frame_size: [0, 0], landmarks: Vec::new(), eye: Vec::new(), faces: Vec::new(), convert_ms: Vec::new(), detect_ms: Vec::new(), patches })
         })
         .collect();
-    let mut rgb = Vec::new();
     let mut gx = GrayImage::default();
-    let mut frame_size = [0, 0];
     let mut wrote_png = false;
+    let mut thumb = Vec::new();
     for f in &session.frames {
         let luma = match read_pgm(&f.file) {
             Ok(i) => i,
@@ -286,14 +291,15 @@ fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePref
                 eprintln!("{e}");
                 for (_, _, r) in &mut dets {
                     r.landmarks.push(None);
+                    r.eye.push(None);
                     r.faces.push(None);
                     r.convert_ms.push(0.0);
                     r.detect_ms.push(0.0);
+                    r.patches.iter_mut().for_each(|p| p.push(None));
                 }
                 continue;
             }
         };
-        frame_size = [luma.width, luma.height];
         if !wrote_png
             && f.phase == Phase::Collect
             && let Some(dir) = png_dir
@@ -314,12 +320,33 @@ fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePref
             wrote_png = true;
         }
         let chroma = f.chroma.as_ref().and_then(|(u, v)| Some((read_pgm(u).ok()?, read_pgm(v).ok()?)));
+        // Downscaled copies for the 720 modes (only when the frame is larger).
+        let scale = (1280.0 / luma.width as f32).min(1.0);
+        let small = (scale < 1.0 && dets.iter().any(|d| matches!(d.0, Mode::Gray720 | Mode::Rgb720))).then(|| {
+            let (w, h) = (1280u32, (luma.height as f32 * scale).round() as u32);
+            let c = chroma.as_ref().map(|(u, v)| (downscale(u, w.div_ceil(2), h.div_ceil(2)), downscale(v, w.div_ceil(2), h.div_ceil(2))));
+            (downscale(&luma, w, h), c)
+        });
         for (mode, det, r) in &mut dets {
-            let face = f.face.or_else(|| if det.is_tracking() { None } else { nearest_box(&session.boxes, f.t) });
+            let small_mode = matches!(mode, Mode::Gray720 | Mode::Rgb720) && small.is_some();
+            let s = if small_mode { scale } else { 1.0 };
+            let face = f.face.or_else(|| if det.is_tracking() { None } else { nearest_box(&session.boxes, f.t) }).map(|b| FaceBox { x: b.x * s, y: b.y * s, w: b.w * s, h: b.h * s });
             let t0 = Instant::now();
+            let base = if small_mode { small.as_ref().map(|s| &s.0).unwrap_or(&luma) } else { &luma };
+            let base_chroma = if small_mode { small.as_ref().and_then(|s| s.1.as_ref()) } else { chroma.as_ref() };
+            r.frame_size = [base.width, base.height];
             let frame = match mode {
+                Mode::Gray720 => Some(Frame::Gray(base)),
+                Mode::Rgb720 => yuv_frame(base, base_chroma),
                 Mode::Gray => Some(Frame::Gray(&luma)),
-                Mode::Rgb => chroma.as_ref().filter(|(u, v)| yuv_to_rgb(&luma, u, v, &mut rgb)).map(|_| Frame::Rgb { width: luma.width, height: luma.height, data: &rgb }),
+                // Crop-local conversion: the planes go to the model as they are.
+                Mode::Rgb => chroma.as_ref().filter(|(u, v)| u.width == luma.width.div_ceil(2) && u.height == luma.height.div_ceil(2) && v.width == u.width && v.height == u.height).map(|(u, v)| Frame::Yuv420 {
+                    width: luma.width,
+                    height: luma.height,
+                    y: &luma.data,
+                    u: &u.data,
+                    v: &v.data,
+                }),
                 Mode::GrayX => {
                     gx.width = luma.width;
                     gx.height = luma.height;
@@ -335,11 +362,130 @@ fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePref
             };
             r.convert_ms.push((t1 - t0).as_secs_f64() * 1e3);
             r.detect_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+            for (k, (_, spec)) in appearance::SPECS.iter().enumerate().take(r.patches.len()) {
+                let p = match (frame, &lm) {
+                    (Some(fr), Some(l)) if !spec.chroma || matches!(fr, Frame::Yuv420 { .. }) => {
+                        let mut v = Vec::with_capacity(2 * spec.len());
+                        (eye_patch(&fr, &l.right_eye, false, spec, &mut v) && eye_patch(&fr, &l.left_eye, true, spec, &mut v)).then_some(v)
+                    }
+                    _ => None,
+                };
+                r.patches[k].push(p);
+            }
+            if thumb.is_empty()
+                && f.phase == Phase::Collect
+                && let Some(l) = &lm
+            {
+                thumb = background_thumb(&luma, l);
+            }
+            r.eye.push(match (frame, &lm) {
+                (Some(fr), Some(l)) => EyePatch::extract(&fr, &l.right_eye, &l.left_eye),
+                _ => None,
+            });
             r.landmarks.push(lm);
             r.faces.push(face);
         }
     }
-    Run { session, frame_size, modes: dets.into_iter().map(|(m, _, r)| (m, r)).collect() }
+    Run { session, thumb, modes: dets.into_iter().map(|(m, _, r)| (m, r)).collect() }
+}
+
+/// The camera planes as a frame when the chroma planes have the 4:2:0 size.
+fn yuv_frame<'a>(l: &'a GrayImage, c: Option<&'a (GrayImage, GrayImage)>) -> Option<Frame<'a>> {
+    c.filter(|(u, v)| u.width == l.width.div_ceil(2) && u.height == l.height.div_ceil(2) && v.width == u.width && v.height == u.height).map(|(u, v)| Frame::Yuv420 {
+        width: l.width,
+        height: l.height,
+        y: &l.data,
+        u: &u.data,
+        v: &v.data,
+    })
+}
+
+/// Area-filtered downscale (2x2 bilinear taps per output pixel).
+fn downscale(img: &GrayImage, w: u32, h: u32) -> GrayImage {
+    let (sx, sy) = (img.width as f32 / w as f32, img.height as f32 / h as f32);
+    let (iw, ih) = (img.width as usize, img.height as usize);
+    let at = |x: f32, y: f32| {
+        let (x, y) = (x.clamp(0.0, (iw - 1) as f32), y.clamp(0.0, (ih - 1) as f32));
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(iw - 1), (y0 + 1).min(ih - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let p = |a: usize, b: usize| f32::from(img.data[b * iw + a]);
+        (p(x0, y0) * (1.0 - fx) + p(x1, y0) * fx) * (1.0 - fy) + (p(x0, y1) * (1.0 - fx) + p(x1, y1) * fx) * fy
+    };
+    let mut data = Vec::with_capacity((w * h) as usize);
+    for j in 0..h {
+        for i in 0..w {
+            let mut acc = 0.0;
+            for (a, b) in [(0.25f32, 0.25f32), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                acc += at((i as f32 + a) * sx - 0.5, (j as f32 + b) * sy - 0.5);
+            }
+            data.push((acc / 4.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    GrayImage { width: w, height: h, data }
+}
+
+const THUMB: (usize, usize) = (32, 18);
+
+/// Block means of the luma on a 32x18 grid, with blocks near the face (a box of three face-crop
+/// sizes around the landmark crop, extended to the bottom for the body) set to NaN.
+fn background_thumb(luma: &GrayImage, l: &FaceLandmarks) -> Vec<f32> {
+    let (w, h) = (luma.width as usize, luma.height as usize);
+    let (bw, bh) = (w / THUMB.0, h / THUMB.1);
+    let (cx, cy, s) = (l.roi.cx, l.roi.cy, l.roi.size);
+    let mut out = Vec::with_capacity(THUMB.0 * THUMB.1);
+    for j in 0..THUMB.1 {
+        for i in 0..THUMB.0 {
+            let (x0, y0) = (i * bw, j * bh);
+            let (mx, my) = ((x0 + bw / 2) as f32, (y0 + bh / 2) as f32);
+            if (mx - cx).abs() < 1.0 * s && my > cy - 1.0 * s {
+                out.push(f32::NAN);
+                continue;
+            }
+            let mut sum = 0u64;
+            for y in y0..y0 + bh {
+                sum += luma.data[y * w + x0..y * w + x0 + bw].iter().map(|&v| u64::from(v)).sum::<u64>();
+            }
+            out.push(sum as f32 / (bw * bh) as f32);
+        }
+    }
+    out
+}
+
+/// Normalised correlation of two thumbnails over blocks valid in both (NaN if too few).
+fn thumb_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let pairs: Vec<(f32, f32)> = a.iter().zip(b).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (*x, *y)).collect();
+    if pairs.len() < 50 {
+        return f32::NAN;
+    }
+    let n = pairs.len() as f32;
+    let (ma, mb) = (pairs.iter().map(|p| p.0).sum::<f32>() / n, pairs.iter().map(|p| p.1).sum::<f32>() / n);
+    let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+    for (x, y) in pairs {
+        sab += (x - ma) * (y - mb);
+        saa += (x - ma) * (x - ma);
+        sbb += (y - mb) * (y - mb);
+    }
+    sab / (saa * sbb).sqrt().max(1e-6)
+}
+
+/// Camera-position groups: runs whose backgrounds correlate above 0.5 (transitively). On the
+/// 2026-12-15 runs: 0.71 for the same camera position, 0.39 after re-aiming, at most 0.22 between
+/// the two positions.
+fn auto_groups(runs: &[Run]) -> Vec<String> {
+    let n = runs.len();
+    let mut label: Vec<usize> = (0..n).collect();
+    for a in 0..n {
+        for b in a + 1..n {
+            let s = thumb_similarity(&runs[a].thumb, &runs[b].thumb);
+            println!("  background similarity {} vs {}: {s:.2}", short(&runs[a].session.name), short(&runs[b].session.name));
+            if s > 0.5 {
+                let (la, lb) = (label[a], label[b]);
+                label.iter_mut().filter(|l| **l == lb).for_each(|l| *l = la);
+            }
+        }
+    }
+    label.iter().map(|l| format!("cam{l}")).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -363,7 +509,7 @@ fn calibrate(run: &Run, det: &Detected, cfg: &LandmarkCalibrationConfig) -> CalP
             g.begin_reference_capture();
             started = true;
         }
-        let out = g.step(det.landmarks[k].as_ref(), run.frame_size, det.faces[k], f.t);
+        let out = g.step_with_patch(det.landmarks[k].as_ref(), det.eye[k], det.frame_size, det.faces[k], f.t);
         if let Some(r) = out.new_reference
             && builder.is_none()
         {
@@ -383,8 +529,9 @@ fn calibrate(run: &Run, det: &Detected, cfg: &LandmarkCalibrationConfig) -> CalP
 fn predict(run: &Run, det: &Detected, cal: &LandmarkCalibration, head_terms: bool) -> (Vec<LandmarkFrameOutput>, Vec<f64>) {
     let mut g = GazeEstimator::new(LandmarkTrackerConfig { head_terms, ..LandmarkTrackerConfig::default() });
     g.set_calibration(cal.clone());
-    let outs: Vec<LandmarkFrameOutput> = run.session.frames.iter().enumerate().map(|(k, f)| g.step(det.landmarks[k].as_ref(), run.frame_size, det.faces[k], f.t)).collect();
-    let ex = outs.iter().map(|o| o.observation.and_then(|ob| cal.predict(&ob.features)).map_or(f64::NAN, |p| p.extrapolation)).collect();
+    let outs: Vec<LandmarkFrameOutput> =
+        run.session.frames.iter().enumerate().map(|(k, f)| g.step_with_patch(det.landmarks[k].as_ref(), det.eye[k], det.frame_size, det.faces[k], f.t)).collect();
+    let ex = outs.iter().map(|o| o.observation.as_ref().and_then(|ob| cal.predict_observation(ob)).map_or(f64::NAN, |p| p.extrapolation)).collect();
     (outs, ex)
 }
 
@@ -534,7 +681,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         if args[i].starts_with("--") {
-            i += if matches!(args[i].as_str(), "--investigate" | "--png" | "--dots") { 1 } else { 2 };
+            i += if matches!(args[i].as_str(), "--investigate" | "--png" | "--dots" | "--appearance" | "--pooled-only" | "--learning-all" | "--curves") { 1 } else { 2 };
         } else {
             dirs.push(PathBuf::from(&args[i]));
             i += 1;
@@ -555,6 +702,8 @@ fn main() {
             "gray" => Some(Mode::Gray),
             "rgb" => Some(Mode::Rgb),
             "grayx" => Some(Mode::GrayX),
+            "gray720" => Some(Mode::Gray720),
+            "rgb720" => Some(Mode::Rgb720),
             _ => None,
         })
         .collect();
@@ -563,6 +712,10 @@ fn main() {
     let png = args.iter().any(|a| a == "--png");
     let investigate = args.iter().any(|a| a == "--investigate");
     let dots = args.iter().any(|a| a == "--dots");
+    let with_appearance = args.iter().any(|a| a == "--appearance");
+    let pooled_only = args.iter().any(|a| a == "--pooled-only");
+    let learning_all = args.iter().any(|a| a == "--learning-all");
+    let curves = args.iter().any(|a| a == "--curves");
 
     // 1. Detection (once per frame per mode).
     let mut runs = Vec::new();
@@ -575,7 +728,7 @@ fn main() {
             }
         };
         let t0 = Instant::now();
-        let run = detect_run(s, &modes, &model, device, png.then_some(out_dir.as_path()));
+        let run = detect_run(s, &modes, &model, device, png.then_some(out_dir.as_path()), with_appearance);
         let s = &run.session;
         let n_collect = s.frames.iter().filter(|f| f.phase == Phase::Collect).count();
         let dots: std::collections::BTreeSet<usize> = s.frames.iter().filter(|f| f.phase == Phase::Collect).filter_map(|f| f.dot.map(|d| d.0)).collect();
@@ -619,6 +772,33 @@ fn main() {
                     v[5].push(f64::from(l.rigid.nose_bridge[1]));
                 }
             }
+            let range = |v: &[f64]| {
+                let mut s = v.to_vec();
+                s.sort_by(f64::total_cmp);
+                let q = |p: f64| s.get(((s.len().max(1) - 1) as f64 * p) as usize).copied().unwrap_or(f64::NAN);
+                (q(0.05), q(0.95))
+            };
+            let (y0, y1) = range(&v[0]);
+            let (p0, p1) = range(&v[1]);
+            // Per-dot median yaw/pitch spread: head turning toward the dots shows here.
+            let mut per_dot: std::collections::BTreeMap<usize, (Vec<f64>, Vec<f64>)> = Default::default();
+            for (f, l) in s.frames.iter().zip(&det.landmarks) {
+                if let (Phase::Collect, Some((d, _)), Some(l)) = (f.phase, f.dot, l) {
+                    let e = per_dot.entry(d).or_default();
+                    e.0.push(f64::from(l.pose.yaw.to_degrees()));
+                    e.1.push(f64::from(l.pose.pitch.to_degrees()));
+                }
+            }
+            let meds: Vec<(f64, f64)> = per_dot.values_mut().map(|(a, b)| (median(a), median(b))).collect();
+            let sd = |v: Vec<f64>| {
+                let m = v.iter().sum::<f64>() / v.len().max(1) as f64;
+                (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len().max(1) as f64).sqrt()
+            };
+            println!(
+                "  head rotation range (collect frames, p5..p95): yaw {y0:.1}..{y1:.1} deg, pitch {p0:.1}..{p1:.1} deg; SD over dots of the per-dot median: yaw {:.1} deg, pitch {:.1} deg",
+                sd(meds.iter().map(|m| m.0).collect()),
+                sd(meds.iter().map(|m| m.1).collect())
+            );
             let [a, b, c, d, e, f] = &mut v;
             println!(
                 "  head (collect frames, medians): yaw {:.1} deg, pitch {:.1} deg, roll {:.1} deg, eye span {:.1} px, nose bridge at ({:.0}, {:.0}) px",
@@ -636,8 +816,9 @@ fn main() {
     // Camera-position groups, one label per session (default: all the same).
     let groups: Vec<String> = match arg(&args, "--groups") {
         Some(g) => g.split(',').map(str::to_string).collect(),
-        None => vec![String::new(); runs.len()],
+        None => auto_groups(&runs),
     };
+    println!("camera-position groups: {}", runs.iter().zip(&groups).map(|(r, g)| format!("{} = {g}", short(&r.session.name))).collect::<Vec<_>>().join(", "));
     assert_eq!(groups.len(), runs.len(), "--groups needs one label per session");
     let cfg = LandmarkCalibrationConfig::default();
     for mi in 0..modes.len() {
@@ -695,21 +876,35 @@ fn main() {
             passes.push(pass);
         }
 
+        if with_appearance {
+            if !pooled_only {
+                appearance::study(&runs, &passes, mi, &groups);
+            }
+            let mut labels: Vec<&String> = groups.iter().collect();
+            labels.dedup();
+            for g in labels {
+                let members: Vec<usize> = (0..runs.len()).filter(|&i| &groups[i] == g).collect();
+                appearance::pooled_study(&runs, &passes, mi, &members, mi == 0 || learning_all);
+            }
+        }
+
         // 3. Cross-run, pooled and per-model comparison.
         use FeatureSet as F;
         let lenient = LandmarkCalibrationConfig { max_mean_error: f32::INFINITY, ..cfg.clone() };
         let only = |sets: Vec<FeatureSet>| LandmarkCalibrationConfig { feature_sets: sets, ..lenient.clone() };
+        let base = F::EYES | F::OPENNESS;
         let mut models: Vec<(String, LandmarkCalibrationConfig)> = vec![
-            ("default selection".into(), lenient.clone()),
-            ("ridge eyes".into(), only(vec![F::EYES])),
-            ("ridge eyes+openness+head-rotation".into(), only(vec![F::EYES | F::OPENNESS | F::HEAD_ROTATION])),
-            ("geometric".into(), only(vec![F::GEOMETRIC])),
-            ("geometric+eye-gain".into(), only(vec![F::GEOMETRIC | F::EYE_GAIN])),
-            ("geometric+openness".into(), only(vec![F::GEOMETRIC | F::OPENNESS])),
-            ("geometric+eye-gain+openness".into(), only(vec![F::GEOMETRIC | F::EYE_GAIN | F::OPENNESS])),
+            ("default selection (with appearance)".into(), lenient.clone()),
+            ("previous default (no appearance)".into(), only(vec![base | F::HEAD_ROTATION, base])),
+            ("ridge eyes+openness+appearance".into(), only(vec![base | F::APPEARANCE])),
         ];
         if investigate {
             for set in [
+                F::EYES,
+                F::GEOMETRIC,
+                F::GEOMETRIC | F::EYE_GAIN,
+                F::GEOMETRIC | F::OPENNESS,
+                F::GEOMETRIC | F::EYE_GAIN | F::OPENNESS,
                 F::EYES | F::OPENNESS,
                 F::EYES_SPLIT | F::OPENNESS,
                 F::EYES | F::UPPER_LID,
@@ -748,15 +943,37 @@ fn main() {
                     if groups[a] == groups[b] { same.push((e, g)) } else { other.push(e) }
                 }
             }
-            // Pooled: fit on every other run, predict the held-out one.
+            // Pooled: fit on every other run of the same camera group, predict the held-out one;
+            // learning curve: n of those runs (every cyclic choice), predict the held-out one.
             let mut loro = Vec::new();
+            let mut curve: Vec<(usize, Vec<Eval>, Vec<f32>)> = Vec::new();
             for held in 0..runs.len() {
-                let train: Vec<usize> = (0..runs.len()).filter(|&k| k != held && passes[k].builder.is_some()).collect();
+                let train: Vec<usize> = (0..runs.len()).filter(|&k| k != held && groups[k] == groups[held] && passes[k].builder.is_some()).collect();
                 if train.is_empty() {
                     continue;
                 }
                 if let Ok((cal, _)) = pooled(&runs, &passes, &train, mcfg).fit() {
                     loro.push(evaluate(&runs[held], &predict(&runs[held], &runs[held].modes[mi].1, &cal, true), 0.0));
+                }
+                if curves {
+                    for n in 1..=train.len() {
+                        let starts = if n == train.len() { 1 } else { train.len() };
+                        for s0 in 0..starts {
+                            let set: Vec<usize> = (0..n).map(|j| train[(s0 + j) % train.len()]).collect();
+                            let t0 = Instant::now();
+                            if let Ok((cal, _)) = pooled(&runs, &passes, &set, mcfg).fit() {
+                                let secs = t0.elapsed().as_secs_f32();
+                                let e = evaluate(&runs[held], &predict(&runs[held], &runs[held].modes[mi].1, &cal, true), 0.0);
+                                match curve.iter_mut().find(|c| c.0 == n) {
+                                    Some(c) => {
+                                        c.1.push(e);
+                                        c.2.push(secs);
+                                    }
+                                    None => curve.push((n, vec![e], vec![secs])),
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let avg = |v: &[Eval], f: &dyn Fn(&Eval) -> f64| if v.is_empty() { f64::NAN } else { v.iter().map(f).sum::<f64>() / v.len() as f64 };
@@ -777,6 +994,25 @@ fn main() {
                 avg(&loro, &|e| e.rms[1]),
                 avg(&loro, &|e| e.coverage2)
             );
+            if !loro.is_empty() {
+                println!(
+                    "  {:<44}   LORO per held-out run: {}",
+                    "",
+                    loro.iter().map(|e| format!("{:.3}/{:.3}/{:.3} c{:.2} travel {:.3}", e.mean, e.rms[0], e.rms[1], e.coverage2, e.travel_dist_median)).collect::<Vec<_>>().join(" | ")
+                );
+            }
+            curve.sort_by_key(|c| c.0);
+            if !curve.is_empty() {
+                let pts: Vec<String> = curve
+                    .iter()
+                    .map(|(n, e, s)| {
+                        let mut s = s.clone();
+                        s.sort_by(f32::total_cmp);
+                        format!("{n} run{}: {:.3} (x {:.3}, y {:.3}, c{:.2}, fit {:.2} s)", if *n == 1 { "" } else { "s" }, avg(e, &|e| e.mean), avg(e, &|e| e.rms[0]), avg(e, &|e| e.rms[1]), avg(e, &|e| e.coverage2), s[s.len() / 2])
+                    })
+                    .collect();
+                println!("  {:<44}   learning curve (held-out run, n calibration runs of its group): {}", "", pts.join(" | "));
+            }
             if detail.len() < 7 {
                 detail.push((name.clone(), pairs, cals));
             }
@@ -922,20 +1158,23 @@ fn short(name: &str) -> &str {
     &name[name.len().saturating_sub(15)..]
 }
 
-/// One builder over several runs' collect frames (dots at the same position are one dot, so
-/// leave-one-dot-out holds it out of every run).
+/// One builder over several runs' collect frames, as the app accumulates runs
+/// (`begin_run` with each run's reference; dots at the same position are one cross-validation
+/// target, held out of every run at once).
 fn pooled(runs: &[Run], passes: &[CalPass], train: &[usize], cfg: &LandmarkCalibrationConfig) -> LandmarkCalibrationBuilder {
     let r = *passes[train[0]].builder.as_ref().expect("checked").reference();
     let mut nb = LandmarkCalibrationBuilder::new(r, cfg.clone());
-    for &k in train {
+    for (n, &k) in train.iter().enumerate() {
+        let Some(rk) = passes[k].builder.as_ref().map(|b| *b.reference()) else { continue };
+        if n > 0 {
+            nb.begin_run(rk);
+        }
         for (f, o) in runs[k].session.frames.iter().zip(&passes[k].outs) {
             if f.phase == Phase::Collect
                 && let (Some((_, pos)), Some(obs)) = (f.dot, o.observation.as_ref())
-                && obs.reference_id != 0
+                && obs.reference_id == rk.id
             {
-                let mut obs = *obs;
-                obs.reference_id = r.id;
-                let _ = nb.add_sample(pos, &obs);
+                let _ = nb.add_sample(pos, obs);
             }
         }
     }

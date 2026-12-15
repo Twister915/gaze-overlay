@@ -20,6 +20,30 @@ pub enum Frame<'a> {
         /// Pixel data.
         data: &'a [u8],
     },
+    /// Planar Y'CbCr 4:2:0 as the camera delivers it (NV12 de-interleaved): full-resolution luma
+    /// and two chroma planes of `ceil(width / 2) x ceil(height / 2)` whose sample `(x, y)` covers
+    /// luma pixels `2x..2x+1, 2y..2y+1`. BT.601 limited range (16..235 / 16..240, 128 = no
+    /// colour). Converted to RGB only where the model's crop samples it (no full-frame pass).
+    Yuv420 {
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
+        /// Luma plane, `width * height` bytes.
+        y: &'a [u8],
+        /// Cb plane.
+        u: &'a [u8],
+        /// Cr plane.
+        v: &'a [u8],
+    },
+}
+
+/// BT.601 limited-range Y'CbCr code values to full-range RGB (0..=255, unclamped floats).
+#[inline]
+pub fn yuv_to_rgb(y: f32, u: f32, v: f32) -> [f32; 3] {
+    let yy = 1.164 * (y - 16.0);
+    let (cb, cr) = (u - 128.0, v - 128.0);
+    [(yy + 1.596 * cr).clamp(0.0, 255.0), (yy - 0.392 * cb - 0.813 * cr).clamp(0.0, 255.0), (yy + 2.017 * cb).clamp(0.0, 255.0)]
 }
 
 impl<'a> From<&'a GrayImage> for Frame<'a> {
@@ -33,7 +57,7 @@ impl Frame<'_> {
     pub fn width(&self) -> u32 {
         match self {
             Frame::Gray(g) => g.width,
-            Frame::Rgb { width, .. } => *width,
+            Frame::Rgb { width, .. } | Frame::Yuv420 { width, .. } => *width,
         }
     }
 
@@ -41,7 +65,7 @@ impl Frame<'_> {
     pub fn height(&self) -> u32 {
         match self {
             Frame::Gray(g) => g.height,
-            Frame::Rgb { height, .. } => *height,
+            Frame::Rgb { height, .. } | Frame::Yuv420 { height, .. } => *height,
         }
     }
 
@@ -54,6 +78,13 @@ impl Frame<'_> {
         let (len, bpp) = match self {
             Frame::Gray(g) => (g.data.len(), 1),
             Frame::Rgb { data, .. } => (data.len(), 3),
+            Frame::Yuv420 { y, u, v, .. } => {
+                let need = w.div_ceil(2) * h.div_ceil(2);
+                if u.len() != need || v.len() != need {
+                    return Err(format!("{w}x{h} frame needs chroma planes of {need} bytes, got {} and {}", u.len(), v.len()));
+                }
+                (y.len(), 1)
+            }
         };
         let need = w.checked_mul(h).and_then(|n| n.checked_mul(bpp)).ok_or("frame size overflows")?;
         if len != need {
@@ -65,13 +96,19 @@ impl Frame<'_> {
     /// Bilinear sample at index coordinates `(x, y)`, border replicated; returns `[r, g, b]` in
     /// 0..=255 (all equal for gray frames).
     #[inline]
-    fn sample(&self, x: f32, y: f32) -> [f32; 3] {
+    pub(crate) fn sample(&self, x: f32, y: f32) -> [f32; 3] {
         match self {
             Frame::Gray(g) => {
                 let v = bilinear::<1>(&g.data, g.width as usize, g.height as usize, x, y)[0];
                 [v, v, v]
             }
             Frame::Rgb { width, height, data } => bilinear::<3>(data, *width as usize, *height as usize, x, y),
+            Frame::Yuv420 { width, height, y: yp, u, v } => {
+                let (w, h) = (*width as usize, *height as usize);
+                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+                let (cx, cy) = ((x - 0.5) * 0.5, (y - 0.5) * 0.5);
+                yuv_to_rgb(bilinear::<1>(yp, w, h, x, y)[0], bilinear::<1>(u, cw, ch, cx, cy)[0], bilinear::<1>(v, cw, ch, cx, cy)[0])
+            }
         }
     }
 
@@ -84,6 +121,8 @@ impl Frame<'_> {
                 let [r, g, b] = self.sample(x, y);
                 0.299 * r + 0.587 * g + 0.114 * b
             }
+            // The RGB path's luma without converting chroma.
+            Frame::Yuv420 { width, height, y: yp, .. } => (1.164 * (bilinear::<1>(yp, *width as usize, *height as usize, x, y)[0] - 16.0)).clamp(0.0, 255.0),
         }
     }
 }
@@ -135,6 +174,33 @@ pub fn sample_crop_nchw(frame: &Frame<'_>, rect: &RotatedRect, n: usize, out: &m
     let ox = rect.cx - 0.5 * rect.size * (eu[0] + ev[0]);
     let oy = rect.cy - 0.5 * rect.size * (eu[1] + ev[1]);
     let plane = n * n;
+    if let Frame::Yuv420 { width, height, y: yp, u, v } = *frame {
+        // Luma area-filtered like the other paths; chroma (half resolution, smooth) taken once at
+        // the footprint centre, then converted (linear, so converting the mean luma equals the
+        // mean of converted taps up to clamping).
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        for j in 0..n {
+            for i in 0..n {
+                let mut acc = 0.0f32;
+                for tj in 0..k {
+                    let b = (j as f32 + (tj as f32 + 0.5) / k as f32) * step;
+                    for ti in 0..k {
+                        let a = (i as f32 + (ti as f32 + 0.5) / k as f32) * step;
+                        acc += bilinear::<1>(yp, w, h, ox + a * eu[0] + b * ev[0], oy + a * eu[1] + b * ev[1])[0];
+                    }
+                }
+                let (a, b) = ((i as f32 + 0.5) * step, (j as f32 + 0.5) * step);
+                let (cx, cy) = ((ox + a * eu[0] + b * ev[0] - 0.5) * 0.5, (oy + a * eu[1] + b * ev[1] - 0.5) * 0.5);
+                let rgb = yuv_to_rgb(acc / (k * k) as f32, bilinear::<1>(u, cw, ch, cx, cy)[0], bilinear::<1>(v, cw, ch, cx, cy)[0]);
+                let idx = j * n + i;
+                out[idx] = rgb[0] / 255.0;
+                out[plane + idx] = rgb[1] / 255.0;
+                out[2 * plane + idx] = rgb[2] / 255.0;
+            }
+        }
+        return;
+    }
     let gray = matches!(frame, Frame::Gray(_));
     for j in 0..n {
         for i in 0..n {
@@ -212,6 +278,34 @@ mod tests {
         assert!(Frame::Rgb { width: 2, height: 2, data: &[0; 12] }.validate().is_ok());
         assert!(Frame::Rgb { width: 2, height: 2, data: &[0; 4] }.validate().is_err());
         assert!(Frame::Gray(&GrayImage::new(0, 3)).validate().is_err());
+        let (y, c) = ([0u8; 15], [128u8; 6]);
+        assert!(Frame::Yuv420 { width: 5, height: 3, y: &y, u: &c, v: &c }.validate().is_ok());
+        assert!(Frame::Yuv420 { width: 5, height: 3, y: &y, u: &c[..4], v: &c }.validate().is_err());
+    }
+
+    #[test]
+    fn yuv_samples_like_the_converted_rgb_frame() {
+        // Luma ramp with a chroma pattern; the crop-local conversion must equal converting the
+        // whole frame first (chroma replicated over 2x2) at pixel centres.
+        let (w, h) = (8usize, 6usize);
+        let y: Vec<u8> = (0..w * h).map(|i| (40 + 3 * i) as u8).collect();
+        let u: Vec<u8> = (0..12).map(|i| (100 + 7 * i) as u8).collect();
+        let v: Vec<u8> = (0..12).map(|i| (160 - 5 * i) as u8).collect();
+        let f = Frame::Yuv420 { width: w as u32, height: h as u32, y: &y, u: &u, v: &v };
+        assert!(f.validate().is_ok());
+        for (cx, cy) in [(0usize, 0usize), (2, 1), (3, 2)] {
+            // At a 2x2 block centre the chroma sample is exact and the luma is the block mean.
+            let yb = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|&(i, j)| f32::from(y[(2 * cy + j) * w + 2 * cx + i])).sum::<f32>() / 4.0;
+            let want = yuv_to_rgb(yb, f32::from(u[cy * 4 + cx]), f32::from(v[cy * 4 + cx]));
+            let got = f.sample(2.0 * cx as f32 + 0.5, 2.0 * cy as f32 + 0.5);
+            for c in 0..3 {
+                assert!((got[c] - want[c]).abs() < 1e-3, "{cx},{cy} channel {c}: {got:?} vs {want:?}");
+            }
+        }        // Luma path equals the RGB path's Rec. 601 luma for grey (neutral chroma) pixels.
+        let n = [128u8; 12];
+        let g = Frame::Yuv420 { width: w as u32, height: h as u32, y: &y, u: &n, v: &n };
+        let [r, gg, b] = g.sample(3.0, 2.0);
+        assert!((g.sample_luma(3.0, 2.0) - (0.299 * r + 0.587 * gg + 0.114 * b)).abs() < 1e-3);
     }
 
     #[test]

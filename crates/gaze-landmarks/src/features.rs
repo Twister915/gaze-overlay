@@ -210,6 +210,9 @@ pub enum Input {
     EyeX,
     /// Eye-in-head rotation downwards, radians.
     EyeY,
+    /// Score on principal component `n` of the eye-appearance patches (standardised; fitted on
+    /// the calibration's patches, see [`FeatureSet::APPEARANCE`]).
+    Appearance(u8),
 }
 
 impl Input {
@@ -235,6 +238,7 @@ impl Input {
             Self::AngleY => "angle_y",
             Self::EyeX => "eye_x",
             Self::EyeY => "eye_y",
+            Self::Appearance(_) => "appearance",
         }
     }
 
@@ -260,6 +264,7 @@ impl Input {
             Self::HeadX | Self::HeadY => 0.003,
             Self::LogScale => 0.005,
             Self::AngleX | Self::AngleY | Self::EyeX | Self::EyeY => 0.01,
+            Self::Appearance(_) => 0.05,
         }
     }
 
@@ -276,6 +281,7 @@ impl Input {
             Self::Yaw | Self::Pitch | Self::AngleX | Self::AngleY | Self::EyeX | Self::EyeY => 0.08,
             Self::HeadX | Self::HeadY => 0.05,
             Self::LogScale => 0.1,
+            Self::Appearance(_) => 1.0,
         }
     }
 
@@ -337,6 +343,8 @@ impl Input {
             Self::AngleY => f64::from(f.pitch) + f.eye_angles(e, diff)[1] + POSITION_GAIN[1] * (f64::from(f.head_position[1]) - 0.5),
             Self::EyeX => f.eye_angles(e, diff)[0],
             Self::EyeY => f.eye_angles(e, diff)[1],
+            // Not a function of the features: appended by the calibration.
+            Self::Appearance(_) => f64::NAN,
         }
     }
 }
@@ -369,9 +377,13 @@ impl FeatureSet {
     pub const GEOMETRIC: Self = Self(1 << 9);
     /// With [Self::GEOMETRIC]: eye-rotation deviation terms ([Input::EyeX], [Input::EyeY]).
     pub const EYE_GAIN: Self = Self(1 << 10);
+    /// Eye appearance: the leading [`crate::APPEARANCE_COMPONENTS`] principal components of
+    /// both eyes' normalised patches ([`crate::EyePatch`]), basis fitted on the calibration
+    /// frames. Needs observations with a patch ([`crate::LandmarkGazeTracker::process`] adds it).
+    pub const APPEARANCE: Self = Self(1 << 11);
 
     const EYE_GROUPS: u16 = 0b111 | (1 << 9);
-    const ALL: u16 = (1 << 11) - 1;
+    const ALL: u16 = (1 << 12) - 1;
 
     /// Inputs of the extrapolation detector: always the eyes and every head term, whatever the
     /// model uses, so that a head that moves away from the calibrated poses widens the error
@@ -443,7 +455,20 @@ impl FeatureSet {
         if self.contains(Self::HEAD_POSITION) {
             v.extend([Input::HeadX, Input::HeadY, Input::LogScale]);
         }
+        if self.contains(Self::APPEARANCE) {
+            v.extend((0..crate::appearance::APPEARANCE_COMPONENTS as u8).map(Input::Appearance));
+        }
         v
+    }
+
+    /// Whether the eye-appearance inputs are included.
+    pub fn has_appearance(self) -> bool {
+        self.contains(Self::APPEARANCE)
+    }
+
+    /// The same set without the appearance inputs.
+    pub fn without_appearance(self) -> Self {
+        Self(self.0 & !Self::APPEARANCE.0)
     }
 
     /// Number of inputs.
@@ -465,6 +490,7 @@ impl FeatureSet {
             (Self::IRIS_VISIBLE, "iris-visible"),
             (Self::HEAD_ROTATION, "head-rotation"),
             (Self::HEAD_POSITION, "head-position"),
+            (Self::APPEARANCE, "appearance"),
         ];
         parts.iter().filter(|(b, _)| self.contains(*b)).map(|(_, n)| *n).collect::<Vec<_>>().join("+")
     }
@@ -482,12 +508,24 @@ impl FeatureSet {
         ]
     }
 
-    /// Appends this set's inputs for `f` to `out` (eyes imputed with `diff`). Returns false (and
-    /// leaves `out` unchanged) when no eye is valid or a value is not finite.
+    /// Default ordered preference (see `LandmarkCalibrationConfig::prefer_in_order`): eyes,
+    /// openness, head rotation and eye appearance; the same without head rotation when the head
+    /// coefficients are not physically plausible; then both without appearance (observations
+    /// without patches). The dense recordings showed head rotation generalising across sittings
+    /// for a user who turns the head towards the dots, while within-run LOTO often dropped it;
+    /// the appearance inputs roughly halved the held-out-run error, mostly vertically.
+    pub fn default_preference() -> Vec<Self> {
+        let base = Self::EYES | Self::OPENNESS;
+        vec![base | Self::HEAD_ROTATION | Self::APPEARANCE, base | Self::APPEARANCE, base | Self::HEAD_ROTATION, base]
+    }
+
+    /// Appends this set's inputs for `f` to `out` (eyes imputed with `diff`), except the
+    /// appearance inputs, which the caller appends. Returns false (and leaves `out` unchanged)
+    /// when no eye is valid or a value is not finite.
     pub(crate) fn build(self, f: &LandmarkFeatures, diff: &[f64; EYE_VALUES], out: &mut Vec<f64>) -> bool {
         let Some(e) = f.eye_values(diff) else { return false };
         let start = out.len();
-        for input in self.inputs() {
+        for input in self.without_appearance().inputs() {
             let v = input.value(f, &e, diff);
             if !v.is_finite() {
                 out.truncate(start);

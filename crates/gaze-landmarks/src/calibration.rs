@@ -28,12 +28,24 @@
 //!    structure (vertical is typically several times worse than horizontal). At run time the
 //!    systematic part grows with the leverage of the frame's eye + head features
 //!    (extrapolation) and the noise part with falling confidence.
+//! 6. **Appearance** ([`FeatureSet::APPEARANCE`]): when every used sample carries an eye patch,
+//!    a principal-component basis of the patches (dot-weighted) is fitted on the dots in use -
+//!    inside a nested fold on that fold's dots only, so the held-out dot's patches never shape
+//!    its basis - and the leading components' standardised scores are extra ridge inputs. Sets
+//!    with appearance are skipped when patches are missing, so the next preference applies.
+//! 7. **Several runs** ([`LandmarkCalibrationBuilder::begin_run`]): samples of all runs are
+//!    pooled; cleaning is per run and dot, a cross-validation target is a dot *position* over all
+//!    runs. `fit` takes some tens of milliseconds for one run of 13 dots x 30 frames without
+//!    appearance and a few tenths of a second with it (release build), about linear in runs;
+//!    the nested part is skipped beyond `nested_budget_seconds`.
 
 use gaze_core::CalibrationQuality;
 
+use crate::appearance::{APPEARANCE_COMPONENTS, AppearanceBasis, EyePatch, PATCH_LEN, PatchStats};
 use crate::features::{EYE_VALUES, FeatureSet, Input, LandmarkFeatures};
 use crate::gaze::{LandmarkObservation, LandmarkReference};
 use crate::ridge::{LinearModel, Normal, prepare, quad_form};
+use std::time::{Duration, Instant};
 
 /// Calibration fitting options.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,12 +71,30 @@ pub struct LandmarkCalibrationConfig {
     /// Refuse head models whose direct coefficients have the physically wrong sign or exceed 3
     /// prior SDs (see [`Input::expected_sign`]).
     pub head_sign_check: bool,
+    /// Selection rule. `true`: the first set of `feature_sets` (in order) whose fit passes the
+    /// head sign/size check is used, with its ridge strength chosen by LOTO (the head margin is
+    /// not applied); `false`: set and strength chosen by LOTO among all eligible candidates.
+    /// Within-run LOTO proved unreliable for deciding on head rotation (it dropped head terms
+    /// that generalised much better to other sittings), so the default is an ordered preference.
+    pub prefer_in_order: bool,
     /// `fit` fails with [`LandmarkCalibrationError::TooInaccurate`] when the held-out mean error
-    /// (the nested one when computed) exceeds this (normalized screen units).
+    /// (the nested one when computed) exceeds this (normalized screen units). Default: no
+    /// absolute limit; see `max_relative_error`.
     pub max_mean_error: f32,
+    /// ... or when it exceeds this fraction of the constant baseline (predicting every held-out
+    /// dot at the mean of the other dots): only a fit no better than a constant guess is refused.
+    /// A mediocre fit is accepted, graded `Poor`, with a covariance as large as its held-out
+    /// residuals.
+    pub max_relative_error: f32,
     /// Compute the nested leave-one-dot-out error inside `fit` (about one more selection per dot;
     /// milliseconds for 13 dots of 30 frames).
     pub nested: bool,
+    /// Time budget for the nested error, seconds of `fit`'s own wall-clock time. When the
+    /// selection on all dots shows the nested part would not finish within it, or it runs over,
+    /// the nested error is skipped: the report then carries the selected model's (optimistic)
+    /// LOTO error, `nested_skipped` is set, and acceptance uses the LOTO error. 13 dots x 30
+    /// frames take a few tens of milliseconds in all; several pooled runs scale about linearly.
+    pub nested_budget_seconds: f32,
 }
 
 impl Default for LandmarkCalibrationConfig {
@@ -75,12 +105,15 @@ impl Default for LandmarkCalibrationConfig {
             min_samples_per_target: 3,
             min_targets: 6,
             lambdas: (0..11).map(|i| 10f64.powf(-4.0 + 0.5 * f64::from(i))).collect(),
-            feature_sets: FeatureSet::default_candidates(),
+            feature_sets: FeatureSet::default_preference(),
             simplicity_tolerance: 0.05,
             head_margin: 0.10,
             head_sign_check: true,
-            max_mean_error: 0.2,
+            prefer_in_order: true,
+            max_mean_error: f32::INFINITY,
+            max_relative_error: 1.0,
             nested: true,
+            nested_budget_seconds: 2.0,
         }
     }
 }
@@ -185,8 +218,23 @@ pub struct LandmarkCalibrationReport {
     pub cov_bias: [[f64; 2]; 2],
     /// Single-frame noise covariance (normalized units²).
     pub cov_noise: [[f64; 2]; 2],
-    /// Verdict from the error used for acceptance (< 0.04 good, < 0.08 fair).
+    /// Verdict from the error used for acceptance (< 0.04 good, < 0.08 fair, else poor).
     pub quality: CalibrationQuality,
+    /// Leave-one-dot-out error of a constant prediction (the mean of the other dots): the scale
+    /// the held-out errors are judged against.
+    pub baseline_error: f32,
+    /// The nested error was requested but skipped or abandoned for `nested_budget_seconds`.
+    pub nested_skipped: bool,
+    /// With several runs: leave-one-run-out error of the selected model (set, strength and patch
+    /// basis kept; refitted without each run in turn and that run predicted), mean over (run,
+    /// dot) of the per-frame Euclidean error. The best estimate of the error in a new sitting.
+    pub run_out_error: Option<f32>,
+    /// Per-frame leave-one-run-out RMS error along x and y.
+    pub run_out_rms_xy: Option<[f32; 2]>,
+    /// Wall-clock time `fit` took, seconds.
+    pub fit_seconds: f32,
+    /// Calibration runs the samples came from (see [`LandmarkCalibrationBuilder::begin_run`]).
+    pub runs: usize,
 }
 
 impl LandmarkCalibrationReport {
@@ -258,6 +306,8 @@ pub struct LandmarkCalibration {
     pub(crate) mean_error: f32,
     pub(crate) nested_error: Option<f32>,
     pub(crate) target_count: u32,
+    /// Patch basis of the appearance inputs (exactly when the feature set has them).
+    pub(crate) appearance: Option<AppearanceBasis>,
 }
 
 impl LandmarkCalibration {
@@ -312,15 +362,34 @@ impl LandmarkCalibration {
         self.feature_set.inputs().into_iter().enumerate().map(|(j, i)| (i, self.model.raw_coef(j))).collect()
     }
 
+    /// Whether the model uses the eye-appearance inputs (then predict with
+    /// [`Self::predict_observation`] or [`Self::predict_with_patch`]; without a patch the
+    /// appearance is taken as the calibration mean, which loses most of the vertical accuracy).
+    pub fn uses_appearance(&self) -> bool {
+        self.appearance.is_some()
+    }
+
     /// Maps features to a screen position with its uncertainty. `None` when no eye is valid or a
-    /// number is not finite (nothing non-finite ever comes out).
+    /// number is not finite (nothing non-finite ever comes out). Without a patch: see
+    /// [`Self::uses_appearance`].
     pub fn predict(&self, f: &LandmarkFeatures) -> Option<LandmarkPrediction> {
-        self.predict_with(f, true)
+        self.predict_with_patch(f, None, true)
+    }
+
+    /// [`Self::predict`] of an observation, with its eye patch.
+    pub fn predict_observation(&self, obs: &LandmarkObservation) -> Option<LandmarkPrediction> {
+        self.predict_with_patch(&obs.features, obs.patch.as_ref(), true)
     }
 
     /// [`Self::predict`]; `head_terms = false` holds the head inputs at their calibration mean
     /// (their contribution is zero), e.g. when head pose is unreliable.
     pub fn predict_with(&self, f: &LandmarkFeatures, head_terms: bool) -> Option<LandmarkPrediction> {
+        self.predict_with_patch(f, None, head_terms)
+    }
+
+    /// [`Self::predict_with`] with the frame's eye patch (used when the model has appearance
+    /// inputs; ignored otherwise).
+    pub fn predict_with_patch(&self, f: &LandmarkFeatures, patch: Option<&EyePatch>, head_terms: bool) -> Option<LandmarkPrediction> {
         let mut x = Vec::with_capacity(self.model.dim());
         // The geometric inputs compose the head in: switched off, the head is held at its
         // calibration mean inside them.
@@ -332,6 +401,12 @@ impl LandmarkCalibration {
             held.head_position = [mean(Input::HeadX).unwrap_or(f.head_position[0]), mean(Input::HeadY).unwrap_or(f.head_position[1])];
         }
         if !self.feature_set.build(&held, &self.eye_diff, &mut x) {
+            return None;
+        }
+        if let Some(b) = &self.appearance {
+            b.scores(patch, &mut x);
+        }
+        if x.len() != self.model.dim() {
             return None;
         }
         if !head_terms {
@@ -356,27 +431,49 @@ impl LandmarkCalibration {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Group {
     target: [f32; 2],
+    /// Calibration run (index into the builder's references).
+    run: u32,
     samples: Vec<LandmarkFeatures>,
+    /// Eye patch of each sample, when the observation had one.
+    patches: Vec<Option<EyePatch>>,
     rejected: usize,
 }
 
 /// Accumulates calibration samples and fits a [`LandmarkCalibration`].
 ///
-/// Feed it every collect-phase frame's [`LandmarkObservation`] with the dot shown. Samples with
-/// the same dot coordinates form one cross-validation group.
+/// Feed it every collect-phase frame's [`LandmarkObservation`] with the dot shown.
+///
+/// # Several runs
+/// One builder can pool several calibration runs (sessions of the dot sequence, possibly on
+/// different days): call [`Self::begin_run`] with each new run's reference before adding its
+/// samples. Cleaning is per dot and run; cross-validation leaves out a dot *position* in every
+/// run at once (the same position seen in another run is not independent evidence); each
+/// (run, dot) carries equal weight. Persist the accumulated samples with [`Self::to_bytes`] and
+/// continue later with [`Self::from_bytes`] + [`Self::begin_run`]. Pool only runs from the
+/// same camera position: the model maps camera-relative features to the screen.
 #[derive(Debug, Clone)]
 pub struct LandmarkCalibrationBuilder {
+    /// Reference of the current (latest) run; the calibration carries it.
     reference: LandmarkReference,
     config: LandmarkCalibrationConfig,
     groups: Vec<Group>,
+    /// Reference of every run, in order (the last is `reference`).
+    runs: Vec<LandmarkReference>,
 }
 
 /// Cleaned, flattened data.
 struct Data<'a> {
     feats: Vec<&'a LandmarkFeatures>,
+    patches: Vec<Option<&'a EyePatch>>,
+    /// Run of each row.
+    run_of: Vec<u32>,
+    /// Per target: patch moments, when every used row has a patch.
+    pstats: Option<Vec<PatchStats>>,
+    /// Patch basis of all targets (start of the folds' subspace iterations).
+    full_basis: Option<AppearanceBasis>,
     y: Vec<[f64; 2]>,
     w: Vec<f64>,
     rows_of: Vec<Vec<usize>>,
@@ -387,12 +484,18 @@ struct Data<'a> {
 /// Result of one selection on a subset of dots.
 struct Selection {
     set: FeatureSet,
+    basis: Option<AppearanceBasis>,
     lambda: f64,
     model: LinearModel,
     eye_diff: [f64; EYE_VALUES],
     candidates: Vec<Candidate>,
     /// LOTO residual of each row of the subset under the chosen candidate (NaN elsewhere).
     loo: Vec<[f64; 2]>,
+}
+
+/// Same dot position (coordinates equal to 1e-6).
+fn same_target(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
 }
 
 fn median(v: &mut [f32]) -> f32 {
@@ -412,10 +515,11 @@ fn usable(f: &LandmarkFeatures) -> bool {
         && [f.yaw, f.pitch, f.roll, f.head_position[0], f.head_position[1], f.log_scale].iter().all(|v| v.is_finite())
 }
 
-/// Kept samples of a dot (median / MAD on iris along, across and openness) and rejections.
-fn clean_group<'a>(g: &'a Group, cfg: &LandmarkCalibrationConfig) -> (Vec<&'a LandmarkFeatures>, usize) {
+/// Indices of the kept samples of a dot (median / MAD on iris along, across and openness) and
+/// rejections.
+fn clean_group(g: &Group, cfg: &LandmarkCalibrationConfig) -> (Vec<usize>, usize) {
     if g.samples.len() < 3 {
-        return (g.samples.iter().collect(), g.rejected);
+        return ((0..g.samples.len()).collect(), g.rejected);
     }
     // Scale floors (eye widths): about the frame-to-frame noise, so that three nearly equal
     // samples do not make a fourth ordinary one an outlier.
@@ -431,10 +535,10 @@ fn clean_group<'a>(g: &'a Group, cfg: &LandmarkCalibrationConfig) -> (Vec<&'a La
         .collect();
     let mut kept = Vec::new();
     let mut rejected = g.rejected;
-    for f in &g.samples {
+    for (i, f) in g.samples.iter().enumerate() {
         let ok = checks.iter().zip(&stats).all(|(&(k, _), &(m, s))| (valid_mean(f, k) - m).abs() / s <= cfg.outlier_z);
         if ok {
-            kept.push(f);
+            kept.push(i);
         } else {
             rejected += 1;
         }
@@ -459,15 +563,48 @@ fn eye_diff(data: &Data<'_>, rows: &[usize]) -> [f64; EYE_VALUES] {
     if ws > 0.0 { d.map(|v| v / ws) } else { d }
 }
 
-/// Row-major design matrix of `set` for every row (imputed with `diff`); `None` if a row fails.
-fn design(data: &Data<'_>, set: FeatureSet, diff: &[f64; EYE_VALUES]) -> Option<Vec<f64>> {
+/// Row-major design matrix of `set` for every row (imputed with `diff`, appearance scores
+/// from `basis`); `None` if a row fails or the set needs a basis that is missing.
+fn design(data: &Data<'_>, set: FeatureSet, diff: &[f64; EYE_VALUES], basis: Option<&AppearanceBasis>) -> Option<Vec<f64>> {
+    let basis = if set.has_appearance() { Some(basis?) } else { None };
     let mut x = Vec::with_capacity(data.feats.len() * set.dim());
-    for f in &data.feats {
+    for (f, p) in data.feats.iter().zip(&data.patches) {
         if !set.build(f, diff, &mut x) {
             return None;
         }
+        if let Some(b) = basis {
+            b.scores(Some(p.as_ref()?), &mut x);
+        }
     }
     Some(x)
+}
+
+/// One row of `set` (see [`design`]).
+fn design_row(f: &LandmarkFeatures, patch: Option<&EyePatch>, set: FeatureSet, diff: &[f64; EYE_VALUES], basis: Option<&AppearanceBasis>, out: &mut Vec<f64>) -> bool {
+    if !set.build(f, diff, out) {
+        return false;
+    }
+    if set.has_appearance() {
+        let (Some(b), Some(p)) = (basis, patch) else { return false };
+        b.scores(Some(p), out);
+    }
+    true
+}
+
+/// Subspace iterations of the full-data patch basis and of a fold's (started from the full one).
+const BASIS_ITERATIONS: [usize; 2] = [16, 4];
+
+/// Patch basis of the targets `subset` (`None` without patch data).
+fn fold_basis(data: &Data<'_>, subset: &[usize]) -> Option<AppearanceBasis> {
+    let stats = data.pstats.as_ref()?;
+    if subset.len() == stats.len() {
+        return data.full_basis.clone();
+    }
+    let mut s = PatchStats::new();
+    for &t in subset {
+        s.merge(&stats[t]);
+    }
+    AppearanceBasis::fit(&s, APPEARANCE_COMPONENTS, data.full_basis.as_ref(), BASIS_ITERATIONS[1])
 }
 
 fn prior_table(inputs: &[Input]) -> Vec<[f64; 2]> {
@@ -476,6 +613,22 @@ fn prior_table(inputs: &[Input]) -> Vec<[f64; 2]> {
 
 fn floors(inputs: &[Input]) -> Vec<f64> {
     inputs.iter().map(|i| i.floor()).collect()
+}
+
+/// Leave-one-dot-out error of the constant prediction (each held-out dot predicted at the mean
+/// of the other dots' positions): the error of a calibration that learned nothing.
+fn constant_baseline(data: &Data<'_>) -> f32 {
+    let targets: Vec<[f64; 2]> = data.rows_of.iter().map(|r| data.y[r[0]]).collect();
+    let n = targets.len();
+    if n < 2 {
+        return f32::INFINITY;
+    }
+    let sum = targets.iter().fold([0.0; 2], |s, t| [s[0] + t[0], s[1] + t[1]]);
+    let e = targets.iter().map(|t| {
+        let m = [(sum[0] - t[0]) / (n - 1) as f64, (sum[1] - t[1]) / (n - 1) as f64];
+        (t[0] - m[0]).hypot(t[1] - m[1])
+    });
+    (e.sum::<f64>() / n as f64) as f32
 }
 
 /// One nested fold: held-out residuals of the dot's rows, and the set and lambda chosen without it.
@@ -495,7 +648,44 @@ fn plausible(m: &LinearModel, inputs: &[Input]) -> bool {
 impl LandmarkCalibrationBuilder {
     /// New builder for observations taken against `reference`.
     pub fn new(reference: LandmarkReference, config: LandmarkCalibrationConfig) -> Self {
-        Self { reference, config, groups: Vec::new() }
+        Self { reference, config, groups: Vec::new(), runs: vec![reference] }
+    }
+
+    /// Starts another calibration run against `reference` (the new run's reference from the
+    /// tracker). Later samples must carry its id; the earlier runs' samples are kept. Starting a
+    /// run with the current reference while the current run has no samples does nothing.
+    pub fn begin_run(&mut self, reference: LandmarkReference) {
+        let current = self.current_run();
+        if reference.id == self.reference.id && !self.groups.iter().any(|g| g.run == current) {
+            return;
+        }
+        self.reference = reference;
+        self.runs.push(reference);
+    }
+
+    /// Number of runs (at least 1).
+    pub fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Accepted samples over all runs and dots (before outlier rejection).
+    pub fn sample_count(&self) -> usize {
+        self.groups.iter().map(|g| g.samples.len()).sum()
+    }
+
+    /// Discards the samples of the current run (e.g. an abandoned calibration) and returns to the
+    /// previous run's reference; with a single run, clears it.
+    pub fn discard_current_run(&mut self) {
+        let current = self.current_run();
+        self.groups.retain(|g| g.run != current);
+        if self.runs.len() > 1 {
+            self.runs.pop();
+            self.reference = *self.runs.last().expect("at least one run");
+        }
+    }
+
+    fn current_run(&self) -> u32 {
+        (self.runs.len() - 1) as u32
     }
 
     /// The reference the calibration will contain.
@@ -518,10 +708,11 @@ impl LandmarkCalibrationBuilder {
         if !target.iter().all(|v| v.is_finite()) {
             return Ok(());
         }
-        let idx = match self.groups.iter().position(|g| (g.target[0] - target[0]).abs() < 1e-6 && (g.target[1] - target[1]).abs() < 1e-6) {
+        let run = self.current_run();
+        let idx = match self.groups.iter().position(|g| g.run == run && same_target(g.target, target)) {
             Some(i) => i,
             None => {
-                self.groups.push(Group { target, samples: Vec::new(), rejected: 0 });
+                self.groups.push(Group { target, run, samples: Vec::new(), patches: Vec::new(), rejected: 0 });
                 self.groups.len() - 1
             }
         };
@@ -529,52 +720,114 @@ impl LandmarkCalibrationBuilder {
         let q = &obs.quality;
         if !q.blink && q.confidence >= self.config.min_confidence && usable(&obs.features) {
             g.samples.push(obs.features);
+            g.patches.push(obs.patch);
         } else {
             g.rejected += 1;
         }
         Ok(())
     }
 
-    /// Number of distinct dots seen.
+    /// Number of distinct dot positions seen (over all runs).
     pub fn target_count(&self) -> usize {
-        self.groups.len()
+        let mut seen: Vec<[f32; 2]> = Vec::new();
+        for g in &self.groups {
+            if !seen.iter().any(|&t| same_target(t, g.target)) {
+                seen.push(g.target);
+            }
+        }
+        seen.len()
     }
 
-    /// Accepted samples for `target` so far (before outlier rejection).
+    /// Accepted samples for `target` in the current run so far (before outlier rejection).
     pub fn samples_for(&self, target: [f32; 2]) -> usize {
-        self.groups.iter().find(|g| g.target == target).map_or(0, |g| g.samples.len())
+        let run = self.current_run();
+        self.groups.iter().find(|g| g.run == run && same_target(g.target, target)).map_or(0, |g| g.samples.len())
     }
 
-    /// Discards all samples of `target`.
+    /// Discards the current run's samples of `target` (to redo a dot).
     pub fn clear_target(&mut self, target: [f32; 2]) {
-        self.groups.retain(|g| g.target != target);
+        let run = self.current_run();
+        self.groups.retain(|g| g.run != run || !same_target(g.target, target));
     }
 
+    /// Cleaned data: one cross-validation target per dot position (all runs' samples of it), each
+    /// (run, dot) cleaned on its own and weighted 1; one report per position.
     fn clean(&self) -> (Vec<TargetReport>, Data<'_>) {
         let cfg = &self.config;
-        let mut reports = Vec::new();
-        let mut data = Data { feats: Vec::new(), y: Vec::new(), w: Vec::new(), rows_of: Vec::new(), group_of_target: Vec::new() };
-        for (gi, g) in self.groups.iter().enumerate() {
+        let mut reports: Vec<TargetReport> = Vec::new();
+        let mut data = Data {
+            feats: Vec::new(),
+            patches: Vec::new(),
+            run_of: Vec::new(),
+            pstats: None,
+            full_basis: None,
+            y: Vec::new(),
+            w: Vec::new(),
+            rows_of: Vec::new(),
+            group_of_target: Vec::new(),
+        };
+        for g in &self.groups {
             let (kept, rejected) = clean_group(g, cfg);
             let used = kept.len() >= cfg.min_samples_per_target.max(1);
-            reports.push(TargetReport {
-                target: g.target,
-                samples_used: if used { kept.len() } else { 0 },
-                samples_rejected: rejected + if used { 0 } else { kept.len() },
-                used,
-                mean_error: f32::NAN,
-                nested_error: f32::NAN,
-                bias: [f32::NAN; 2],
-            });
+            let ri = match reports.iter().position(|r| same_target(r.target, g.target)) {
+                Some(i) => i,
+                None => {
+                    reports.push(TargetReport {
+                        target: g.target,
+                        samples_used: 0,
+                        samples_rejected: 0,
+                        used: false,
+                        mean_error: f32::NAN,
+                        nested_error: f32::NAN,
+                        bias: [f32::NAN; 2],
+                    });
+                    reports.len() - 1
+                }
+            };
+            let rep = &mut reports[ri];
+            rep.samples_used += if used { kept.len() } else { 0 };
+            rep.samples_rejected += rejected + if used { 0 } else { kept.len() };
+            rep.used |= used;
             if used {
                 let rows: Vec<usize> = (data.feats.len()..data.feats.len() + kept.len()).collect();
-                for f in &kept {
-                    data.feats.push(f);
+                for &i in &kept {
+                    data.feats.push(&g.samples[i]);
+                    data.patches.push(g.patches.get(i).and_then(Option::as_ref));
+                    data.run_of.push(g.run);
                     data.y.push([f64::from(g.target[0]), f64::from(g.target[1])]);
                     data.w.push(1.0 / kept.len() as f64);
                 }
-                data.rows_of.push(rows);
-                data.group_of_target.push(gi);
+                match data.group_of_target.iter().position(|&r| r == ri) {
+                    Some(t) => data.rows_of[t].extend(rows),
+                    None => {
+                        data.rows_of.push(rows);
+                        data.group_of_target.push(ri);
+                    }
+                }
+            }
+        }
+        // Patch moments per target, and the full basis, when the configuration uses appearance
+        // and every used row has a patch.
+        let wanted = cfg.feature_sets.iter().any(|s| s.has_appearance());
+        if wanted && !data.feats.is_empty() && data.patches.iter().all(Option::is_some) {
+            let stats: Vec<PatchStats> = data
+                .rows_of
+                .iter()
+                .map(|rows| {
+                    let mut s = PatchStats::new();
+                    for &i in rows {
+                        if let Some(p) = data.patches[i] {
+                            s.add(p, data.w[i]);
+                        }
+                    }
+                    s
+                })
+                .collect();
+            let mut all = PatchStats::new();
+            stats.iter().for_each(|s| all.merge(s));
+            data.full_basis = AppearanceBasis::fit(&all, APPEARANCE_COMPONENTS, None, BASIS_ITERATIONS[0]);
+            if data.full_basis.is_some() {
+                data.pstats = Some(stats);
             }
         }
         (reports, data)
@@ -590,6 +843,7 @@ impl LandmarkCalibrationBuilder {
         let n = data.feats.len();
         let rows: Vec<usize> = subset.iter().flat_map(|&t| data.rows_of[t].iter().copied()).collect();
         let diff = eye_diff(data, &rows);
+        let basis = if cfg.feature_sets.iter().any(|s| s.has_appearance()) { fold_basis(data, subset) } else { None };
         let nl = cfg.lambdas.len();
         let mut candidates = Vec::new();
         let mut resid_all: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
@@ -598,7 +852,7 @@ impl LandmarkCalibrationBuilder {
             let p = inputs.len();
             let (fl, pr) = (floors(&inputs), prior_table(&inputs));
             let mut resid = vec![vec![[f64::NAN; 2]; n]; nl];
-            let x = design(data, set, &diff);
+            let x = design(data, set, &diff, basis.as_ref());
             if let Some(x) = &x {
                 for &t in subset {
                     let train: Vec<usize> = subset.iter().filter(|&&s| s != t).flat_map(|&s| data.rows_of[s].iter().copied()).collect();
@@ -637,14 +891,32 @@ impl LandmarkCalibrationBuilder {
         let best_free = candidates.iter().filter(|c| !c.feature_set.has_head()).map(|c| c.score).fold(f64::INFINITY, f64::min);
         let eligible = |c: &Candidate| {
             c.score.is_finite()
-                && (!c.feature_set.has_head() || (c.plausible && (!best_free.is_finite() || c.score <= best_free * (1.0 - cfg.head_margin))))
+                && (!c.feature_set.has_head()
+                    || (c.plausible && (cfg.prefer_in_order || !best_free.is_finite() || c.score <= best_free * (1.0 - cfg.head_margin))))
         };
+        let mut chosen = None;
+        if cfg.prefer_in_order {
+            // First set with any eligible strength; within it the strongest ridge near its best.
+            for si in 0..cfg.feature_sets.len() {
+                let row = &candidates[si * nl..(si + 1) * nl];
+                let best = row.iter().filter(|c| eligible(c)).map(|c| c.score).fold(f64::INFINITY, f64::min);
+                if !best.is_finite() {
+                    continue;
+                }
+                let mut order: Vec<usize> = (0..nl).collect();
+                order.sort_by(|&a, &b| cfg.lambdas[b].total_cmp(&cfg.lambdas[a]));
+                chosen = order.into_iter().find(|&li| eligible(&row[li]) && row[li].score <= best * (1.0 + cfg.simplicity_tolerance)).map(|li| (si, li));
+                break;
+            }
+        }
         let best = candidates.iter().filter(|c| eligible(c)).map(|c| c.score).fold(f64::INFINITY, f64::min);
         if !best.is_finite() {
             return None;
         }
-        let mut chosen = None;
         'sets: for si in 0..cfg.feature_sets.len() {
+            if chosen.is_some() {
+                break;
+            }
             let mut order: Vec<usize> = (0..nl).collect();
             order.sort_by(|&a, &b| cfg.lambdas[b].total_cmp(&cfg.lambdas[a]));
             for li in order {
@@ -658,33 +930,93 @@ impl LandmarkCalibrationBuilder {
         let (si, li) = chosen?;
         let set = cfg.feature_sets[si];
         let inputs = set.inputs();
-        let x = design(data, set, &diff)?;
+        let x = design(data, set, &diff, basis.as_ref())?;
         let model = prepare(&x, inputs.len(), &data.y, &data.w, &rows, &floors(&inputs))?.solve(cfg.lambdas[li], &prior_table(&inputs))?;
-        Some(Selection { set, lambda: cfg.lambdas[li], model, eye_diff: diff, candidates, loo: resid_all.swap_remove(si).swap_remove(li) })
+        let basis = if set.has_appearance() { basis } else { None };
+        Some(Selection { set, basis, lambda: cfg.lambdas[li], model, eye_diff: diff, candidates, loo: resid_all.swap_remove(si).swap_remove(li) })
+    }
+
+    /// Leave-one-run-out of the selected model: (mean error over (run, dot), per-frame RMS x/y,
+    /// second moment of the (run, dot) mean residuals). `None` with one run.
+    fn run_out(&self, data: &Data<'_>, sel: &Selection) -> Option<(f32, [f32; 2], [[f64; 2]; 2])> {
+        let mut runs: Vec<u32> = data.run_of.clone();
+        runs.sort_unstable();
+        runs.dedup();
+        if runs.len() < 2 {
+            return None;
+        }
+        let inputs = sel.set.inputs();
+        let p = inputs.len();
+        let x = design(data, sel.set, &sel.eye_diff, sel.basis.as_ref())?;
+        let (fl, pr) = (floors(&inputs), prior_table(&inputs));
+        let (mut err, mut n_groups, mut sq, mut n_rows) = (0.0f64, 0usize, [0.0f64; 2], 0usize);
+        let mut cov = [[0.0f64; 2]; 2];
+        for &r in &runs {
+            let train: Vec<usize> = (0..data.feats.len()).filter(|&i| data.run_of[i] != r).collect();
+            let m = prepare(&x, p, &data.y, &data.w, &train, &fl)?.solve(sel.lambda, &pr)?;
+            for rows in &data.rows_of {
+                let held: Vec<usize> = rows.iter().copied().filter(|&i| data.run_of[i] == r).collect();
+                if held.is_empty() {
+                    continue;
+                }
+                let mut b = [0.0f64; 2];
+                let mut e = 0.0;
+                for &i in &held {
+                    let q = m.predict(&x[i * p..(i + 1) * p]);
+                    let d = [q[0] - data.y[i][0], q[1] - data.y[i][1]];
+                    b = [b[0] + d[0], b[1] + d[1]];
+                    e += d[0].hypot(d[1]);
+                    sq = [sq[0] + d[0] * d[0], sq[1] + d[1] * d[1]];
+                }
+                let k = held.len() as f64;
+                let b = [b[0] / k, b[1] / k];
+                for i in 0..2 {
+                    for j in 0..2 {
+                        cov[i][j] += b[i] * b[j];
+                    }
+                }
+                err += e / k;
+                n_groups += 1;
+                n_rows += held.len();
+            }
+        }
+        let g = n_groups.max(1) as f64;
+        let cov = cov.map(|row| row.map(|v| v / g));
+        let rms = [(sq[0] / n_rows.max(1) as f64).sqrt() as f32, (sq[1] / n_rows.max(1) as f64).sqrt() as f32];
+        let out = ((err / g) as f32, rms, cov);
+        (out.0.is_finite() && cov.iter().flatten().all(|v| v.is_finite())).then_some(out)
     }
 
     /// Nested held-out residuals: for each used dot, its rows' residuals from a selection and fit
-    /// that never saw it, with the choice made in that fold.
-    fn nested(&self, data: &Data<'_>) -> Vec<Option<Fold>> {
+    /// that never saw it, with the choice made in that fold. None when deadline passed.
+    fn nested(&self, data: &Data<'_>, deadline: Option<Instant>) -> Option<Vec<Option<Fold>>> {
         let all: Vec<usize> = (0..data.rows_of.len()).collect();
         all.iter()
             .map(|&d| {
-                let subset: Vec<usize> = all.iter().copied().filter(|&t| t != d).collect();
-                let sel = self.select(data, &subset)?;
-                let p = sel.set.dim();
-                let mut out = Vec::with_capacity(data.rows_of[d].len());
-                let mut x = Vec::with_capacity(p);
-                for &i in &data.rows_of[d] {
-                    x.clear();
-                    if !sel.set.build(data.feats[i], &sel.eye_diff, &mut x) {
-                        return None;
-                    }
-                    let q = sel.model.predict(&x);
-                    out.push([q[0] - data.y[i][0], q[1] - data.y[i][1]]);
+                if deadline.is_some_and(|t| Instant::now() > t) {
+                    return None;
                 }
-                Some((out, sel.set, sel.lambda))
+                Some(self.nested_fold(data, &all, d))
             })
             .collect()
+    }
+
+    /// One nested fold (see [`Self::nested`]); None when it cannot be fitted.
+    fn nested_fold(&self, data: &Data<'_>, all: &[usize], d: usize) -> Option<Fold> {
+        let subset: Vec<usize> = all.iter().copied().filter(|&t| t != d).collect();
+        let sel = self.select(data, &subset)?;
+        let p = sel.set.dim();
+        let mut out = Vec::with_capacity(data.rows_of[d].len());
+        let mut x = Vec::with_capacity(p);
+        for &i in &data.rows_of[d] {
+            x.clear();
+            if !design_row(data.feats[i], data.patches[i], sel.set, &sel.eye_diff, sel.basis.as_ref(), &mut x) {
+                return None;
+            }
+            let q = sel.model.predict(&x);
+            out.push([q[0] - data.y[i][0], q[1] - data.y[i][1]]);
+        }
+        Some((out, sel.set, sel.lambda))
     }
 
     /// Nested leave-one-dot-out error (normalized screen units): for each usable dot the whole
@@ -693,13 +1025,14 @@ impl LandmarkCalibrationBuilder {
     /// reports it as [`LandmarkCalibrationReport::nested_mean_error`].
     pub fn nested_loto_error(&self) -> Option<f32> {
         let (_, data) = self.clean();
-        let errs: Vec<f64> = self.nested(&data).into_iter().flatten().map(|(r, _, _)| r.iter().map(|v| v[0].hypot(v[1])).sum::<f64>() / r.len().max(1) as f64).collect();
+        let errs: Vec<f64> = self.nested(&data, None)?.into_iter().flatten().map(|(r, _, _)| r.iter().map(|v| v[0].hypot(v[1])).sum::<f64>() / r.len().max(1) as f64).collect();
         (!errs.is_empty()).then(|| (errs.iter().sum::<f64>() / errs.len() as f64) as f32)
     }
 
     /// Fits the calibration. See the module docs for the method.
     pub fn fit(&self) -> Result<(LandmarkCalibration, LandmarkCalibrationReport), LandmarkCalibrationError> {
         let cfg = &self.config;
+        let start = Instant::now();
         let (mut reports, data) = self.clean();
         let t_count = data.rows_of.len();
         let required = cfg.min_targets.max(3);
@@ -707,14 +1040,23 @@ impl LandmarkCalibrationBuilder {
             return Err(LandmarkCalibrationError::TooFewTargets { usable: t_count, required });
         }
         let all: Vec<usize> = (0..t_count).collect();
+        let t_sel = Instant::now();
         let sel = self.select(&data, &all).ok_or(LandmarkCalibrationError::Degenerate)?;
-        let nested = if cfg.nested { self.nested(&data) } else { Vec::new() };
-        let nested_complete = cfg.nested && nested.iter().all(Option::is_some);
+        // Each nested fold costs about one selection on all dots (plus its patch basis).
+        let budget = Duration::from_secs_f32(cfg.nested_budget_seconds.clamp(0.0, 1e6));
+        let projected = start.elapsed() + t_sel.elapsed() * (t_count as u32);
+        let nested = if cfg.nested && projected <= budget { self.nested(&data, Some(start + budget)) } else { None };
+        let nested_skipped = cfg.nested && nested.is_none();
+        if nested_skipped {
+            tracing::info!(projected_s = projected.as_secs_f32(), budget_s = budget.as_secs_f32(), "landmark calibration: nested error skipped (time budget)");
+        }
+        let nested = nested.unwrap_or_default();
+        let nested_complete = cfg.nested && !nested_skipped && nested.iter().all(Option::is_some);
 
         // Extrapolation model and each dot's leverage when it was held out.
         let dset = FeatureSet::DOMAIN;
         let dp = dset.dim();
-        let dx = design(&data, dset, &sel.eye_diff).ok_or(LandmarkCalibrationError::Degenerate)?;
+        let dx = design(&data, dset, &sel.eye_diff, None).ok_or(LandmarkCalibrationError::Degenerate)?;
         let dfl: Vec<f64> = dset.inputs().iter().map(|i| i.domain_floor()).collect();
         let domain_from = |rows: &[usize]| -> Option<Domain> {
             let ne: Normal = prepare(&dx, dp, &data.y, &data.w, rows, &dfl)?;
@@ -733,6 +1075,7 @@ impl LandmarkCalibrationBuilder {
             .collect();
         let all_rows: Vec<usize> = (0..data.feats.len()).collect();
         let mut domain = domain_from(&all_rows).ok_or(LandmarkCalibrationError::Degenerate)?;
+        let run_out = self.run_out(&data, &sel);
         let mut noise_lev = 0.0;
         for (t, rr) in data.rows_of.iter().enumerate() {
             let m = target_mean(t);
@@ -801,6 +1144,13 @@ impl LandmarkCalibrationBuilder {
                 cov_noise[i][j] /= dof;
             }
         }
+        // With several runs, the systematic error is what a held-out run sees, when that is larger
+        // (a single run's held-out dots cannot show the shift between sittings).
+        if let Some((_, _, c)) = &run_out
+            && c[0][0] + c[1][1] > cov_bias[0][0] + cov_bias[1][1]
+        {
+            cov_bias = *c;
+        }
         // Floors: never claim better than 0.5 % of the screen systematically or 0.3 % per frame.
         cov_bias[0][0] += 0.005f64.powi(2);
         cov_bias[1][1] += 0.005f64.powi(2);
@@ -819,6 +1169,8 @@ impl LandmarkCalibrationBuilder {
         let nested_stats = nested_complete.then(|| stats(&nested_err));
         let rms = |s: [f64; 2]| [(s[0] / n as f64).sqrt() as f32, (s[1] / n as f64).sqrt() as f32];
         let decision = nested_stats.map_or(mean_error, |s| s.0);
+        let baseline = constant_baseline(&data);
+        let limit = cfg.max_mean_error.min(cfg.max_relative_error * baseline);
         let quality = if decision < 0.04 {
             CalibrationQuality::Good
         } else if decision < 0.08 {
@@ -843,10 +1195,16 @@ impl LandmarkCalibrationBuilder {
             cov_bias,
             cov_noise,
             quality,
+            baseline_error: baseline,
+            nested_skipped,
+            run_out_error: run_out.as_ref().map(|r| r.0),
+            run_out_rms_xy: run_out.as_ref().map(|r| r.1),
+            fit_seconds: start.elapsed().as_secs_f32(),
+            runs: self.runs.len(),
         };
-        if decision > cfg.max_mean_error || !decision.is_finite() {
-            tracing::warn!(error = decision, "landmark calibration rejected as too inaccurate");
-            return Err(LandmarkCalibrationError::TooInaccurate { mean_error: decision, limit: cfg.max_mean_error, report: Box::new(report) });
+        if decision > limit || !decision.is_finite() {
+            tracing::warn!(error = decision, baseline, "landmark calibration rejected: no better than a constant guess");
+            return Err(LandmarkCalibrationError::TooInaccurate { mean_error: decision, limit, report: Box::new(report) });
         }
         tracing::info!(
             feature_set = sel.set.name(),
@@ -869,6 +1227,7 @@ impl LandmarkCalibrationBuilder {
                 mean_error,
                 nested_error: report.nested_mean_error,
                 target_count: t_count as u32,
+                appearance: sel.basis,
             },
             report,
         ))
@@ -881,9 +1240,10 @@ impl LandmarkCalibrationBuilder {
 
 /// File magic: distinct from gaze-core's `GAZECAL\0` and the overlay's `GZOVCAL1`.
 pub const CALIBRATION_MAGIC: &[u8; 8] = b"GZLMKCAL";
-/// Format version written by [`LandmarkCalibration::to_bytes`].
-pub const CALIBRATION_FORMAT_VERSION: u32 = 1;
-const MAX_INPUTS: usize = 16;
+/// Format version written by [`LandmarkCalibration::to_bytes`] (2: eye-appearance basis
+/// appended; version 1 files are still read).
+pub const CALIBRATION_FORMAT_VERSION: u32 = 2;
+const MAX_INPUTS: usize = 64;
 
 /// Errors from [`LandmarkCalibration::from_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -998,6 +1358,14 @@ impl LandmarkCalibration {
         o.extend_from_slice(&self.mean_error.to_le_bytes());
         o.extend_from_slice(&self.nested_error.unwrap_or(f32::NAN).to_le_bytes());
         o.extend_from_slice(&self.target_count.to_le_bytes());
+        // Version 2: appearance basis (k = 0: none).
+        match &self.appearance {
+            Some(b) => {
+                o.extend_from_slice(&(b.k() as u32).to_le_bytes());
+                b.mean.iter().chain(&b.axes).chain(&b.sds).for_each(|v| o.extend_from_slice(&v.to_le_bytes()));
+            }
+            None => o.extend_from_slice(&0u32.to_le_bytes()),
+        }
         let crc = crc32(&o);
         o.extend_from_slice(&crc.to_le_bytes());
         o
@@ -1014,7 +1382,7 @@ impl LandmarkCalibration {
         }
         let mut r = Reader { b: &bytes[..bytes.len() - 4], pos: 8 };
         let version = r.u32()?;
-        if version != CALIBRATION_FORMAT_VERSION {
+        if version != CALIBRATION_FORMAT_VERSION && version != 1 {
             return Err(UnsupportedVersion { found: version, supported: CALIBRATION_FORMAT_VERSION });
         }
         let stored = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().expect("4 bytes"));
@@ -1081,6 +1449,20 @@ impl LandmarkCalibration {
         if !(mean_error.is_finite() && mean_error >= 0.0) || !(nested.is_nan() || (nested.is_finite() && nested >= 0.0)) || target_count < 3 {
             return Err(Invalid("summary"));
         }
+        let k = if version >= 2 { r.u32()? as usize } else { 0 };
+        let appearance = if k > 0 {
+            if k > APPEARANCE_COMPONENTS {
+                return Err(Invalid("appearance components"));
+            }
+            let mut f32s = |n: usize| (0..n).map(|_| r.f32()).collect::<Result<Vec<f32>, _>>();
+            let b = AppearanceBasis { mean: f32s(PATCH_LEN)?, axes: f32s(k * PATCH_LEN)?, sds: f32s(k)? };
+            Some(b).filter(AppearanceBasis::is_valid).ok_or(Invalid("appearance basis"))?.into()
+        } else {
+            None
+        };
+        if feature_set.has_appearance() != appearance.is_some() || appearance.as_ref().is_some_and(|b| b.k() != APPEARANCE_COMPONENTS) {
+            return Err(Invalid("appearance basis"));
+        }
         let rest = r.b.len() - r.pos;
         if rest != 0 {
             return Err(TrailingBytes(rest));
@@ -1097,10 +1479,201 @@ impl LandmarkCalibration {
             mean_error,
             nested_error: (!nested.is_nan()).then_some(nested),
             target_count,
+            appearance,
         })
     }
 }
 
+/// File magic of [`LandmarkCalibrationBuilder::to_bytes`] (accumulated samples).
+pub const SAMPLES_MAGIC: &[u8; 8] = b"GZLMKSMP";
+/// Format version written by [`LandmarkCalibrationBuilder::to_bytes`].
+pub const SAMPLES_FORMAT_VERSION: u32 = 1;
+/// Decoding limits (a 13-dot run has about 400 samples).
+const MAX_RUNS: usize = 4096;
+const MAX_SAMPLES: usize = 4_000_000;
+
+fn put_reference(o: &mut Vec<u8>, r: &LandmarkReference) {
+    o.extend_from_slice(&r.id.to_le_bytes());
+    o.extend_from_slice(&r.frame_size[0].to_le_bytes());
+    o.extend_from_slice(&r.frame_size[1].to_le_bytes());
+    for v in [r.openness[0], r.openness[1], r.eye_span, r.pose[0], r.pose[1], r.pose[2], r.head_position[0], r.head_position[1]] {
+        o.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn read_reference(r: &mut Reader<'_>) -> Result<LandmarkReference, CalibrationDecodeError> {
+    let id = r.u64()?;
+    let frame_size = [r.u32()?, r.u32()?];
+    let mut fv = [0f32; 8];
+    for v in &mut fv {
+        *v = r.f32()?;
+    }
+    if id == 0 || frame_size[0] == 0 || frame_size[1] == 0 || !fv.iter().all(|v| v.is_finite()) || fv[0] <= 0.0 || fv[1] <= 0.0 || fv[2] <= 0.0 {
+        return Err(CalibrationDecodeError::Invalid("reference"));
+    }
+    Ok(LandmarkReference { id, frame_size, openness: [fv[0], fv[1]], eye_span: fv[2], pose: [fv[3], fv[4], fv[5]], head_position: [fv[6], fv[7]] })
+}
+
+/// Patch values are stored as `i16` in units of 1/1024 (patches have unit RMS).
+const PATCH_QUANT: f32 = 1024.0;
+
+fn put_patch(o: &mut Vec<u8>, p: Option<&EyePatch>) {
+    match p {
+        Some(p) => {
+            o.push(1);
+            for &v in &p.0 {
+                o.extend_from_slice(&((v * PATCH_QUANT).round().clamp(-32767.0, 32767.0) as i16).to_le_bytes());
+            }
+        }
+        None => o.push(0),
+    }
+}
+
+fn read_patch(r: &mut Reader<'_>) -> Result<Option<EyePatch>, CalibrationDecodeError> {
+    match r.take(1)?[0] {
+        0 => Ok(None),
+        1 => {
+            let b = r.take(2 * PATCH_LEN)?;
+            let mut p = [0.0f32; PATCH_LEN];
+            for (v, c) in p.iter_mut().zip(b.as_chunks::<2>().0) {
+                *v = f32::from(i16::from_le_bytes(*c)) / PATCH_QUANT;
+            }
+            Ok(Some(EyePatch(p)))
+        }
+        _ => Err(CalibrationDecodeError::Invalid("patch flag")),
+    }
+}
+
+fn put_features(o: &mut Vec<u8>, f: &LandmarkFeatures) {
+    for e in &f.eyes {
+        for v in [e.iris[0], e.iris[1], e.openness, e.upper_lid, e.lower_lid, e.iris_visible, e.width, e.tilt, e.confidence] {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        o.push(u8::from(e.valid));
+    }
+    for v in [f.yaw, f.pitch, f.roll, f.head_position[0], f.head_position[1], f.log_scale] {
+        o.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn read_features(r: &mut Reader<'_>) -> Result<LandmarkFeatures, CalibrationDecodeError> {
+    let mut eyes = [crate::features::EyeFeatures::default(); 2];
+    for e in &mut eyes {
+        let mut v = [0f32; 9];
+        for x in &mut v {
+            *x = r.f32()?;
+        }
+        let valid = match r.take(1)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(CalibrationDecodeError::Invalid("eye valid flag")),
+        };
+        *e = crate::features::EyeFeatures {
+            iris: [v[0], v[1]],
+            openness: v[2],
+            upper_lid: v[3],
+            lower_lid: v[4],
+            iris_visible: v[5],
+            width: v[6],
+            tilt: v[7],
+            confidence: v[8],
+            valid,
+        };
+    }
+    let mut h = [0f32; 6];
+    for x in &mut h {
+        *x = r.f32()?;
+    }
+    let f = LandmarkFeatures { eyes, yaw: h[0], pitch: h[1], roll: h[2], head_position: [h[3], h[4]], log_scale: h[5] };
+    usable(&f).then_some(f).ok_or(CalibrationDecodeError::Invalid("sample"))
+}
+
+impl LandmarkCalibrationBuilder {
+    /// The accumulated samples of every run (references, dots, accepted samples, rejection
+    /// counts), versioned little-endian with a CRC-32 trailer, so that a later session can
+    /// continue with [`Self::from_bytes`] and [`Self::begin_run`]. About 1 kB per sample with
+    /// its eye patch (some 0.4 MB per 13-dot run of 30 frames per dot). Not the configuration.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let n: usize = self.groups.iter().map(|g| g.samples.len()).sum();
+        let mut o = Vec::with_capacity(64 + 64 * self.runs.len() + 32 * self.groups.len() + (111 + 2 * PATCH_LEN) * n);
+        o.extend_from_slice(SAMPLES_MAGIC);
+        o.extend_from_slice(&SAMPLES_FORMAT_VERSION.to_le_bytes());
+        o.extend_from_slice(&(self.runs.len() as u32).to_le_bytes());
+        for r in &self.runs {
+            put_reference(&mut o, r);
+        }
+        o.extend_from_slice(&(self.groups.len() as u32).to_le_bytes());
+        for g in &self.groups {
+            o.extend_from_slice(&g.target[0].to_le_bytes());
+            o.extend_from_slice(&g.target[1].to_le_bytes());
+            o.extend_from_slice(&g.run.to_le_bytes());
+            o.extend_from_slice(&(g.rejected as u32).to_le_bytes());
+            o.extend_from_slice(&(g.samples.len() as u32).to_le_bytes());
+            for (i, f) in g.samples.iter().enumerate() {
+                put_features(&mut o, f);
+                put_patch(&mut o, g.patches.get(i).and_then(Option::as_ref));
+            }
+        }
+        let crc = crc32(&o);
+        o.extend_from_slice(&crc.to_le_bytes());
+        o
+    }
+
+    /// Decodes [`Self::to_bytes`] output into a builder with `config`; the last run's reference
+    /// is current. Call [`Self::begin_run`] before adding a new run's samples.
+    pub fn from_bytes(bytes: &[u8], config: LandmarkCalibrationConfig) -> Result<Self, CalibrationDecodeError> {
+        use CalibrationDecodeError::{BadMagic, Checksum, Invalid, TrailingBytes, Truncated, UnsupportedVersion};
+        if bytes.len() < 8 || &bytes[..8] != SAMPLES_MAGIC {
+            return Err(if bytes.len() < 8 { Truncated } else { BadMagic });
+        }
+        if bytes.len() < 16 {
+            return Err(Truncated);
+        }
+        let mut r = Reader { b: &bytes[..bytes.len() - 4], pos: 8 };
+        let version = r.u32()?;
+        if version != SAMPLES_FORMAT_VERSION {
+            return Err(UnsupportedVersion { found: version, supported: SAMPLES_FORMAT_VERSION });
+        }
+        let stored = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().expect("4 bytes"));
+        if crc32(&bytes[..bytes.len() - 4]) != stored {
+            return Err(Checksum);
+        }
+        let nr = r.u32()? as usize;
+        if nr == 0 || nr > MAX_RUNS {
+            return Err(Invalid("run count"));
+        }
+        let runs = (0..nr).map(|_| read_reference(&mut r)).collect::<Result<Vec<_>, _>>()?;
+        let ng = r.u32()? as usize;
+        let mut groups = Vec::new();
+        let mut total = 0usize;
+        for _ in 0..ng {
+            let target = [r.f32()?, r.f32()?];
+            let run = r.u32()?;
+            let rejected = r.u32()? as usize;
+            let n = r.u32()? as usize;
+            total += n;
+            if !target.iter().all(|v| v.is_finite()) || run as usize >= nr || total > MAX_SAMPLES {
+                return Err(Invalid("dot"));
+            }
+            if groups.iter().any(|g: &Group| g.run == run && same_target(g.target, target)) {
+                return Err(Invalid("duplicate dot"));
+            }
+            let mut samples = Vec::with_capacity(n.min(4096));
+            let mut patches = Vec::with_capacity(n.min(4096));
+            for _ in 0..n {
+                samples.push(read_features(&mut r)?);
+                patches.push(read_patch(&mut r)?);
+            }
+            groups.push(Group { target, run, samples, patches, rejected });
+        }
+        let rest = r.b.len() - r.pos;
+        if rest != 0 {
+            return Err(TrailingBytes(rest));
+        }
+        let reference = *runs.last().expect("at least one run");
+        Ok(Self { reference, config, groups, runs })
+    }
+}
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1170,6 +1743,7 @@ pub(crate) mod tests {
             reference_id: r.id,
             features: LandmarkFeatures { eyes, yaw: 0.0, pitch, roll: 0.0, head_position: [0.45, 0.4], log_scale: (90.0f32 / 1280.0).ln() },
             quality: LandmarkQuality { confidence: 1.0, ..LandmarkQuality::default() },
+            patch: None,
         }
     }
 
@@ -1196,16 +1770,90 @@ pub(crate) mod tests {
         // is worse; equal when every fold picks the same model).
         assert!(nested >= rep.mean_error * 0.95, "{nested} vs {}", rep.mean_error);
         assert_eq!(rep.nested_choices.len(), 13);
-        assert!(!rep.feature_set.has_head(), "no head terms without head motion: {}", rep.feature_set.name());
+        // Head rotation is preferred by default, but without head motion it must stay at zero.
+        for (input, c) in &rep.coefficients {
+            if input.is_head() {
+                assert!(c[0].abs() < 0.05 && c[1].abs() < 0.05, "{input:?} {c:?} without head motion");
+            }
+        }
+        // Accepted against the constant baseline by a wide margin.
+        assert!(rep.baseline_error > 0.25 && nested < 0.25 * rep.baseline_error, "{}", rep.baseline_error);
         // Predicts a new frame near its target.
         let mut rng = Rng(99);
         let obs = observation(cal.reference(), [0.4, 0.6], &mut rng, 0.0, 0.25);
         let p = cal.predict(&obs.features).unwrap();
         assert!((p.pos[0] - 0.4).abs() < 0.03 && (p.pos[1] - 0.6).abs() < 0.03, "{:?}", p.pos);
         assert!(p.extrapolation >= 1.0);
-        assert_eq!(b.nested_loto_error(), rep.nested_mean_error);
+        assert!((b.nested_loto_error().unwrap() - nested).abs() < 1e-6);
     }
 
+    #[test]
+    fn several_runs_pool_by_position_and_persist() {
+        let r1 = reference();
+        let mut r2 = LandmarkReference { openness: [0.27, 0.29], pose: [0.02, 0.2, 0.0], ..r1 };
+        r2.id = r2.compute_id();
+        let mut b = LandmarkCalibrationBuilder::new(r1, LandmarkCalibrationConfig::default());
+        let mut rng = Rng(5);
+        for t in DOTS {
+            for _ in 0..5 {
+                b.add_sample(t, &observation(&r1, t, &mut rng, 0.004, 0.25)).unwrap();
+            }
+        }
+        b.begin_run(r1); // same reference, but the current run has samples: a new run starts
+        assert_eq!(b.run_count(), 2);
+        b.discard_current_run();
+        assert_eq!(b.run_count(), 1);
+        b.begin_run(r2);
+        assert_eq!(b.run_count(), 2);
+        // The old run's observations no longer match.
+        assert!(matches!(b.add_sample(DOTS[0], &observation(&r1, DOTS[0], &mut rng, 0.0, 0.25)), Err(LandmarkCalibrationError::ReferenceMismatch { .. })));
+        for t in DOTS {
+            for _ in 0..5 {
+                b.add_sample(t, &observation(&r2, t, &mut rng, 0.004, 0.2)).unwrap();
+            }
+        }
+        assert_eq!(b.target_count(), 13);
+        assert_eq!(b.samples_for(DOTS[0]), 5);
+        assert_eq!(b.sample_count(), 130);
+        let (cal, rep) = b.fit().unwrap();
+        assert_eq!(rep.runs, 2);
+        assert_eq!(rep.targets.len(), 13);
+        assert!(rep.targets.iter().all(|t| t.samples_used == 10));
+        assert_eq!(cal.reference().id, r2.id);
+        assert_eq!(rep.nested_choices.len(), 13, "one fold per position, not per (run, dot)");
+        assert!(!rep.nested_skipped && rep.fit_seconds >= 0.0);
+        // Leave-one-run-out: two runs of the same gaze model generalise to each other.
+        let e = rep.run_out_error.unwrap();
+        assert!(e < 0.06 && rep.run_out_rms_xy.is_some(), "{e}");
+        assert!(builder(5, 0.004, 9).fit().unwrap().1.run_out_error.is_none());
+
+        // Persistence: same samples, same fit.
+        let bytes = b.to_bytes();
+        let back = LandmarkCalibrationBuilder::from_bytes(&bytes, LandmarkCalibrationConfig::default()).unwrap();
+        assert_eq!(back.groups, b.groups);
+        assert_eq!(back.runs, b.runs);
+        assert_eq!(back.reference().id, r2.id);
+        let (cal2, _) = back.fit().unwrap();
+        assert_eq!(cal2.to_bytes(), cal.to_bytes());
+        // Corruption and truncation are detected.
+        let mut bad = bytes.clone();
+        bad[20] ^= 1;
+        assert_eq!(LandmarkCalibrationBuilder::from_bytes(&bad, LandmarkCalibrationConfig::default()).err(), Some(CalibrationDecodeError::Checksum));
+        assert!(LandmarkCalibrationBuilder::from_bytes(&bytes[..bytes.len() - 9], LandmarkCalibrationConfig::default()).is_err());
+        assert_eq!(LandmarkCalibrationBuilder::from_bytes(&cal.to_bytes(), LandmarkCalibrationConfig::default()).err(), Some(CalibrationDecodeError::BadMagic));
+    }
+
+    #[test]
+    fn nested_error_is_skipped_beyond_the_time_budget() {
+        let mut b = builder(6, 0.004, 3);
+        b.config.nested_budget_seconds = 0.0;
+        let (_, rep) = b.fit().unwrap();
+        assert!(rep.nested_skipped && rep.nested_mean_error.is_none() && rep.nested_choices.is_empty());
+        assert!(rep.honest_error() == rep.mean_error);
+        b.config.nested_budget_seconds = 60.0;
+        let (_, rep) = b.fit().unwrap();
+        assert!(!rep.nested_skipped && rep.nested_mean_error.is_some());
+    }
     #[test]
     fn nested_error_has_no_leakage() {
         // Nested error equals refitting from scratch without each dot (selection included) and
@@ -1218,14 +1866,15 @@ pub(crate) mod tests {
             sub.clear_target(t);
             sub.config.nested = false;
             sub.config.max_mean_error = f32::INFINITY;
+            sub.config.max_relative_error = f32::INFINITY;
             sub.config.min_targets = 3;
             let (cal, _) = sub.fit().unwrap();
             let g = &b.groups[k];
             let (kept, _) = clean_group(g, &b.config);
             let e: f64 = kept
                 .iter()
-                .map(|f| {
-                    let p = cal.predict(f).unwrap().pos;
+                .map(|&i| {
+                    let p = cal.predict(&g.samples[i]).unwrap().pos;
                     (p[0] - f64::from(t[0])).hypot(p[1] - f64::from(t[1]))
                 })
                 .sum::<f64>()
@@ -1243,6 +1892,7 @@ pub(crate) mod tests {
             }
         }
         bad.config.max_mean_error = f32::INFINITY;
+        bad.config.max_relative_error = f32::INFINITY;
         let (_, rep_bad) = bad.fit().unwrap();
         for (k, (a, c)) in rep.targets.iter().zip(&rep_bad.targets).enumerate() {
             if k != 3 {
@@ -1419,12 +2069,77 @@ pub(crate) mod tests {
         tampered.model.scale[0] = 0.0;
         assert!(LandmarkCalibration::from_bytes(&tampered.to_bytes()).is_err());
         // Future version.
-        let mut v2 = bytes.clone();
-        v2[8] = 2;
-        let n = v2.len();
-        let crc = crc32(&v2[..n - 4]);
-        v2[n - 4..].copy_from_slice(&crc.to_le_bytes());
-        assert_eq!(LandmarkCalibration::from_bytes(&v2), Err(CalibrationDecodeError::UnsupportedVersion { found: 2, supported: 1 }));
+        let mut v3 = bytes.clone();
+        v3[8] = 3;
+        let n = v3.len();
+        let crc = crc32(&v3[..n - 4]);
+        v3[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(LandmarkCalibration::from_bytes(&v3), Err(CalibrationDecodeError::UnsupportedVersion { found: 3, supported: 2 }));
+        // Version 1 (no appearance block) is still read.
+        let mut v1 = bytes[..bytes.len() - 8].to_vec();
+        v1[8] = 1;
+        let crc = crc32(&v1);
+        v1.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(LandmarkCalibration::from_bytes(&v1).unwrap(), cal);
+    }
+
+    /// Synthetic eye patch: a fixed texture plus `gaze_y` times a vertical-gaze pattern.
+    fn patch(gaze_y: f32, rng: &mut Rng) -> EyePatch {
+        let mut p = [0.0f32; PATCH_LEN];
+        for (i, v) in p.iter_mut().enumerate() {
+            let (x, y) = ((i % 20) as f32, ((i / 20) % 12) as f32);
+            *v = (0.7 * x).sin() + (0.4 * y).cos() + gaze_y * (y - 5.5) / 3.0 + 0.05 * rng.normal() as f32;
+        }
+        EyePatch(p)
+    }
+
+    #[test]
+    fn appearance_inputs_carry_vertical_gaze_and_roundtrip() {
+        // Iris across carries no vertical information here; only the patch does. (Generous time
+        // budget: unoptimised test builds are slow.)
+        let r = reference();
+        let mut b = LandmarkCalibrationBuilder::new(r, LandmarkCalibrationConfig { nested_budget_seconds: 600.0, ..LandmarkCalibrationConfig::default() });
+        let mut rng = Rng(21);
+        for t in DOTS {
+            for _ in 0..8 {
+                let mut obs = observation(&r, t, &mut rng, 0.004, 0.25);
+                for e in &mut obs.features.eyes {
+                    e.iris[1] = -0.03 + 0.01 * rng.normal() as f32;
+                    e.openness = 0.28;
+                }
+                obs.patch = Some(patch(t[1], &mut rng));
+                b.add_sample(t, &obs).unwrap();
+            }
+        }
+        let (cal, rep) = b.fit().unwrap();
+        assert!(cal.uses_appearance() && rep.feature_set.has_appearance(), "{}", rep.feature_set.name());
+        let [_, ry] = rep.nested_rms_xy.unwrap();
+        assert!(ry < 0.05, "vertical nested rms {ry}");
+        // Every fold chose a model with appearance (each with its own basis, from its own dots).
+        assert!(rep.nested_choices.iter().all(|(s, _)| s.has_appearance()));
+        let mut obs = observation(&r, [0.4, 0.7], &mut rng, 0.0, 0.25);
+        obs.features.eyes.iter_mut().for_each(|e| e.iris[1] = -0.03);
+        obs.patch = Some(patch(0.7, &mut rng));
+        let p = cal.predict_observation(&obs).unwrap();
+        assert!((p.pos[1] - 0.7).abs() < 0.06, "{:?}", p.pos);
+        // Without the patch the prediction still exists (mean appearance).
+        assert!(cal.predict(&obs.features).is_some());
+        // Format version 2 round trip with the basis.
+        let back = LandmarkCalibration::from_bytes(&cal.to_bytes()).unwrap();
+        assert_eq!(back, cal);
+        // Samples with patches persist (quantised to 1/1024).
+        let bb = LandmarkCalibrationBuilder::from_bytes(&b.to_bytes(), LandmarkCalibrationConfig::default()).unwrap();
+        let (p0, p1) = (b.groups[0].patches[0].unwrap(), bb.groups[0].patches[0].unwrap());
+        assert!(p0.0.iter().zip(&p1.0).all(|(a, c)| (a - c).abs() <= 0.5 / 1024.0 + 1e-6));
+        // Observations without patches fall back to the sets without appearance.
+        let mut nb = LandmarkCalibrationBuilder::new(r, LandmarkCalibrationConfig::default());
+        for t in DOTS {
+            for _ in 0..4 {
+                nb.add_sample(t, &observation(&r, t, &mut rng, 0.004, 0.25)).unwrap();
+            }
+        }
+        let (c2, _) = nb.fit().unwrap();
+        assert!(!c2.uses_appearance());
     }
 
     #[test]

@@ -4,7 +4,15 @@
 //! * `begin_reference_capture` (at the first calibration dot) → a later frame's output carries
 //!   `new_reference`; create a [`LandmarkCalibrationBuilder`] with it;
 //! * feed collect-phase `observation`s to the builder, `fit`, `set_calibration`;
-//! * afterwards every frame's output carries a filtered [`GazeEstimate`].
+//! * afterwards every frame's output carries a filtered [`GazeEstimate`];
+//! * `cancel_reference_capture` abandons a calibration session and restores the previous
+//!   calibration;
+//! * to add a run to earlier ones: keep the builder (or restore it with
+//!   `LandmarkCalibrationBuilder::from_bytes`), `begin_reference_capture`, and on
+//!   `new_reference` call `builder.begin_run(reference)` instead of creating a new builder.
+//!
+//! [`LandmarkGazeTracker::process`] attaches the frame's eye patch ([`EyePatch`]) to each
+//! observation; with [`GazeEstimator`] alone pass it through [`GazeEstimator::step_with_patch`].
 //!
 //! All the logic after the model runs lives in [`GazeEstimator`], which works on
 //! [`FaceLandmarks`] and needs no model file (tests, offline replays).
@@ -14,6 +22,7 @@ use std::path::Path;
 use gaze_core::{GazeFilter, TemporalConfig, TrackingState};
 use gaze_types::{FaceBox, GazeEstimate};
 
+use crate::appearance::EyePatch;
 use crate::calibration::LandmarkCalibration;
 use crate::detector::{DetectorOptions, EyeLandmarks, FaceLandmarks, LandmarkDetector};
 use crate::error::LandmarkError;
@@ -129,6 +138,10 @@ pub struct LandmarkObservation {
     pub features: LandmarkFeatures,
     /// Quality (blink frames are reported with `blink` set and confidence 0).
     pub quality: LandmarkQuality,
+    /// Both eyes' appearance patches (see [`EyePatch`]); set by
+    /// [`LandmarkGazeTracker::process`], `None` from [`GazeEstimator::step`] or when an eye's
+    /// corners are degenerate.
+    pub patch: Option<EyePatch>,
 }
 
 /// One eye for the camera-preview overlay (frame pixels).
@@ -236,6 +249,16 @@ pub struct GazeEstimator {
     /// (time, confidence, bias covariance) of the last measurement that updated the filter.
     last_meas: Option<(f64, f32, [[f64; 2]; 2])>,
     last_face_t: Option<f64>,
+    /// What `begin_reference_capture` replaced (calibration, reference, blink baseline), for
+    /// `cancel_reference_capture`; dropped when a calibration is installed or cleared.
+    stashed: Option<Stash>,
+}
+
+#[derive(Debug, Clone)]
+struct Stash {
+    calibration: Option<LandmarkCalibration>,
+    reference: Option<LandmarkReference>,
+    baseline: [Option<f32>; 2],
 }
 
 fn smoothstep(x: f32) -> f32 {
@@ -271,6 +294,7 @@ impl GazeEstimator {
             last_t: None,
             last_meas: None,
             last_face_t: None,
+            stashed: None,
         }
     }
 
@@ -308,20 +332,41 @@ impl GazeEstimator {
             self.last_meas = None;
         }
         self.calibration = Some(calibration);
+        self.stashed = None;
     }
 
     /// Removes the calibration (the reference stays).
     pub fn clear_calibration(&mut self) {
         self.calibration = None;
+        self.stashed = None;
         self.filter.reset();
         self.last_meas = None;
     }
 
     /// Starts a reference capture over the next `reference_frames` frames with both eyes valid;
-    /// drops any calibration (it belongs to the old reference).
+    /// sets the loaded calibration aside (it belongs to the old reference) until a new one is
+    /// installed, or [`Self::cancel_reference_capture`] restores it.
     pub fn begin_reference_capture(&mut self) {
+        let stash = self.stashed.take().unwrap_or(Stash { calibration: self.calibration.clone(), reference: self.reference, baseline: self.baseline });
         self.clear_calibration();
+        self.stashed = Some(stash);
         self.capture = Some(Capture::default());
+    }
+
+    /// Abandons a calibration session started with [`Self::begin_reference_capture`]: stops a
+    /// capture still in progress and restores the calibration, reference and open-eye baseline
+    /// that were active before it (also after the capture completed, as long as no calibration
+    /// was installed or cleared since). Returns whether anything was restored or stopped. The
+    /// model stays loaded; the temporal filter restarts.
+    pub fn cancel_reference_capture(&mut self) -> bool {
+        let was_capturing = self.capture.take().is_some();
+        let Some(s) = self.stashed.take() else { return was_capturing };
+        self.reference = s.reference;
+        self.baseline = s.baseline;
+        self.filter.reset();
+        self.last_meas = None;
+        self.calibration = s.calibration;
+        true
     }
 
     /// True while a reference capture is in progress.
@@ -341,6 +386,12 @@ impl GazeEstimator {
     /// frame's size in pixels, `face` the OS box passed with this frame (debug only), `t`
     /// monotonic seconds.
     pub fn step(&mut self, landmarks: Option<&FaceLandmarks>, frame_size: [u32; 2], face: Option<FaceBox>, t: f64) -> LandmarkFrameOutput {
+        self.step_with_patch(landmarks, None, frame_size, face, t)
+    }
+
+    /// [`Self::step`] with the frame's eye patch (needed by calibrations with appearance inputs;
+    /// [`EyePatch::extract`] computes it from the frame and the landmarks).
+    pub fn step_with_patch(&mut self, landmarks: Option<&FaceLandmarks>, patch: Option<EyePatch>, frame_size: [u32; 2], face: Option<FaceBox>, t: f64) -> LandmarkFrameOutput {
         let mut out = LandmarkFrameOutput { timestamp: t, ..LandmarkFrameOutput::default() };
         out.debug.face_box = face.filter(|b| [b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite()));
         let t_ok = t.is_finite();
@@ -401,7 +452,7 @@ impl GazeEstimator {
                 out.new_reference = Some(r);
             }
         }
-        let obs = LandmarkObservation { timestamp: t, reference_id: self.reference.map_or(0, |r| r.id), features: f, quality: out.quality };
+        let obs = LandmarkObservation { timestamp: t, reference_id: self.reference.map_or(0, |r| r.id), features: f, quality: out.quality, patch };
         out.observation = Some(obs);
         if q.blink {
             self.coast(t, &mut out, Some(0.0));
@@ -466,7 +517,7 @@ impl GazeEstimator {
         let q = &obs.quality;
         if q.confidence > 0.05
             && t.is_finite()
-            && let Some(pred) = cal.predict_with(&obs.features, self.config.head_terms)
+            && let Some(pred) = cal.predict_with_patch(&obs.features, obs.patch.as_ref(), self.config.head_terms)
         {
             let single = !(q.eye_valid[0] && q.eye_valid[1]);
             let k = 1.0 / f64::from(q.confidence.max(0.05)) * if single { 2.0 } else { 1.0 };
@@ -571,6 +622,12 @@ impl LandmarkGazeTracker {
         self.estimator.begin_reference_capture();
     }
 
+    /// Abandons a calibration session without reloading the model (see
+    /// [`GazeEstimator::cancel_reference_capture`]): the previous calibration stays usable.
+    pub fn cancel_reference_capture(&mut self) -> bool {
+        self.estimator.cancel_reference_capture()
+    }
+
     /// True while a reference capture is in progress.
     pub fn is_capturing_reference(&self) -> bool {
         self.estimator.is_capturing_reference()
@@ -582,8 +639,9 @@ impl LandmarkGazeTracker {
         self.estimator.reset();
     }
 
-    /// Consecutive frames on which the model failed (an app may fall back to the classical
-    /// tracker when this keeps growing).
+    /// Consecutive frames on which the model failed to run (inference error, reported in
+    /// [`LandmarkFrameOutput::fault`]); reset to 0 by the next successful frame, including one
+    /// without a face. An app may fall back to another tracker when this keeps growing.
     pub fn consecutive_faults(&self) -> u32 {
         self.faults
     }
@@ -596,7 +654,8 @@ impl LandmarkGazeTracker {
         match self.detector.detect(frame, face) {
             Ok(l) => {
                 self.faults = 0;
-                self.estimator.step(l, size, face, t)
+                let patch = l.and_then(|l| EyePatch::extract(&frame, &l.right_eye, &l.left_eye));
+                self.estimator.step_with_patch(l, patch, size, face, t)
             }
             Err(e) => {
                 self.faults = self.faults.saturating_add(1);
@@ -676,6 +735,46 @@ mod tests {
         g
     }
 
+    #[test]
+    fn cancelled_reference_capture_restores_the_calibration() {
+        let mut g = calibrated();
+        let cal = g.calibration().cloned().unwrap();
+        let reference = *g.reference().unwrap();
+        let mut rng = Rng(8);
+        // Cancel while capturing.
+        g.begin_reference_capture();
+        assert!(g.calibration().is_none() && g.is_capturing_reference());
+        let out = g.step(Some(&face([0.5, 0.5], 1.0, &mut rng)), [1280, 720], None, 30.0);
+        assert!(out.gaze.is_none());
+        assert!(g.cancel_reference_capture());
+        assert!(!g.is_capturing_reference());
+        assert_eq!(g.calibration(), Some(&cal));
+        assert_eq!(g.reference(), Some(&reference));
+        let mut last = None;
+        for k in 0..10 {
+            last = g.step(Some(&face([0.3, 0.7], 1.0, &mut rng)), [1280, 720], None, 31.0 + f64::from(k) / 30.0).gaze;
+        }
+        assert!(last.is_some_and(|e| (e.pos[0] - 0.3).abs() < 0.06), "{last:?}");
+        // Cancel after the capture completed (calibration session abandoned before fitting).
+        g.begin_reference_capture();
+        let mut t = 40.0;
+        while g.is_capturing_reference() {
+            t += 1.0 / 30.0;
+            g.step(Some(&face([0.5, 0.5], 0.9, &mut rng)), [1280, 720], None, t);
+        }
+        assert!(g.reference().unwrap().id != reference.id);
+        assert!(g.cancel_reference_capture());
+        assert_eq!(g.reference(), Some(&reference));
+        assert_eq!(g.calibration(), Some(&cal));
+        // Nothing to cancel.
+        assert!(!g.cancel_reference_capture());
+        // A newly installed calibration is not undone by a later cancel.
+        g.begin_reference_capture();
+        g.set_calibration(cal.clone());
+        g.cancel_reference_capture();
+        assert!(!g.is_capturing_reference());
+        assert_eq!(g.calibration(), Some(&cal));
+    }
     #[test]
     fn lifecycle_reference_calibration_and_gaze() {
         let mut g = calibrated();

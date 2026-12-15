@@ -22,6 +22,11 @@
 //!    calibration ([LandmarkCalibrationBuilder] → [LandmarkCalibration]: standardised ridge,
 //!    model selection and nested leave-one-dot-out error, anisotropic error covariance) and
 //!    gaze-core's Kalman filter. Same lifecycle as gaze-core's GazeTracker.
+//! 6. **Eye appearance** ([EyePatch]): each eye resampled into a small canonical patch from its
+//!    two corners, normalised; the calibration fits a principal-component basis on its own frames
+//!    and uses the leading components as extra regression inputs ([FeatureSet::APPEARANCE], on by
+//!    default). On the dense recordings this roughly halved the error on held-out runs, most of
+//!    it vertical. Calibrations can pool several runs ([LandmarkCalibrationBuilder::begin_run]).
 //!
 //! # Conventions
 //!
@@ -32,8 +37,9 @@
 //! # Colour
 //!
 //! The model was trained on RGB. Grayscale frames are fed as R = G = B = luma ([`Frame::Gray`]);
-//! an RGB frame can be passed as [`Frame::Rgb`] with no other change. Expect a modest gain from
-//! real colour (skin/lip/sclera contrast is partly chromatic), mostly in presence robustness and
+//! an RGB frame can be passed as [`Frame::Rgb`], or the camera's planar 4:2:0 as
+//! [`Frame::Yuv420`] (converted only inside the crops: about 0.3-0.4 ms over gray instead of a
+//! full-frame pass). Expect a modest gain from real colour (skin/lip/sclera contrast is partly chromatic), mostly in presence robustness and
 //! lip/oval points, less on the eye corners, which are luminance edges.
 //!
 //! # Threading
@@ -49,6 +55,7 @@
 
 #![warn(missing_docs)]
 
+mod appearance;
 mod calibration;
 mod detector;
 mod error;
@@ -68,8 +75,9 @@ pub use detector::{
 pub use calibration::{
     CALIBRATION_FORMAT_VERSION, CALIBRATION_MAGIC, Candidate, CalibrationDecodeError, LandmarkCalibration,
     LandmarkCalibrationBuilder, LandmarkCalibrationConfig, LandmarkCalibrationError, LandmarkCalibrationReport,
-    LandmarkPrediction, TargetReport,
+    LandmarkPrediction, SAMPLES_FORMAT_VERSION, SAMPLES_MAGIC, TargetReport,
 };
+pub use appearance::{APPEARANCE_COMPONENTS, EyePatch, PATCH, PATCH_LEN, PatchSpec, eye_patch};
 pub use error::LandmarkError;
 pub use features::{EyeFeatures, FeatureSet, Input, LandmarkFeatures};
 pub use gaze::{
@@ -77,7 +85,7 @@ pub use gaze::{
     LandmarkReference, LandmarkTrackerConfig,
 };
 pub use gaze_core::{CalibrationQuality, GazeFilter, TemporalConfig, TrackingState};
-pub use frame::{Frame, sample_crop_nchw};
+pub use frame::{Frame, sample_crop_nchw, yuv_to_rgb};
 pub use geometry::{RotatedRect, rect_from_face_box, rect_from_points};
 pub use mesh::HeadPose;
 pub use winml::{ActiveDevice, DevicePreference};
