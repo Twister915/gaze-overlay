@@ -46,6 +46,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, HBITMAP};
+use windows::Win32::UI::WindowsAndMessaging::{IMAGE_BITMAP, STM_SETIMAGE, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE};
 
 use crate::settings_layout::{self, Item, Kind, Page, ids};
 use crate::settings_model::SLIDER_STEPS;
@@ -245,6 +247,8 @@ const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_CONTROLPARENT.0 | WS_EX_
 const SS_NOPREFIX: u32 = 0x80;
 /// `SS_PATHELLIPSIS`: shorten a long path in the middle.
 const SS_PATHELLIPSIS: u32 = 0x8000;
+/// `SS_BITMAP | SS_CENTERIMAGE`: a static control showing a bitmap, which keeps its size.
+const SS_BITMAP_CENTRED: u32 = 0x0E | 0x200;
 /// `TBM_GETPOS` (`WM_USER`).
 const TBM_GETPOS: u32 = 0x400;
 /// Extra height of a drop-down list below its box, logical pixels.
@@ -381,6 +385,11 @@ pub struct SettingsWindow {
     icon: HICON,
     dpi: u32,
     page: Page,
+    /// The QR code shown, and the bitmap drawn of it at the current DPI.
+    qr: Option<crate::qr::QrCode>,
+    qr_bitmap: HBITMAP,
+    /// The window is kept out of screen captures.
+    capture_excluded: bool,
 }
 
 impl SettingsWindow {
@@ -413,6 +422,9 @@ impl SettingsWindow {
             // SAFETY: our window.
             dpi: unsafe { GetDpiForWindow(hwnd) }.max(96),
             page: Page::Camera,
+            qr: None,
+            qr_bitmap: HBITMAP::default(),
+            capture_excluded: false,
         };
         DIALOG.with(|c| c.set(hwnd.0 as isize));
         win.create_controls(hinst)?;
@@ -469,6 +481,7 @@ impl SettingsWindow {
                 Kind::NumberEdit => (WC_EDITW, (ES_AUTOHSCROLL | ES_NUMBER) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE.0),
                 Kind::ReadOnly => (WC_EDITW, (ES_AUTOHSCROLL | ES_READONLY) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE.0),
                 Kind::List => (WC_LISTVIEWW, LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP.0, WS_EX_CLIENTEDGE.0),
+                Kind::Image => (WC_STATICW, SS_BITMAP_CENTRED, 0),
             };
             let text = HSTRING::from(item.text.as_str());
             // SAFETY: as above; created hidden (no WS_VISIBLE), shown per page.
@@ -635,6 +648,8 @@ impl SettingsWindow {
         }
         self.update_page_brush();
         self.check_tab_area();
+        // The QR code is drawn in device pixels: again at the new size.
+        self.draw_qr();
     }
 
     /// Measures the colour of the tab page (the visual style's, which is not a system colour)
@@ -866,6 +881,66 @@ impl SettingsWindow {
         self.get(id).map_or(0, |h| (unsafe { SendMessageW(h, HKM_GETHOTKEY, None, None) }.0 & 0xFFFF) as u16)
     }
 
+    /// Shows `qr` in the picture control (or nothing), drawn at the window's DPI.
+    pub fn set_qr(&mut self, qr: Option<&crate::qr::QrCode>) {
+        if self.qr.as_ref() == qr {
+            return;
+        }
+        self.qr = qr.cloned();
+        self.draw_qr();
+    }
+
+    /// Draws [`Self::qr`] into a bitmap the size of the picture control: dark modules on white,
+    /// whole device pixels per module, with at least the four-module quiet zone.
+    fn draw_qr(&mut self) {
+        let Some(h) = self.get(ids::PHONE_QR) else { return };
+        let Some(i) = self.index.get(&ids::PHONE_QR).copied() else { return };
+        let r = settings_layout::scale(self.controls[i].item.rect, self.dpi);
+        let new = match &self.qr {
+            Some(qr) => qr_bitmap(qr, r[2].max(1), r[3].max(1)),
+            None => HBITMAP::default(),
+        };
+        // SAFETY: STM_SETIMAGE to our own static control; a 24-bit bitmap is used as given (no
+        // copy), so the previous one, ours, is deleted once it is no longer selected.
+        unsafe {
+            SendMessageW(h, STM_SETIMAGE, Some(WPARAM(IMAGE_BITMAP.0 as usize)), Some(LPARAM(new.0 as isize)));
+            if !self.qr_bitmap.is_invalid() {
+                let _ = DeleteObject(self.qr_bitmap.into());
+            }
+        }
+        self.qr_bitmap = new;
+    }
+
+    /// Paints the window and every control now, before returning (so that, for example, the
+    /// pairing code is gone from the screen before captures may see the window again).
+    pub fn repaint_now(&self) {
+        use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+        // SAFETY: our own window; synchronous WM_PAINT to it and its children.
+        let _ = unsafe { RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN) };
+    }
+
+    /// Keeps the window out of screen captures, screen sharing and recordings (Windows 10
+    /// version 2004 or later; older versions show it black instead), or not. True when the
+    /// window is now excluded or blacked out.
+    pub fn set_capture_excluded(&mut self, exclude: bool) -> bool {
+        if exclude == self.capture_excluded {
+            return exclude;
+        }
+        // SAFETY: our own top-level window.
+        let ok = unsafe {
+            if exclude {
+                SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE).or_else(|_| SetWindowDisplayAffinity(self.hwnd, WDA_MONITOR)).is_ok()
+            } else {
+                SetWindowDisplayAffinity(self.hwnd, WDA_NONE).is_ok()
+            }
+        };
+        if !ok {
+            tracing::warn!("settings window: could not {} screen capture", if exclude { "exclude it from" } else { "allow" });
+        }
+        self.capture_excluded = exclude && ok;
+        self.capture_excluded
+    }
+
     /// Fills the Advanced table: only changed cells are written; the selection stays.
     pub fn set_rows(&mut self, rows: Vec<[String; 4]>) {
         let Some(list) = self.get(ids::ADV_LIST) else { return };
@@ -935,7 +1010,64 @@ impl Drop for SettingsWindow {
             if !self.icon.is_invalid() {
                 let _ = DestroyIcon(self.icon);
             }
+            if !self.qr_bitmap.is_invalid() {
+                let _ = DeleteObject(self.qr_bitmap.into());
+            }
         }
+    }
+}
+
+/// The module size in device pixels for a `size`-module symbol in a `w` x `h` picture: whole
+/// pixels, with the four-module quiet zone on every side.
+pub fn qr_module_pixels(size: usize, w: i32, h: i32) -> i32 {
+    (w.min(h) / (size as i32 + 8)).max(1)
+}
+
+/// A `w` x `h` 24-bit bitmap: white, with `qr` centred in it.
+fn qr_bitmap(qr: &crate::qr::QrCode, w: i32, h: i32) -> HBITMAP {
+    let size = qr.size();
+    let m = qr_module_pixels(size, w, h);
+    let side = m * size as i32;
+    let (x0, y0) = ((w - side) / 2, (h - side) / 2);
+    let stride = ((w * 3 + 3) & !3) as usize;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            // Negative: rows top-down.
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a DIB section of the size described; `bits` receives its pixel memory, which
+    // holds `stride * h` bytes and is written only within that.
+    unsafe {
+        let Ok(bmp) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else { return HBITMAP::default() };
+        if bits.is_null() {
+            let _ = DeleteObject(bmp.into());
+            return HBITMAP::default();
+        }
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), stride * h as usize);
+        pixels.fill(0xFF);
+        for y in 0..h {
+            let my = y - y0;
+            if my < 0 || my >= side {
+                continue;
+            }
+            let row = &mut pixels[y as usize * stride..y as usize * stride + w as usize * 3];
+            for x in 0..side {
+                if qr.dark((x / m) as usize, (my / m) as usize) {
+                    let p = ((x0 + x) * 3) as usize;
+                    row[p..p + 3].fill(0);
+                }
+            }
+        }
+        bmp
     }
 }
 
@@ -946,6 +1078,53 @@ mod snapshot;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The drawn pairing code reads back as the pairing string: the bitmap is read pixel by
+    /// pixel (no window), sampled at module centres, and decoded by the QR tests' independent
+    /// decoder. Only a real phone's camera shows that phones read it.
+    #[test]
+    fn drawn_qr_code_decodes() {
+        use windows::Win32::Graphics::Gdi::GetDIBits;
+        let text = "GZPAIR1;v=1;p=47474;a=192.168.1.20,10.0.0.5;k=LJNFUWS2LJNFUWS2LJNFUWS2LJNFUWS2LJNFUWS2LJNFUWS2LJNJBOHP";
+        let qr = crate::qr::QrCode::encode(text.as_bytes()).unwrap();
+        for side in [170, 255, 340] {
+            let bmp = qr_bitmap(&qr, side, side);
+            assert!(!bmp.is_invalid());
+            let stride = ((side * 3 + 3) & !3) as usize;
+            let mut pixels = vec![0u8; stride * side as usize];
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: side,
+                    biHeight: -side,
+                    biPlanes: 1,
+                    biBitCount: 24,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // SAFETY: a screen DC for the conversion, our bitmap (not selected anywhere), a
+            // buffer of the described size; everything released here.
+            let lines = unsafe {
+                let dc = GetDC(None);
+                let n = GetDIBits(dc, bmp, 0, side as u32, Some(pixels.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+                ReleaseDC(None, dc);
+                let _ = DeleteObject(bmp.into());
+                n
+            };
+            assert_eq!(lines, side);
+            let m = qr_module_pixels(qr.size(), side, side);
+            let origin = (side - m * qr.size() as i32) / 2;
+            assert!(origin >= 4 * m, "quiet zone at {side} px");
+            let dark = |x: i32, y: i32| pixels[y as usize * stride + x as usize * 3] < 128;
+            // The quiet zone is white.
+            assert!((0..side).all(|i| !dark(i, origin - 1) && !dark(origin - 1, i)));
+            let grid: Vec<Vec<bool>> = (0..qr.size() as i32).map(|r| (0..qr.size() as i32).map(|c| dark(origin + c * m + m / 2, origin + r * m + m / 2)).collect()).collect();
+            let decoded = crate::qr::tests::decoder::decode(&grid).unwrap_or_else(|e| panic!("{side} px: {e}"));
+            assert_eq!(decoded.data, text.as_bytes(), "{side} px");
+        }
+    }
 
     /// Creates the window hidden and checks that every control exists. Creates a (hidden)
     /// window, so it is not run by default.

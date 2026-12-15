@@ -25,6 +25,7 @@ use gaze_types::{FaceBox, GrayImage};
 use crate::backend::{MarkerColor, PreviewMarker};
 use crate::config::PostureModelSetting;
 use crate::engine::{EngineFit, EngineFrame, EngineInput, EngineKind, FitFailure, GazeEngine, PoolOutcome, PostureRefit, TouchUpFailure, TouchUpFit};
+use crate::phone::compare::Shared;
 use crate::landmark_pool::{PoolRun, RunPool, builder_for, describe_setup, head_movement_check, pool_decision, transfer_error};
 use crate::messages;
 use crate::pipeline::PipelineConfig;
@@ -362,7 +363,7 @@ impl GazeEngine for LandmarkEngine {
         let Some(b) = builder_for(runs, &self.calibration_config) else { return PostureRefit::Nothing };
         match fit_builder(&b) {
             Ok(mut f) => {
-                f.pool = Some(PoolOutcome { earlier: runs.len() - 1, total: runs.len(), fresh_start: false });
+                f.pool = Some(PoolOutcome { earlier: runs.len() - 1, total: runs.len(), fresh_start: false, run_out_error: None });
                 PostureRefit::Refitted(f)
             }
             Err(e) => PostureRefit::Failed(e),
@@ -541,6 +542,7 @@ fn fit_with_run_out(b: &LandmarkCalibrationBuilder) -> Result<(EngineFit, Option
                 dots_used: report.targets.iter().filter(|t| t.used).count(),
                 fit_seconds,
                 pool: None,
+                comparison: None,
                 head_movement: None,
             },
             report.run_out_error.filter(|e| e.is_finite()),
@@ -578,7 +580,8 @@ pub fn fit_pooled(pool: &RunPool, run: PoolRun, cfg: &LandmarkCalibrationConfig)
     let earlier = pool.earlier_for_new_run();
     if earlier.is_empty() {
         log_decision(format!("calibration runs: 0 earlier runs; new run alone: held-out error {solo_text}; decision: start a set with this run (1 run)"), false);
-        solo.pool = Some(PoolOutcome { earlier: 0, total: 1, fresh_start: false });
+        solo.pool = Some(PoolOutcome { earlier: 0, total: 1, fresh_start: false, run_out_error: None });
+        solo.comparison = Some(Shared::new(solo_builder));
         return Ok((solo, RunPool::from_runs(vec![run])));
     }
     let n = earlier.len();
@@ -618,12 +621,14 @@ pub fn fit_pooled(pool: &RunPool, run: PoolRun, cfg: &LandmarkCalibrationConfig)
             // The time of all three fits.
             let total_seconds = solo.fit_seconds + extra_seconds;
             if moved {
-                solo.pool = Some(PoolOutcome { earlier: 0, total: 1, fresh_start: true });
+                solo.pool = Some(PoolOutcome { earlier: 0, total: 1, fresh_start: true, run_out_error: None });
+                solo.comparison = Some(Shared::new(solo_builder));
                 solo.fit_seconds = total_seconds;
                 Ok((solo, RunPool::from_runs(vec![run])))
             } else {
                 p.fit_seconds = total_seconds;
-                p.pool = Some(PoolOutcome { earlier: n, total: n + 1, fresh_start: false });
+                p.pool = Some(PoolOutcome { earlier: n, total: n + 1, fresh_start: false, run_out_error: run_out });
+                p.comparison = Some(Shared::new(all_builder));
                 Ok((p, pool.with(run)))
             }
         }
@@ -639,7 +644,8 @@ pub fn fit_pooled(pool: &RunPool, run: PoolRun, cfg: &LandmarkCalibrationConfig)
                 ),
                 true,
             );
-            solo.pool = Some(PoolOutcome { earlier: n, total: n + 1, fresh_start: false });
+            solo.pool = Some(PoolOutcome { earlier: n, total: n + 1, fresh_start: false, run_out_error: None });
+            solo.comparison = Some(Shared::new(solo_builder));
             Ok((solo, pool.with(run)))
         }
     }
@@ -989,14 +995,15 @@ mod tests {
 
         run_into(&mut s, &synthetic_run(1, 20, [0.0; 2], false));
         let f = s.fit(&cfg).expect("first run fits");
-        assert_eq!(f.pool, Some(PoolOutcome { earlier: 0, total: 1, fresh_start: false }));
+        assert_eq!(f.pool, Some(PoolOutcome { earlier: 0, total: 1, fresh_start: false, run_out_error: None }));
         assert!(s.pool().is_empty(), "nothing committed before the shell accepts");
         s.commit();
         assert_eq!(s.pool().len(), 1);
 
         run_into(&mut s, &synthetic_run(2, 20, [0.0; 2], false));
         let f = s.fit(&cfg).expect("second run fits");
-        assert_eq!(f.pool, Some(PoolOutcome { earlier: 1, total: 2, fresh_start: false }));
+        assert_eq!(f.pool, Some(PoolOutcome { earlier: 1, total: 2, fresh_start: false, run_out_error: f.pool.and_then(|p| p.run_out_error) }));
+        assert!(f.pool.and_then(|p| p.run_out_error).is_some_and(|e| e.is_finite() && e > 0.0), "two runs report a leave-one-run-out error");
         s.commit();
         assert_eq!(s.pool().len(), 2);
 
@@ -1018,7 +1025,7 @@ mod tests {
         // The whole mapping shifted (camera moved): a fresh start with the new run only.
         run_into(&mut s, &synthetic_run(5, 20, [0.12, 0.08], false));
         let f = s.fit(&cfg).expect("moved run fits alone");
-        assert_eq!(f.pool, Some(PoolOutcome { earlier: 0, total: 1, fresh_start: true }));
+        assert_eq!(f.pool, Some(PoolOutcome { earlier: 0, total: 1, fresh_start: true, run_out_error: None }));
         s.commit();
         assert_eq!(s.pool().len(), 1);
         assert_eq!(s.pool().runs()[0].reference.id, crate::landmark_pool::tests::reference(5).id);

@@ -65,6 +65,11 @@ space after it. The most useful keys:
     "classical engine only" there: `anchor_lost_ncc`, `anchor_good_ncc`, `min_eye_quality`,
     `blink_ratio`, `reference_frames`, `face_box_eye_y` and `face_box_eye_dx`. The landmark
     tracker uses its own values for these.
+- **`[phone]`** (the iPhone tab; see [iPhone input](guide.md#iphone-input-optional) in the guide)
+  - `enabled`: use an iPhone (default `false`). While it is `false` no socket is opened.
+  - `port`: the UDP port to listen on (default 47474, range 1024 to 65535). A change needs a
+    new pairing, since the pairing string names the port.
+  - `source`: `"webcam"` (default) or `"iphone"`: which one draws the heatmap.
 - **`[calibration]`**
   - `reference_timeout_seconds`: how long the first dot waits for your eyes (default 10 s).
   - `head_movement_seconds`: the last step of a landmark calibration (default 10 s, 0 = off).
@@ -139,7 +144,8 @@ Options:
 
       --reset-calibration
           Forget the calibration of the tracker in use, then exit: deletes its
-          calibration.bin and calibration-samples.bin (every calibration run). The tray
+          calibration.bin and calibration-samples.bin (every calibration run), and the
+          iPhone calibration (phone-calibration.bin; the iPhone pairing stays). The tray
           menu's Reset calibration does the same while running. Use it after moving the
           camera, then calibrate again.
 
@@ -278,12 +284,74 @@ A worker thread, running just below normal priority, does the tracking:
    it with wgpu (DirectX 12, DirectComposition, premultiplied alpha). The window is
    transparent to clicks and never takes focus.
 
+### iPhone input
+
+The decision record is [docs/adr/0001-iphone-input.md](adr/0001-iphone-input.md) and the
+wire format is [docs/phone-protocol.md](phone-protocol.md), the source of truth for both ends.
+
+- **`gaze-phone`** (a library with no app state): the codec, pairing strings and codes, the
+  CNG cryptography (AES-256-GCM, HKDF), the replay window, the clock offset estimate, the PC's
+  session state machine (`session::Receiver`: HELLO and WELCOME, takeover, pending-session and
+  rate limits, time-outs, STATUS and BYE) and a phone simulator (`sim::PhoneSim`) that
+  builds real packets with the same codec, with either sign of the face's z position.
+- **`gaze-overlay/src/phone/`**:
+  - `worker.rs`: the `gaze-phone` thread. It owns the UDP socket, which is open only while the
+    input is on, a key is saved and something needs it (the overlay needs gaze, whichever source
+    draws it, so the phone stays connected for the next calibration; a calibration; or the
+    iPhone tab being open); it sends BYE before closing. It moves
+    capture times onto the app's clock, keeps a short history of frames, cuts the calibration
+    windows out of it, runs the fit on its own thread, gives live estimates (smoothed with
+    the same filter as the webcam) and checks gravity against the calibration's.
+  - `features.rs` and `fit.rs`: the gaze features (eye directions from the eye transforms,
+    `lookAtPoint`, the eight `eyeLook…` blendshapes and the head's position and direction,
+    as vector components only, so a flipped axis flips signs and the linear fit absorbs it)
+    and the fit: ridge regression from `gaze-landmarks`, feature set and ridge strength
+    chosen by leave-one-dot-out error, a nested leave-one-dot-out check, and a
+    leave-one-run-out error when runs are combined (the mean over every run and dot, as the
+    webcam averages it).
+  - `compare.rs`: the like-for-like comparison of the two sources, run on its own thread once
+    both calibrated. One definition for both: only the dot measurements (webcam run id, dot
+    position) that both have; one fold per dot position, and one per run when two runs or more
+    are shared, each a fresh selection and fit on the rest of the shared data only (through
+    `LandmarkCalibrationBuilder::comparison_fold` and `fit::comparison_fold`); the error of a
+    measurement is its frames' mean distance from the dot, and a figure is the mean over
+    measurements. A fold either source cannot score is dropped for both. Fewer than 6 shared
+    dot positions gives no comparison. Each iPhone run keeps the id of the webcam run recorded
+    with it, so older runs can take part. What still differs: each source cleans its own
+    frames (the iPhone keeps at most 12 per dot, spread evenly), and each keeps its own way of
+    choosing its model. The sources' own figures, acceptance and pooling are unchanged.
+  - `backend.rs`: `CombinedBackend` wraps the webcam backend. A calibration drives both on
+    the same dots; the results are joined, compared (`compare.rs`) in the log and on the
+    result card, and each side is saved on its own. The joined result is handed over a
+    second before the shell stops waiting (`calibration.compute_timeout_seconds`); a late
+    iPhone fit or comparison is left out and the card says so. Because the webcam's
+    calibration is saved as soon as its result is in, a run cancelled after that ends with a
+    banner saying it was kept. The comparison is logged only when the iPhone took part. The
+    source in use decides which estimates and status the overlay gets; nothing switches on
+    its own.
+  - `store.rs`: `phone-pairing.bin` (the key, protected with DPAPI for the current Windows
+    user) and `phone-calibration.bin` (versioned, bounded, written atomically; format 2 adds
+    each run's webcam run id, format 1 is still read). The webcam's files are never touched.
+  - `net.rs`: this PC's local IPv4 addresses for the pairing string, found by asking the
+    routing table (a UDP socket is connected to a documentation address; nothing is sent).
+- **`gaze-overlay/src/qr.rs`**: the QR encoder for the pairing code (byte mode, level M,
+  versions 1 to 10). Its tests check the Reed-Solomon code and the format and version bits
+  against published tables, and decode its output with a separate decoder written in the
+  tests. The settings window's drawing of it is decoded the same way.
+- The settings window's **iPhone** tab shows the code only on request, and every showing is a
+  new pairing key (`PhoneFiles::new_pairing`; protocol section 3.1), saved only once the code
+  could be built. While shown, it asks
+  for `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (falling back to `WDA_MONITOR`), so
+  screen sharing and recording leave the window out, and it hides the code after two minutes,
+  on a tab change and on close. On hiding, the window is repainted without the code before
+  captures are allowed again.
+
 Dependencies are kept minimal:
 
 - `wgpu`: rendering.
 - `windows`: Win32 and WinRT (Media Foundation camera capture, the WinRT face detector,
   the layered/click-through window, tray icon, hotkeys, monitors, GDI text, waitable timers,
-  thread priority). It is pinned to the exact version `wgpu` already uses, so it adds no
+  thread priority, and for the iPhone input CNG cryptography and DPAPI). It is pinned to the exact version `wgpu` already uses, so it adds no
   crate to the build.
 - `thiserror`: error types.
 - `tracing` and `tracing-subscriber`: logging.
@@ -325,6 +393,22 @@ The whole tracking and calibration chain has only been validated on **synthetic*
   by hand.
 
 Expect the first real sessions to need tuning in `[tracking]`.
+
+**iPhone input.** Tested only against the simulator in `gaze-phone`, over loopback
+(127.0.0.1, port 0): pairing, the session, a calibration with the iPhone and the webcam on the
+same dots, live estimates, saving, reset and unpair, with the face at positive and at negative
+z. The simulator's faces are synthetic and follow the specification, so these tests cannot
+show that a real iPhone sends what the specification says. Only a real phone can check:
+
+- that the QR code scans (the encoder and the drawn code are checked by a decoder in the
+  tests, not by a phone);
+- ARKit's real axes and signs for the face and eye transforms, `lookAtPoint` and gravity, and
+  which eye each `eyeLook…` blendshape belongs to;
+- the clock base of the capture times;
+- whether the eye transforms really follow the eyes, and how accurate the result is
+  compared with the webcam.
+
+There are no accuracy figures for the iPhone yet.
 
 ## First live run checklist
 

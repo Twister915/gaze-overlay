@@ -904,14 +904,14 @@ pub(crate) mod tests {
     #[test]
     fn result_card_text() {
         let notes = vec!["Added to 1 earlier run (2 in total).".to_string(), "Second note.".to_string()];
-        let ok = Ok(CalibrationSummary { mean_error: 0.025, grade: CalibrationGrade::Excellent, points_used: 12, points_total: 13, notes, touch_up: None });
+        let ok = Ok(CalibrationSummary { mean_error: 0.025, grade: CalibrationGrade::Excellent, points_used: 12, points_total: 13, notes, touch_up: None, run_out_error: None });
         let (title, body) = result_text(&ok, [1920.0, 1080.0]);
         assert_eq!(title, "Calibration: Excellent");
         assert!(body.contains("2.5%") && body.contains("about 1/40 of the screen") && body.contains("12 of 13"), "{body}");
         assert!(body.contains("about 38 px"), "{body}");
         assert!(!body.contains("To improve"), "{body}");
         assert!(body.ends_with("usable.\nAdded to 1 earlier run (2 in total).\nSecond note."), "notes last, one per line: {body}");
-        let poor = Ok(CalibrationSummary { mean_error: 0.1, grade: CalibrationGrade::Poor, points_used: 13, points_total: 13, notes: Vec::new(), touch_up: None });
+        let poor = Ok(CalibrationSummary { mean_error: 0.1, grade: CalibrationGrade::Poor, points_used: 13, points_total: 13, notes: Vec::new(), touch_up: None, run_out_error: None });
         let (title, body) = result_text(&poor, [1920.0, 1080.0]);
         assert_eq!(title, "Calibration: Poor");
         assert!(body.contains("1/10") && body.contains("To improve") && body.contains("eye level") && !body.contains("dots usable"), "{body}");
@@ -987,6 +987,7 @@ pub(crate) mod tests {
             points_total: 3,
             notes: Vec::new(),
             touch_up: Some(TouchUpSummary { before: 1.0 / 6.0, after: 0.1, applied: true, rough: false }),
+            run_out_error: None,
         });
         assert_eq!(result_text(&improved, s.screen), ("Re-centred".to_string(), "Was off by about 1/6 of the screen; now about 1/10.\nThe correction stays until the next full calibration.".to_string()));
         // A rough fix: no "now", and the card's note says to recalibrate.

@@ -196,6 +196,8 @@ struct Outbox {
     status: BackendStatus,
     preview: Option<PreviewFrame>,
     result: Option<(u64, Result<CalibrationSummary, String>)>,
+    /// With a calibration result: the runs it was fitted on (landmark tracker).
+    webcam_runs: Option<(u64, crate::phone::compare::WebcamRuns)>,
     /// Run and request number of the latest head reference captured.
     reference: Option<(u64, u64)>,
     /// A one-time message for the user (the tracker fallback).
@@ -213,6 +215,7 @@ impl Outbox {
             status: BackendStatus::Starting,
             preview: None,
             result: None,
+            webcam_runs: None,
             reference: None,
             notice: None,
             camera_moved: None,
@@ -311,9 +314,11 @@ impl GazeBackend for CameraBackend {
     fn poll(&mut self) -> BackendUpdate {
         let mut o = lock(&self.outbox);
         let mut commit = None;
+        let mut webcam_runs = None;
         let result = match o.result.take() {
             Some((g, r)) if Some(g) == self.current => {
                 self.current = None;
+                webcam_runs = o.webcam_runs.take().filter(|(r, _)| *r == g).map(|(_, d)| d);
                 // The shell is still waiting for this run (it clears `current` through
                 // `cancel_calibration` whenever it stops waiting), so the fit is accepted.
                 if r.is_ok() {
@@ -335,6 +340,7 @@ impl GazeBackend for CameraBackend {
             status: o.status.clone(),
             preview: o.preview.take(),
             calibration_result: result,
+            webcam_runs,
             reference_ready,
             notice: o.notice.take(),
             camera_moved: o.camera_moved.take(),
@@ -648,6 +654,7 @@ impl Worker {
             head_movement: self.pipeline.wants_head_movement(),
             touch_up: self.pipeline.can_touch_up(),
             posture_model: self.pipeline.calibration_posture_model().map(|m| m.name()),
+            ..BackendInfo::default()
         };
         let mut o = lock(&self.outbox);
         if o.info != info {
@@ -880,6 +887,7 @@ impl Worker {
                 // (compute timeout) by the time the fit is done.
                 let result = self.pipeline.finish_calibration().map(|f| {
                     let summary = f.summary.clone();
+                    lock(&self.outbox).webcam_runs = f.comparison.clone().map(|d| (g, d));
                     self.unconfirmed = Some((g, f));
                     summary
                 });
@@ -1268,7 +1276,7 @@ mod tests {
     #[test]
     fn only_results_the_shell_takes_are_committed() {
         use crate::backend::CalibrationGrade;
-        let ok = || Ok(CalibrationSummary { mean_error: 0.05, grade: CalibrationGrade::Fair, points_used: 13, points_total: 13, notes: Vec::new(), touch_up: None });
+        let ok = || Ok(CalibrationSummary { mean_error: 0.05, grade: CalibrationGrade::Fair, points_used: 13, points_total: 13, notes: Vec::new(), touch_up: None, run_out_error: None });
         let mut b = CameraBackend::new(CameraSettings::from_config(&Config::default()));
         let (tx, rx) = mpsc::channel();
         b.tx = Some(tx);

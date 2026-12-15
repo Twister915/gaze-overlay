@@ -126,7 +126,8 @@ pub struct Cli {
         long,
         conflicts_with_all = ["simulate", "record", "record_raw"],
         long_help = "Forget the calibration of the tracker in use, then exit: deletes its\n\
-                     calibration.bin and calibration-samples.bin (every calibration run). The tray\n\
+                     calibration.bin and calibration-samples.bin (every calibration run), and the\n\
+                     iPhone calibration (phone-calibration.bin; the iPhone pairing stays). The tray\n\
                      menu's Reset calibration does the same while running. Use it after moving the\n\
                      camera, then calibrate again."
     )]

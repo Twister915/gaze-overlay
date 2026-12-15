@@ -17,7 +17,7 @@ use crate::settings_model::{
     Action, HOTKEY_COUNT, HOTKEYS, RecordingMode, SliderScale, camera_choices, default_recording_folder, float_text, hotkey_text, key_choices, monitor_choices,
     recording_cap_key, recording_mode, recording_settings, slider_label, value_from_input,
 };
-use crate::settings_view::SLIDERS;
+use crate::settings_view::{PhoneCode, SLIDERS};
 use crate::ui::BannerKind;
 
 /// Seconds after the last change before `config.toml` is written.
@@ -27,6 +27,10 @@ const WRITE_DELAY: f64 = 0.7;
 const RESTART_DELAY: f64 = 0.8;
 /// How often the window's live texts (camera, tracker, calibration) are refreshed.
 const REFRESH_INTERVAL: f64 = 1.0;
+/// The pairing code hides itself after this many seconds.
+const CODE_SECONDS: f64 = 120.0;
+/// This PC's addresses are looked up again after this many seconds.
+const ADDRESSES_INTERVAL: f64 = 5.0;
 
 /// `BN_CLICKED`, `CBN_SELCHANGE`, `EN_CHANGE`, `EN_KILLFOCUS`.
 const BN_CLICKED: u16 = 0;
@@ -67,6 +71,16 @@ pub(super) struct SettingsUi {
     hotkey_input: [Option<String>; HOTKEY_COUNT],
     active: bool,
     pub(super) hotkeys_suspended: bool,
+    /// The pairing code while it is shown, and since when.
+    phone_code: Option<(PhoneCode, f64)>,
+    /// The iPhone page's message, and whether it reports a problem.
+    phone_message: String,
+    phone_error: bool,
+    /// This PC's addresses, and when they were looked up.
+    addresses: Vec<std::net::IpAddr>,
+    addresses_at: Option<f64>,
+    /// What the backend was last told about the iPhone tab being open.
+    phone_wanted: bool,
     last_info: BackendInfo,
 }
 
@@ -111,9 +125,106 @@ impl App<'_> {
         }
         self.ui.confirm_reset = false;
         self.ui.active = false;
+        self.hide_pairing_code();
+        self.sync_phone_wanted();
         self.sync_hotkey_suspension();
         // Closing writes what is pending at once.
         self.flush_config();
+    }
+
+    /// Tells the backend whether the iPhone tab is in front (the phone may connect then).
+    fn sync_phone_wanted(&mut self) {
+        let wanted = self.ui.window.as_ref().is_some_and(|w| w.is_visible() && w.page() == Page::Iphone);
+        if wanted != self.ui.phone_wanted {
+            self.ui.phone_wanted = wanted;
+            self.backend.set_phone_wanted(wanted);
+        }
+    }
+
+    /// "Show pairing code…" / "New pairing code…": a new pairing (always a new key, which ends
+    /// the current pairing: specification sections 3.1 and 3.6), as a QR code and as text. The
+    /// window is kept out of screen captures before the code is drawn.
+    fn show_pairing_code(&mut self) {
+        let files = crate::phone::store::PhoneFiles::default_location();
+        let addresses = crate::phone::net::local_addresses();
+        let port = u16::try_from(self.settings.config().phone.port).unwrap_or(gaze_phone::DEFAULT_PORT);
+        let shown = files.new_pairing(port, &addresses);
+        if shown.is_ok() {
+            tracing::info!("iPhone pairing: new pairing key saved to {}", files.pairing().display());
+            // A connected phone of the old pairing is told (BYE, unpaired) and dropped.
+            self.backend.phone_pairing_changed();
+        }
+        match shown {
+            Ok((qr, code)) => {
+                let capture_excluded = self.ui.window.as_mut().is_some_and(|w| w.set_capture_excluded(true));
+                tracing::info!("iPhone pairing code shown (QR version {}, {} address(es)); screen capture {}", qr.version(), addresses.len(), if capture_excluded { "excluded" } else { "not excluded" });
+                let now = self.now();
+                self.ui.phone_code = Some((PhoneCode { qr, code, port, addresses, capture_excluded }, now));
+                self.ui.phone_message.clear();
+                self.ui.phone_error = false;
+            }
+            Err(e) if addresses.is_empty() => {
+                tracing::info!("iPhone pairing code not shown: {e}");
+                self.ui.phone_message = "This PC has no local network address to put in the code: connect it to Wi-Fi or Ethernet.".into();
+                self.ui.phone_error = true;
+            }
+            Err(e) => {
+                tracing::warn!("iPhone pairing code not shown: {e}");
+                self.ui.phone_message = format!("No pairing code: {e}");
+                self.ui.phone_error = true;
+            }
+        }
+        self.refresh_settings();
+    }
+
+    /// Hides the pairing code (button, other tab, window closed, time-out). The code is erased
+    /// from the window, and the window repainted, before screen captures may see it again.
+    fn hide_pairing_code(&mut self) {
+        let shown = self.ui.phone_code.take().is_some();
+        if shown {
+            tracing::info!("iPhone pairing code hidden");
+            self.refresh_settings();
+        }
+        if let Some(w) = &mut self.ui.window {
+            if shown {
+                w.repaint_now();
+            }
+            w.set_capture_excluded(false);
+        }
+    }
+
+    /// "Unpair": the key is deleted; the phone gets a BYE and must be paired again.
+    fn unpair_phone(&mut self) {
+        self.hide_pairing_code();
+        let files = crate::phone::store::PhoneFiles::default_location();
+        match files.delete_key() {
+            Ok(_) => {
+                tracing::info!("iPhone unpaired ({} deleted)", files.pairing().display());
+                self.backend.phone_pairing_changed();
+                self.ui.phone_message = "Unpaired. The iPhone can no longer connect until you pair again.".into();
+                self.ui.phone_error = false;
+            }
+            Err(e) => {
+                tracing::warn!("cannot delete {}: {e}", files.pairing().display());
+                self.ui.phone_message = format!("Could not unpair: {e}");
+                self.ui.phone_error = true;
+            }
+        }
+        self.refresh_settings();
+    }
+
+    fn apply_phone_port(&mut self) {
+        let text = self.ui.window.as_ref().map(|w| w.text(ids::PHONE_PORT)).unwrap_or_default();
+        let text = text.trim().to_string();
+        if text.is_empty() || self.settings.value("phone", "port") == text {
+            return;
+        }
+        if self.set_setting("phone", "port", Some(text), Some(ids::PHONE_STATUS)) {
+            // The pairing names the old port (and a code shown says so too).
+            self.hide_pairing_code();
+            self.ui.phone_message = "Port changed: pair the iPhone again (show the pairing code and scan it).".into();
+            self.refresh_settings();
+        }
     }
 
     /// Hotkeys are only tried, not held, while the Hotkeys page is in use (see
@@ -143,6 +254,13 @@ impl App<'_> {
         }
         self.poll_camera_test();
         self.poll_folder_pick();
+        if self.ui.phone_code.as_ref().is_some_and(|(_, at)| now - at >= CODE_SECONDS) {
+            self.hide_pairing_code();
+            self.ui.phone_message = "The pairing code was hidden after two minutes.".into();
+            self.ui.phone_error = false;
+            self.refresh_settings();
+        }
+        self.sync_phone_wanted();
         let visible = self.ui.window.as_ref().is_some_and(SettingsWindow::is_visible);
         if visible && now >= self.ui.refresh_at {
             self.ui.refresh_at = now + REFRESH_INTERVAL;
@@ -153,7 +271,8 @@ impl App<'_> {
             self.refresh_settings();
         }
         let refresh = visible.then_some(self.ui.refresh_at);
-        [self.ui.write_at, self.ui.restart_at, refresh].into_iter().flatten().reduce(f64::min)
+        let code = self.ui.phone_code.as_ref().map(|(_, at)| at + CODE_SECONDS);
+        [self.ui.write_at, self.ui.restart_at, refresh, code].into_iter().flatten().reduce(f64::min)
     }
 
     /// Writes the pending edits now (debounce over, window closed, app quitting).
@@ -230,6 +349,8 @@ impl App<'_> {
         self.backend_shut_down = false;
         self.active_sent = None;
         self.stage_sent = None;
+        // The new backend is told again whether the iPhone tab is open.
+        self.ui.phone_wanted = false;
         self.status = BackendStatus::Starting;
         self.pending.clear();
         self.sample_clock.reset();
@@ -279,6 +400,10 @@ impl App<'_> {
                         }
                     }
                     Some(ids::REC_STATUS) => self.ui.rec_status.clear(),
+                    Some(ids::PHONE_STATUS) => {
+                        self.ui.phone_message.clear();
+                        self.ui.phone_error = false;
+                    }
                     _ => {}
                 }
             }
@@ -291,6 +416,10 @@ impl App<'_> {
                         self.ui.adv_error = true;
                     }
                     (Some(ids::REC_STATUS), _) => self.ui.rec_status = e,
+                    (Some(ids::PHONE_STATUS), _) => {
+                        self.ui.phone_message = e;
+                        self.ui.phone_error = true;
+                    }
                     (_, Some(i)) => self.ui.hotkey_input[i] = Some(e),
                     _ => {
                         let now = self.now();
@@ -319,6 +448,10 @@ impl App<'_> {
                 if let Some(w) = &mut self.ui.window {
                     w.sync_page();
                 }
+                if self.ui.window.as_ref().is_some_and(|w| w.page() != Page::Iphone) {
+                    self.hide_pairing_code();
+                }
+                self.sync_phone_wanted();
                 self.ui.confirm_reset = false;
                 self.sync_hotkey_suspension();
                 self.refresh_settings();
@@ -468,6 +601,22 @@ impl App<'_> {
                     self.restart_backend(if on { "demo mode" } else { "the camera (demo mode off)" });
                 }
             }
+            (ids::PHONE_ON, BN_CLICKED) => {
+                let on = self.checked(id);
+                self.set_setting("phone", "enabled", Some(on.to_string()), Some(ids::PHONE_STATUS));
+                self.ui.addresses_at = None;
+            }
+            (ids::PHONE_SOURCE, CBN_SELCHANGE) => self.choice_changed(id, "phone", "source"),
+            (ids::PHONE_PORT, EN_KILLFOCUS) => self.apply_phone_port(),
+            (ids::PHONE_SHOW, BN_CLICKED) => self.show_pairing_code(),
+            (ids::PHONE_HIDE, BN_CLICKED) => {
+                self.hide_pairing_code();
+                self.refresh_settings();
+                if let Some(w) = &self.ui.window {
+                    w.focus(ids::PHONE_SHOW);
+                }
+            }
+            (ids::PHONE_UNPAIR, BN_CLICKED) => self.unpair_phone(),
             (ids::ADV_SET, BN_CLICKED) => self.apply_advanced(),
             (ids::ADV_RESET, BN_CLICKED) => {
                 if let Some(k) = self.ui.adv_row.and_then(|r| KEYS.get(r)) {
@@ -491,6 +640,7 @@ impl App<'_> {
             (IDOK, _) => match self.ui.window.as_ref().and_then(SettingsWindow::focused) {
                 Some(ids::ADV_VALUE) => self.apply_advanced(),
                 Some(ids::REC_CAP) => self.apply_cap(),
+                Some(ids::PHONE_PORT) => self.apply_phone_port(),
                 _ => {}
             },
             _ => {}
@@ -681,6 +831,17 @@ impl App<'_> {
                 .collect();
         }
         let rec_folder = self.recording_folder();
+        let now = self.now();
+        // This PC's addresses, only while the iPhone input is on and its tab is in front (the
+        // look-up opens a socket for a moment, without sending anything).
+        let phone_tab = self.ui.window.as_ref().is_some_and(|w| w.page() == Page::Iphone);
+        if !self.settings.config().phone.enabled {
+            self.ui.addresses.clear();
+            self.ui.addresses_at = None;
+        } else if phone_tab && self.ui.addresses_at.is_none_or(|t| now - t >= ADDRESSES_INTERVAL) {
+            self.ui.addresses = crate::phone::net::local_addresses();
+            self.ui.addresses_at = Some(now);
+        }
         let view = crate::settings_view::build(&crate::settings_view::ViewInputs {
             model: &self.settings,
             info: &self.ui.last_info,
@@ -705,6 +866,11 @@ impl App<'_> {
             config_path: &self.config_path,
             log_path: self.log_path.as_deref(),
             data_dir: crate::config::app_data_dir(),
+            phone_code: self.ui.phone_code.as_ref().map(|(c, _)| c),
+            phone_message: &self.ui.phone_message,
+            phone_error: self.ui.phone_error,
+            addresses: &self.ui.addresses,
+            now,
         });
         if let Some(w) = self.ui.window.as_mut() {
             view.apply(w);

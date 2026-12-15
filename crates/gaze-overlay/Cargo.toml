@@ -21,6 +21,7 @@ gaze-types.workspace = true
 gaze-core.workspace = true
 gaze-capture.workspace = true
 gaze-landmarks = { path = "../gaze-landmarks" }
+gaze-phone = { path = "../gaze-phone" }
 # Global allocator of the binary only (`src/main.rs`).
 mimalloc.workspace = true
 clap.workspace = true
@@ -37,6 +38,8 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    # DPAPI (CryptProtectData) for the iPhone pairing key.
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",

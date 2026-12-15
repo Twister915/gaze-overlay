@@ -73,8 +73,9 @@ All multi-byte integers on the wire are **little-endian**. Floats are IEEE 754 b
 - The **phone** MUST refuse a pairing string that lists an address that may not appear in a
   pairing string (section 3.4), and MUST NOT send to any other address.
 - **Port:** the PC's port is in the pairing string. The default is **47474**; the user may
-  change it on the PC. The phone sends from an ephemeral port of its choice, and uses the same
-  local port for every packet of a session.
+  change it on the PC. The phone sends from an ephemeral port of its choice. While searching it
+  may use a different local port per candidate address (section 15.3); after the first valid
+  WELCOME it keeps to the port that WELCOME arrived on.
 - **Datagram sizes:** a receiver MUST drop datagrams shorter than 72 bytes or longer than
   1472 bytes. A version 1 sender MUST NOT send datagrams longer than 1200 bytes (so no IP
   fragmentation on any normal LAN). The largest version 1 packet, a FRAME with every record,
@@ -864,8 +865,9 @@ that it returns `errSecSuccess`.
   (in memory each column is padded to 16 bytes, so do not copy the raw bytes).
 - Time: `UInt64((seconds * 1e9).rounded())`.
 - Records in ascending tag order. Check every float is finite before sending; if ARKit ever
-  gives a non-finite value, leave that record out (for the face records, all three) rather
-  than sending a body the PC rejects.
+  gives a non-finite value, do not send a body the PC rejects: leave an optional record out
+  (for the face records, all three, with `isTracked` cleared). CAMERA is required in every
+  FRAME, so send 0 for each of its non-finite values instead.
 
 ### 15.6 On-device checks (the ARKit assumptions)
 

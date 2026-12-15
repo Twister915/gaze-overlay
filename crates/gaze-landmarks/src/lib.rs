@@ -99,7 +99,7 @@ pub mod mesh;
 pub mod onnx_prep;
 mod posture;
 mod posture_model;
-mod ridge;
+pub mod ridge;
 mod setup;
 mod winml;
 

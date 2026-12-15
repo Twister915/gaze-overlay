@@ -253,6 +253,7 @@ dependencies = [
  "gaze-capture",
  "gaze-core",
  "gaze-landmarks",
+ "gaze-phone",
  "gaze-types",
  "mimalloc",
  "thiserror",

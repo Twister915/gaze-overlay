@@ -248,6 +248,38 @@ pub struct TrackingConfig {
     pub use_parallax: bool,
 }
 
+/// `[phone] source`: where the live gaze comes from. Never changed by the app on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GazeSource {
+    /// The webcam tracker.
+    #[default]
+    Webcam,
+    /// The iPhone (needs `[phone] enabled`).
+    Iphone,
+}
+
+impl GazeSource {
+    /// Config-file spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Webcam => "webcam",
+            Self::Iphone => "iphone",
+        }
+    }
+}
+
+/// `[phone]` — the optional iPhone input (off by default; nothing listens on the network while
+/// it is off).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhoneConfig {
+    /// Listen for the paired iPhone on the local network.
+    pub enabled: bool,
+    /// UDP port (it is part of the pairing code).
+    pub port: u32,
+    /// Where the live gaze comes from.
+    pub source: GazeSource,
+}
+
 /// `[debug]` — offline-diagnosis recording.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DebugConfig {
@@ -296,6 +328,8 @@ pub struct Config {
     pub camera: CameraConfig,
     /// `[tracking]`
     pub tracking: TrackingConfig,
+    /// `[phone]`
+    pub phone: PhoneConfig,
     /// `[simulate]`
     pub simulate: SimulateConfig,
     /// `[debug]`
@@ -374,6 +408,7 @@ impl Default for Config {
                 max_parallax_shift: tc.max_parallax_shift,
                 use_parallax: cc.use_parallax,
             },
+            phone: PhoneConfig { enabled: false, port: u32::from(gaze_phone::DEFAULT_PORT), source: GazeSource::Webcam },
             simulate: SimulateConfig {
                 noise: 0.012,
                 sigma: 0.04,
@@ -486,7 +521,7 @@ pub fn parse_config_with_notes(text: &str) -> Result<(Config, Vec<String>, Vec<S
 }
 
 /// The sections, in file order.
-pub const SECTIONS: [&str; 8] = ["overlay", "heatmap", "calibration", "hotkeys", "camera", "tracking", "simulate", "debug"];
+pub const SECTIONS: [&str; 9] = ["overlay", "heatmap", "calibration", "hotkeys", "camera", "tracking", "phone", "simulate", "debug"];
 
 /// What a key holds, with its valid range: the parser reads numbers through this table, and the
 /// settings window builds its controls and checks input from it.
@@ -537,6 +572,8 @@ pub enum KeyScope {
     Demo,
     /// Recording for offline diagnosis.
     Recording,
+    /// The iPhone input.
+    Phone,
 }
 
 impl KeyScope {
@@ -548,6 +585,7 @@ impl KeyScope {
             Self::Landmarks => "Landmark tracker only",
             Self::Demo => "Demo mode",
             Self::Recording => "Recording",
+            Self::Phone => "iPhone input",
         }
     }
 }
@@ -607,12 +645,14 @@ pub const COLORMAPS: &[&str] = &["inferno", "viridis", "glow"];
 pub const CALIBRATION_POINTS: &[u32] = &[5, 9, 13];
 /// Spelling of `[tracking] posture_model`.
 pub const POSTURE_MODELS: &[&str] = &["steady", "sharp"];
+/// Spelling of `[phone] source`.
+pub const GAZE_SOURCES: &[&str] = &["webcam", "iphone"];
 
 /// Every key the parser reads, in file order.
 pub const KEYS: &[KeySpec] = {
     use Apply::*;
     use KeyKind::*;
-    use KeyScope::{Classical as C, Demo as D, General as G, Landmarks as L, Recording as R};
+    use KeyScope::{Classical as C, Demo as D, General as G, Landmarks as L, Phone as P, Recording as R};
     const fn k(section: &'static str, key: &'static str, kind: KeyKind, scope: KeyScope, apply: Apply, help: &'static str) -> KeySpec {
         KeySpec { section, key, kind, scope, apply, help }
     }
@@ -647,7 +687,7 @@ pub const KEYS: &[KeySpec] = {
         k("calibration", "travel_seconds", f(0.2, 5.0), G, Live, "Seconds for a dot to move and your eyes to settle."),
         k("calibration", "collect_seconds", f(0.3, 10.0), G, Live, "Seconds of looking at each dot while samples are taken."),
         k("calibration", "result_seconds", f(0.5, 30.0), G, Live, "Seconds the result card stays up."),
-        k("calibration", "compute_timeout_seconds", f(1.0, 300.0), G, Live, "Give up waiting for the calibration result after this many seconds."),
+        k("calibration", "compute_timeout_seconds", f(1.0, 300.0), G, Tuning, "Give up waiting for the calibration result after this many seconds."),
         k("calibration", "backdrop_alpha", f(0.0, 1.0), G, Live, "Darkness of the backdrop during calibration."),
         k("calibration", "reference_timeout_seconds", f(1.0, 120.0), G, Live, "How long the first dot waits for your eyes to be found."),
         k("calibration", "head_movement_seconds", f(0.0, 30.0), L, Live, "The last step of each calibration: seconds of looking at the centre dot while moving your head (0 = skip it)."),
@@ -679,6 +719,9 @@ pub const KEYS: &[KeySpec] = {
         k("tracking", "parallax_gain", f(0.0, 2.0), C, Backend, "Strength of the head-rotation correction (1 = full, 0 = none)."),
         k("tracking", "max_parallax_shift", f(0.0, 2.0), C, Backend, "Largest shift the head-rotation correction may apply, fraction of the screen."),
         k("tracking", "use_parallax", Bool, G, Backend, "Use head rotation at all (calibrate again after changing this)."),
+        k("phone", "enabled", Bool, P, Tuning, "Listen on the local network for the paired iPhone (off: the app uses no network at all)."),
+        k("phone", "port", i(1024, 65535), P, Tuning, "UDP port the iPhone sends to; it is part of the pairing code, so pair again after changing it."),
+        k("phone", "source", Choice(GAZE_SOURCES), P, Tuning, "Where the heatmap's gaze comes from: the webcam or the iPhone. Never switched automatically."),
         k("simulate", "noise", f(0.0, 0.5), D, Demo, "How much the demo gaze point wobbles, as a fraction of the screen height."),
         k("simulate", "sigma", f(0.001, 0.5), D, Demo, "How unsure the demo gaze claims to be (its spot size), as a fraction of the screen height."),
         k("simulate", "rate_hz", f(1.0, 240.0), D, Demo, "Gaze estimates per second."),
@@ -801,6 +844,9 @@ pub fn value_text(cfg: &Config, section: &str, key: &str) -> Option<String> {
         ("debug", "record_seconds_after") => f(d.record_seconds_after),
         ("debug", "record_raw_dir") => path_text(d.record_raw_dir.as_deref()),
         ("debug", "record_raw_max_mb") => d.record_raw_max_mb.to_string(),
+        ("phone", "enabled") => cfg.phone.enabled.to_string(),
+        ("phone", "port") => cfg.phone.port.to_string(),
+        ("phone", "source") => toml_string(cfg.phone.source.name()),
         _ => return None,
     })
 }
@@ -1197,6 +1243,18 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
     }
     s.finish();
 
+    let mut s = Section::new(root, "phone", warnings, unpinned_in("phone"));
+    let phone = PhoneConfig {
+        enabled: s.bool("enabled", d.phone.enabled),
+        port: s.u32("port", d.phone.port),
+        source: s.parse("source", d.phone.source, |v| match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("webcam") => Ok(GazeSource::Webcam),
+            Some("iphone" | "phone") => Ok(GazeSource::Iphone),
+            _ => Err("expected \"webcam\" or \"iphone\"".to_string()),
+        }),
+    };
+    s.finish();
+
     let mut s = Section::new(root, "simulate", warnings, unpinned_in("simulate"));
     let simulate = SimulateConfig {
         noise: s.f32("noise", d.simulate.noise),
@@ -1222,7 +1280,7 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
     };
     s.finish();
 
-    Config { overlay, heatmap, calibration, hotkeys, camera, tracking, simulate, debug }
+    Config { overlay, heatmap, calibration, hotkeys, camera, tracking, phone, simulate, debug }
 }
 
 fn parse_monitor(v: &Value) -> Result<MonitorSelect, String> {
@@ -1565,6 +1623,20 @@ engine = "{engine}"
 # this.
 # use_parallax = {use_px}
 
+[phone]
+# The optional iPhone input: the gaze-overlay iPhone app measures your face with the phone's
+# TrueDepth camera and sends the measurements to this PC over the local network, encrypted and
+# authenticated with the key of the pairing (Settings, iPhone tab). Off by default; while off
+# the app opens no network socket at all.
+# enabled = {phone_enabled}
+# UDP port to listen on (1024 - 65535). It is part of the pairing code: pair again after
+# changing it.
+# port = {phone_port}
+# Where the heatmap's gaze comes from: "webcam" or "iphone". The app never switches on its
+# own; when the chosen source stops, the overlay says so. A calibration always measures both
+# when the iPhone input is on, so you can compare them.
+# source = "{phone_source}"
+
 [simulate]
 # Settings for `gaze-overlay --simulate` (gaze follows the mouse cursor).
 # Position noise (standard deviation), fraction of screen height.
@@ -1657,6 +1729,9 @@ engine = "{engine}"
         px_shift = fmt_f32(t.max_parallax_shift),
         use_px = t.use_parallax,
         noise = fmt_f32(sim.noise),
+        phone_enabled = d.phone.enabled,
+        phone_port = d.phone.port,
+        phone_source = d.phone.source.name(),
         sigma = fmt_f32(sim.sigma),
         rate = fmt_f32(sim.rate_hz),
         cal_err = fmt_f32(sim.calibration_error),
@@ -1673,7 +1748,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// Commented-out keys the first template never wrote (so never pinned).
-    const ADDED_AFTER_TEMPLATE_1: &[&str] = &["landmark_model", "uncertainty_dimming", "head_movement_seconds", "posture_model"];
+    const ADDED_AFTER_TEMPLATE_1: &[&str] = &["landmark_model", "uncertainty_dimming", "head_movement_seconds", "posture_model", "enabled", "port", "source"];
 
     #[test]
     fn default_text_round_trips_without_warnings() {
@@ -1697,6 +1772,7 @@ pub(crate) mod tests {
             ("hotkeys", 5),
             ("camera", 1),
             ("tracking", 22),
+            ("phone", 3),
             ("simulate", 4),
             ("debug", 6),
         ];
@@ -1737,6 +1813,7 @@ pub(crate) mod tests {
         (t.min_eye_quality, t.blink_ratio, t.reference_frames, t.max_coast_seconds) = (0.3, 0.5, 20, 0.3);
         (t.face_box_eye_y, t.face_box_eye_dx, t.calibration_min_confidence, t.calibration_max_error) = (0.4, 0.2, 0.25, 0.15);
         (t.calibration_min_points, t.parallax_gain, t.max_parallax_shift, t.use_parallax) = (5, 0.5, 0.4, false);
+        c.phone = PhoneConfig { enabled: true, port: 50123, source: GazeSource::Iphone };
         let s = &mut c.simulate;
         (s.noise, s.sigma, s.rate_hz, s.calibration_error) = (0.02, 0.05, 60.0, 0.05);
         let d = &mut c.debug;

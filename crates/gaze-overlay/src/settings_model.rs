@@ -507,6 +507,7 @@ pub fn applies_column(spec: &KeySpec) -> String {
         KeyScope::Landmarks => format!("landmark tracker only; {when}"),
         KeyScope::Demo => format!("demo mode only; {when}"),
         KeyScope::Recording => format!("recording; {when}"),
+        KeyScope::Phone => format!("iPhone input; {when}"),
     }
 }
 

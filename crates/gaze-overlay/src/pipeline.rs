@@ -231,6 +231,8 @@ pub struct Fitted {
     pub loto_error: f32,
     /// Nested leave-one-target-out error, when it was computed (see [`NESTED_BUDGET_SECONDS`]).
     pub nested_error: Option<f32>,
+    /// The runs as fitted, for the comparison with the iPhone (landmark tracker only).
+    pub comparison: Option<crate::phone::compare::WebcamRuns>,
     /// What a pooling engine integrated (`None` for a single-run engine).
     pub pool: Option<PoolOutcome>,
 }
@@ -994,6 +996,7 @@ impl Pipeline {
             points_total: s.shown.max(fit.dots),
             notes,
             touch_up: Some(crate::backend::TouchUpSummary { before: fit.before, after, applied, rough }),
+            run_out_error: None,
         };
         Ok((summary, file))
     }
@@ -1072,6 +1075,7 @@ impl Pipeline {
             (None, true) => match self.engine.fit() {
                 Ok(fit) => {
                     let used = fit.dots_used;
+                    let comparison = fit.comparison.clone();
                     tracing::info!(
                         "calibration fitted ({} tracker) in {:.2} s: {} model, held-out (LOTO) mean error {:.4} (optimistic), median {:.4}, max {:.4}, nested held-out error {}, {used}/{shown} dots",
                         self.engine.kind(),
@@ -1098,6 +1102,7 @@ impl Pipeline {
                         points_total: shown.max(used),
                         notes,
                         touch_up: None,
+                        run_out_error: fit.pool.and_then(|p| p.run_out_error),
                     };
                     return Ok(Fitted {
                         summary,
@@ -1106,6 +1111,7 @@ impl Pipeline {
                         loto_error: fit.loto_error,
                         nested_error: fit.nested_error,
                         pool: fit.pool,
+                        comparison,
                     });
                 }
                 Err(e) => {
@@ -1283,6 +1289,7 @@ mod tests {
             calibrate_key: "Ctrl+F2".into(),
             recenter_key: "Ctrl+F3".into(),
             posture_model: crate::config::PostureModelSetting::Sharp,
+            ..crate::backend::LiveTuning::from_config(&crate::config::Config::default())
         };
         // The classical tracker has no head movement setting: nothing to refit or save.
         assert_eq!(p.set_tuning(&t), None);

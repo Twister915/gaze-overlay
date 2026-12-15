@@ -169,6 +169,10 @@ pub enum BackendStatus {
     Tracking,
     /// Producing (rough) estimates, but the user should calibrate.
     NeedsCalibration,
+    /// The gaze source is the iPhone and it is not sending (off, not paired, not connected,
+    /// quiet). The string says why and what to do. A calibration can still run (the webcam
+    /// part works without the phone).
+    NoPhone(String),
     /// Something failed; the string is shown to the user.
     Error(String),
 }
@@ -184,12 +188,13 @@ impl BackendStatus {
             Self::Tracking => "Tracking".to_string(),
             Self::NeedsCalibration => "Needs calibration".to_string(),
             Self::Error(e) => e.clone(),
+            Self::NoPhone(e) => e.clone(),
         }
     }
 
     /// True when calibration can be attempted.
     pub fn can_calibrate(&self) -> bool {
-        matches!(self, Self::NoFace | Self::Tracking | Self::NeedsCalibration)
+        matches!(self, Self::NoFace | Self::Tracking | Self::NeedsCalibration | Self::NoPhone(_))
     }
 
     /// True while the backend is (re)starting the camera, so a calibration request should wait
@@ -340,6 +345,9 @@ pub struct CalibrationSummary {
     pub notes: Vec<String>,
     /// Set for a quick re-centre ([`GazeBackend::begin_touch_up`]) instead of a calibration.
     pub touch_up: Option<TouchUpSummary>,
+    /// Leave-one-run-out error (normalized screen units): each run predicted by a calibration
+    /// fitted on the others. Only for a calibration that combines two or more runs.
+    pub run_out_error: Option<f32>,
 }
 
 /// What a quick re-centre found ([`CalibrationSummary::touch_up`]).
@@ -370,6 +378,9 @@ pub struct BackendUpdate {
     pub preview: Option<PreviewFrame>,
     /// Result of the last `finish_calibration`, delivered exactly once.
     pub calibration_result: Option<Result<CalibrationSummary, String>>,
+    /// With a successful calibration result of the landmark tracker: the runs it was fitted on,
+    /// for the comparison with the iPhone. The shell ignores it.
+    pub webcam_runs: Option<crate::phone::compare::WebcamRuns>,
     /// The head reference requested by the latest [`GazeBackend::begin_reference`] of the
     /// current run has been captured. A level, not an event: keep reporting `true` until the run
     /// ends or the reference is requested again.
@@ -383,7 +394,7 @@ pub struct BackendUpdate {
 impl BackendUpdate {
     /// An update carrying only a status.
     pub fn status(status: BackendStatus) -> Self {
-        Self { estimates: Vec::new(), status, preview: None, calibration_result: None, reference_ready: false, notice: None, camera_moved: None }
+        Self { estimates: Vec::new(), status, preview: None, calibration_result: None, webcam_runs: None, reference_ready: false, notice: None, camera_moved: None }
     }
 }
 
@@ -413,6 +424,12 @@ pub struct BackendInfo {
     pub touch_up: bool,
     /// The head movement setting the calibration in use was made with (`"steady"`/`"sharp"`).
     pub posture_model: Option<&'static str>,
+    /// Where the live gaze comes from.
+    pub source: crate::config::GazeSource,
+    /// The iPhone input, when the backend has one.
+    pub phone: Option<crate::phone::worker::PhoneState>,
+    /// The last like-for-like comparison of the webcam and the iPhone since the app started.
+    pub comparison: Option<crate::phone::compare::Comparison>,
 }
 
 /// The settings a running backend takes without a restart ([`GazeBackend::set_tuning`]).
@@ -434,6 +451,14 @@ pub struct LiveTuning {
     pub recenter_key: String,
     /// `[tracking] posture_model` (a change refits the saved calibration runs).
     pub posture_model: crate::config::PostureModelSetting,
+    /// `[phone] enabled`.
+    pub phone_enabled: bool,
+    /// `[phone] port`.
+    pub phone_port: u16,
+    /// `[phone] source`.
+    pub gaze_source: crate::config::GazeSource,
+    /// `[calibration] compute_timeout_seconds`: how long the shell waits for a result.
+    pub compute_timeout_seconds: f32,
 }
 
 impl LiveTuning {
@@ -449,6 +474,10 @@ impl LiveTuning {
             calibrate_key: cfg.hotkeys.calibrate.to_string(),
             recenter_key: cfg.hotkeys.recenter.to_string(),
             posture_model: t.posture_model,
+            phone_enabled: cfg.phone.enabled,
+            phone_port: u16::try_from(cfg.phone.port).unwrap_or(gaze_phone::DEFAULT_PORT),
+            gaze_source: cfg.phone.source,
+            compute_timeout_seconds: cfg.calibration.compute_timeout_seconds,
         }
     }
 }
@@ -709,6 +738,16 @@ pub trait GazeBackend: Send {
     /// copy of what the worker last published). Default: nothing known.
     fn info(&self) -> BackendInfo {
         BackendInfo::default()
+    }
+
+    /// The iPhone pairing file changed (paired, re-paired or unpaired in the settings window).
+    /// Default: no iPhone input.
+    fn phone_pairing_changed(&mut self) {}
+
+    /// Whether the settings window's iPhone tab is open (the phone may connect then, to show
+    /// its status). Default: no iPhone input.
+    fn set_phone_wanted(&mut self, wanted: bool) {
+        let _ = wanted;
     }
 
     /// Stop threads and release the camera. Called once at exit; must not take long (< 1 s).

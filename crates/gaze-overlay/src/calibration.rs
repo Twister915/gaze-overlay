@@ -776,7 +776,7 @@ mod tests {
     }
 
     fn summary() -> CalibrationSummary {
-        CalibrationSummary { mean_error: 0.02, grade: CalibrationGrade::Excellent, points_used: 3, points_total: 3, notes: Vec::new(), touch_up: None }
+        CalibrationSummary { mean_error: 0.02, grade: CalibrationGrade::Excellent, points_used: 3, points_total: 3, notes: Vec::new(), touch_up: None, run_out_error: None }
     }
 
     #[test]

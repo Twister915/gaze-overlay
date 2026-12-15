@@ -249,6 +249,105 @@ The landmark tracker follows the face from frame to frame by itself. Windows fac
 then runs only about once a second as a check. It runs at `face_detect_hz` while the face is
 being found.
 
+## iPhone input (optional)
+
+An iPhone with a TrueDepth (Face ID) camera can measure your face for the app, using Apple's
+face tracking, which also measures depth. It needs gaze-overlay's own iPhone app (in `ios/` in
+the repository), the phone and the PC on the same local network, and a pairing. It is off by
+default, and the webcam stays the default source. Whether the iPhone is more accurate than
+your webcam is **not known**: calibrating measures both on the same dots so you can compare
+them on your own set-up.
+
+**What it does on the network.** With the iPhone input off, the app opens no network socket.
+With it on and a phone paired, it listens on one UDP port (47474 unless you change it) while
+the heatmap needs gaze, a calibration runs, or the iPhone tab of the settings window is open.
+It accepts packets only from local addresses, and only ones encrypted and signed with the
+pairing key; everything else is dropped without an answer. The phone sends measurements
+(head and eye positions, eye-movement values, a tracked flag and times), never pictures. The
+pairing key is saved in `%APPDATA%\gaze-overlay\phone-pairing.bin`, encrypted for your
+Windows account.
+
+### Pairing
+
+1. Open the settings window and the **iPhone** tab. Tick **Use an iPhone for gaze**.
+2. The first time the app listens, Windows Firewall may ask whether to allow it. Allow
+   **private networks** only. If your home network is set to Public in Windows, set it to
+   Private (Settings, Network & internet) rather than allowing public networks.
+3. Make sure nobody else can see your screen: stop any screen share or stream first.
+4. Press **Show pairing code…**. A QR code appears with the same information as text: this
+   PC's addresses, the port, and a pairing code in groups. While it is shown, Windows is asked
+   to keep the settings window out of screen sharing and recording; the text beside the code
+   says whether that worked. The code is never drawn on the overlay.
+5. In the iPhone app, scan the QR code. If scanning does not work, use the app's manual entry
+   and type the address, the port and the whole code.
+6. Press **Hide code**. The code also hides itself after two minutes, when you switch tabs and
+   when the window closes.
+
+The status line then shows the phone's model, its frame rate and whether it sees your face.
+Every code shown is a new pairing: once a phone is paired the button reads **New pairing
+code…**, and pressing it replaces the pairing key, so the paired phone is told and has to scan
+the new code. That is also what to do if the code may have been seen by someone else (on a
+screen share, for example): the old code stops working. **Unpair** deletes the pairing key: a
+connected phone is told, and it can no longer connect until you pair again. Changing the port
+also needs a new pairing.
+
+### Where to put the phone
+
+A starting point, not a tested recommendation: the phone in **landscape**, centred just
+**below the screen**, with the **camera end towards the middle** of the screen, about
+**50–70 cm** from your eyes, tilted up so it faces you. Not flat on the desk and not down at
+keyboard level, where it looks up your nose and your eyelids hide your eyes. The iPhone app's
+placement view shows whether your face is framed. Other positions may work better for you;
+the calibration result tells you.
+
+Once calibrated, leave the phone where it is. If it is turned or tilted afterwards (the app
+compares the phone's sense of gravity with the one at calibration), a banner asks you to put
+it back or calibrate again. It cannot notice the phone sliding without turning.
+
+### Calibrating both
+
+With the iPhone input on and the phone connected, press **Ctrl+Alt+C** as usual. The same dots
+calibrate the webcam and the iPhone at the same time. Each source is fitted on its own and
+reports its own figures:
+
+- the **held-out error**: the typical error on dots left out of the fit;
+- the **leave-one-run-out error**, once there are two or more runs: the typical error of the
+  rest of the runs on the run left out, which says more about how it holds up at a later
+  sitting.
+
+Both are fractions of the screen (0.1 is a tenth of the screen). The two sources' own figures
+are not directly comparable, because each source scores the dots it could use. When both
+calibrate, the app therefore also compares them **like for like**: only the dots and runs that
+both sources recorded, scored the same way for both (each dot left out in turn, or each run
+left out in turn, with every choice the fit makes redone without it), and averaged the same
+way. The result card shows this comparison instead of the separate figures, starting with
+"Same dots for both", and says how many dots and runs it covers. It is left out, and the card
+says why, when fewer than 6 dot positions have usable data from both, when it could not finish
+before the result was due, or with the classical eye tracker. The leave-one-run-out part needs
+two runs that both sources recorded, so calibrate twice or more from the same spot before
+deciding. The iPhone tab shows the iPhone calibration's own errors and the last like-for-like
+comparison made since the app started. The log has both.
+
+A calibration with the iPhone never makes you wait longer than the webcam's calibration may
+take (`calibration.compute_timeout_seconds`, on the Advanced tab): if the iPhone part is not ready by
+then, the card gives the webcam result and says the iPhone part did not finish in time. If you
+cancel while the iPhone part is still running, a banner says that the webcam calibration had
+already finished and was kept.
+
+**Gaze source** on the iPhone tab chooses which one draws the heatmap: **Webcam** (the
+default) or **iPhone**. The app never switches on its own: if the chosen source has no data
+(the phone stopped sending, say), the banner says so and the heatmap waits. With the iPhone
+chosen, a calibration that the webcam cannot complete still calibrates the iPhone, and Quick
+re-centre corrects the iPhone calibration.
+
+The iPhone calibration is saved in `%APPDATA%\gaze-overlay\phone-calibration.bin`, apart from
+the webcam's files. Up to five runs are combined; runs made with the phone turned differently
+are set aside. **Reset calibration** clears both calibrations but keeps the pairing.
+
+If raw recording is on (Recording tab, every frame), the iPhone's values during each
+calibration are saved too, as `phone.csv` in a `gaze-phone-…` folder in the recording folder.
+With recording off, nothing of the iPhone's is saved apart from the calibration.
+
 ## Showing it on Discord
 
 - In Discord's "Share your screen" dialog, pick the **Screens** tab and choose the **whole
@@ -271,7 +370,8 @@ being found.
 - **Tray icon:** double-click it for the settings window. Click or right-click it for the
   menu: Settings…, Calibrate, Quick re-centre, Reset calibration, Show heatmap, Camera preview, Open config
   folder and Quit. Reset calibration forgets the calibration and every calibration run of the
-  tracker in use (do it after moving the camera); it has no hotkey.
+  tracker in use, and the iPhone calibration (do it after moving the camera); it keeps the
+  iPhone pairing and has no hotkey.
 - **Tray tooltip:** always shows the current state, such as Tracking, No face in view, Needs
   calibration, Paused (camera off), or a camera problem.
 - **Camera use:** the camera is only on while something needs it: the heatmap, the preview,
@@ -291,6 +391,7 @@ moment later (or when the window closes). There is no OK or Cancel.
 | Display | Monitor, opacity, colour map, how long heat lingers, dim uncertain estimates, blob size, gaze ring; show the heatmap and the camera preview | At once, with the overlay showing the result. Heatmap and preview are switches for this session, like their hotkeys. |
 | Tracking | Tracker (Automatic, Landmark model, Classical) with the one in use and why, if it is not the one chosen; smoothing; minimum confidence; **When I move my head** (Steadier / Sharper when sitting still) | Tracker: restarts tracking. Smoothing, confidence and head movement: at once (head movement recomputes the calibration from its saved runs). |
 | Calibration | State (tracker, runs combined, the head movement setting it was made with, the last result's error and grade), **Calibrate** / **Add another run**, **Quick re-centre**, **Reset calibration…** with a confirmation, dots per calibration, the head-movement step's length (off to skip it), and when to re-centre or reset | At once (dots and the last step from the next calibration). |
+| iPhone | **Use an iPhone for gaze** (off by default), **Gaze source** (Webcam or iPhone), the UDP port; the connection, this PC's addresses and both calibrations' errors; **Show pairing code…** (**New pairing code…** once paired), **Hide code** and **Unpair**; where to put the phone. See "iPhone input" above. | At once. The port: the listener restarts, and the phone must be paired again. |
 | Hotkeys | The five hotkeys: click a box and press the combination (Ctrl, Alt or Shift with a key). A combination used twice or taken by another app is reported next to its box. **Default** puts one back. | At once. The hotkeys pause while this tab is in front, so pressing one there does not trigger it. |
 | Recording | Off, session data, or every frame; the folder (a folder picker) and **Open folder**; the size cap. Recordings contain webcam images of your face; they stay on this PC. | Restarts tracking. |
 | Demo mode | The gaze point follows the mouse (no camera), as `--simulate` does | At once (restarts tracking). For this session only. |
@@ -366,6 +467,21 @@ first thing to adjust. All three keys are in `[tracking]`:
 - `max_parallax_shift` (default `1.0`, a fraction of the screen) caps how far the correction
   may move the gaze. Turning toward a screen corner needs about `0.5`, so lowering it to that
   limits the damage of a badly tracked nose without changing normal use.
+
+### The iPhone does not connect
+
+- Look at the iPhone tab's status line. "Waiting for the iPhone" means the PC is listening
+  but nothing valid has arrived.
+- The phone and the PC must be on the same local network. Guest Wi-Fi networks often keep
+  devices from reaching each other.
+- Windows Firewall: if you refused the prompt, or the network is set to Public, the phone's
+  packets never reach the app. Allow gaze-overlay on private networks (Windows Security,
+  Firewall & network protection, Allow an app through firewall) and set your home network to
+  Private.
+- "UDP port … is in use": another program has the port. Choose another port on the iPhone tab
+  and pair again.
+- After **Unpair**, after changing the port, or if the PC's address changed, pair again.
+- "Stopped sending": the iPhone app was closed or went to the background, or the phone locked.
 
 ### Recording a session for diagnosis
 

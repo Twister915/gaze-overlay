@@ -153,6 +153,11 @@ pub fn camera_moved(recenter_key: &str, calibrate_key: &str) -> String {
     format!("The camera looks like it has moved since calibration — run a quick re-centre ({recenter_key}) or recalibrate ({calibrate_key})")
 }
 
+/// Banner: the iPhone stands at another angle than at its calibration (from gravity).
+pub fn phone_moved(degrees: f32, calibrate_key: &str) -> String {
+    format!("The iPhone has been turned or tilted by about {degrees:.0}° since it was calibrated — put it back as it was, or recalibrate ({calibrate_key})")
+}
+
 /// Shown after "Reset calibration".
 pub fn calibration_reset(calibrate_key: &str) -> String {
     format!("Calibration reset: earlier calibrations forgotten. Press {calibrate_key} to calibrate.")
@@ -239,14 +244,14 @@ mod tests {
     fn pool_notes_say_what_was_integrated() {
         let key = "Ctrl+Shift+F9";
         let re = "Ctrl+Alt+R";
-        let first = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: false }, key, re);
+        let first = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: false, run_out_error: None }, key, re);
         assert_eq!(first, ["Started fresh (1 run).", "Calibrate once more (Ctrl+Shift+F9): two runs were about a quarter more accurate than one in tests, mostly up and down."]);
-        let second = pool_notes(&PoolOutcome { earlier: 1, total: 2, fresh_start: false }, key, re);
+        let second = pool_notes(&PoolOutcome { earlier: 1, total: 2, fresh_start: false, run_out_error: None }, key, re);
         assert_eq!(second[0], "Added to 1 earlier run (2 in total).");
         assert!(second[1].contains("Reset calibration") && second[1].contains(key) && second[1].contains("Press Ctrl+Alt+R for a quick re-centre"), "{second:?}");
         assert_eq!(second.len(), 2, "no 'calibrate once more' with two runs");
-        assert_eq!(pool_notes(&PoolOutcome { earlier: 3, total: 4, fresh_start: false }, key, re)[0], "Added to 3 earlier runs (4 in total).");
-        let moved = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: true }, key, re);
+        assert_eq!(pool_notes(&PoolOutcome { earlier: 3, total: 4, fresh_start: false, run_out_error: None }, key, re)[0], "Added to 3 earlier runs (4 in total).");
+        let moved = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: true, run_out_error: None }, key, re);
         assert!(moved[0].starts_with("Camera or seating looks different") && moved[0].contains("started fresh (1 run)"), "{moved:?}");
         assert!(moved[1].starts_with("Calibrate once more"));
         assert!(calibration_reset(key).contains(key));

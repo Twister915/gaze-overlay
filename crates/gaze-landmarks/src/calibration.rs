@@ -1051,6 +1051,11 @@ impl LandmarkCalibrationBuilder {
     /// groups become `always` rows. Features and targets are posture-compensated when
     /// configured (reference: the current run's reference).
     fn clean(&self) -> (Vec<TargetReport>, Data<'_>) {
+        self.clean_where(|_| true)
+    }
+
+    /// [`Self::clean`] of the groups `keep` accepts only (a comparison fold's training data).
+    fn clean_where(&self, keep: impl Fn(&Group) -> bool) -> (Vec<TargetReport>, Data<'_>) {
         let cfg = &self.config;
         let posture = self.posture_frame();
         let mut reports: Vec<TargetReport> = Vec::new();
@@ -1072,7 +1077,7 @@ impl LandmarkCalibrationBuilder {
         };
         let push = push_row;
         let posture = posture.as_ref();
-        for g in self.groups.iter().filter(|g| g.posture) {
+        for g in self.groups.iter().filter(|g| g.posture && keep(g)) {
             if g.samples.len() >= cfg.min_samples_per_target.max(1) {
                 let w = cfg.posture_weight.max(0.0) / g.samples.len() as f64;
                 for i in 0..g.samples.len() {
@@ -1081,7 +1086,7 @@ impl LandmarkCalibrationBuilder {
                 }
             }
         }
-        for g in self.groups.iter().filter(|g| !g.posture) {
+        for g in self.groups.iter().filter(|g| !g.posture && keep(g)) {
             let (kept, rejected) = clean_group(g, cfg);
             let used = kept.len() >= cfg.min_samples_per_target.max(1);
             let ri = match reports.iter().position(|r| same_target(r.target, g.target)) {
@@ -1418,6 +1423,74 @@ impl LandmarkCalibrationBuilder {
         let (_, data) = self.clean();
         let errs: Vec<f64> = self.nested(&data, None)?.into_iter().flatten().map(|(r, _, _)| r.iter().map(|v| v[0].hypot(v[1])).sum::<f64>() / r.len().max(1) as f64).collect();
         (!errs.is_empty()).then(|| (errs.iter().sum::<f64>() / errs.len() as f64) as f32)
+    }
+
+    /// The identity of run `run` (0 = first) for comparisons with another source: its reference
+    /// id. `None` out of range.
+    pub fn run_id(&self, run: usize) -> Option<u64> {
+        self.runs.get(run).map(|r| r.id)
+    }
+
+    /// The calibration dots usable after cleaning (as [`Self::fit`] cleans them), as (run id,
+    /// dot position): the dot measurements another source can be compared on.
+    pub fn comparison_dots(&self) -> Vec<(u64, [f32; 2])> {
+        let min = self.config.min_samples_per_target.max(1);
+        self.groups
+            .iter()
+            .filter(|g| !g.posture && clean_group(g, &self.config).0.len() >= min)
+            .filter_map(|g| Some((self.run_id(g.run as usize)?, g.target)))
+            .collect()
+    }
+
+    /// One fold of a like-for-like comparison with another source: the feature set and ridge
+    /// strength are selected (exactly as [`Self::fit`] selects them, without run offsets) and
+    /// the model fitted on the calibration dots `train` (run id, position) plus the
+    /// head-movement samples of the runs `head_runs`, and nothing else; then the cleaned frames
+    /// of each `test` dot are predicted. Returns, per `test` dot, the residuals (prediction minus
+    /// the dot as shown, normalized screen units). `None` when the fold cannot be fitted or a
+    /// test dot has no usable frames.
+    pub fn comparison_fold(&self, train: &[(u64, [f32; 2])], head_runs: &[u64], test: &[(u64, [f32; 2])]) -> Option<Vec<Vec<[f64; 2]>>> {
+        let id_of = |g: &Group| self.run_id(g.run as usize);
+        let listed = |keys: &[(u64, [f32; 2])], g: &Group| id_of(g).is_some_and(|id| keys.iter().any(|(r, t)| *r == id && same_target(*t, g.target)));
+        let (_, data) = self.clean_where(|g| if g.posture { id_of(g).is_some_and(|id| head_runs.contains(&id)) } else { listed(train, g) });
+        let all: Vec<usize> = (0..data.rows_of.len()).collect();
+        let sel = self.select(&data, &all)?;
+        let posture = self.posture_frame();
+        let min = self.config.min_samples_per_target.max(1);
+        let mut out = Vec::with_capacity(test.len());
+        let mut x = Vec::with_capacity(sel.set.dim());
+        for key in test {
+            let mut res = Vec::new();
+            for g in self.groups.iter().filter(|g| !g.posture && listed(std::slice::from_ref(key), g)) {
+                let (kept, _) = clean_group(g, &self.config);
+                if kept.len() < min {
+                    continue;
+                }
+                let t = [f64::from(g.target[0]), f64::from(g.target[1])];
+                for i in kept {
+                    let f = &g.samples[i];
+                    let (feat, y, k) = match &posture {
+                        Some(p) => (p.features(f), p.reference_target(f, t), p.screen_point(f, t).1),
+                        None => (*f, t, 1.0),
+                    };
+                    x.clear();
+                    if !design_row(&feat, g.patches.get(i).and_then(|p| p.as_deref()), sel.set, &sel.eye_diff, sel.basis.as_ref(), &mut x) {
+                        return None;
+                    }
+                    if let Some(s) = &sel.pitch_slopes {
+                        remove_pitch(&mut x, s, f64::from(feat.pitch));
+                    }
+                    let q = sel.model.predict(&x);
+                    // Against the dot as shown, in screen units (as the leave-one-run-out error).
+                    res.push([(q[0] - y[0]) * k, (q[1] - y[1]) * k]);
+                }
+            }
+            if res.is_empty() {
+                return None;
+            }
+            out.push(res);
+        }
+        Some(out)
     }
 
     /// Fits the calibration. See the module docs for the method.
@@ -2426,6 +2499,55 @@ pub(crate) mod tests {
         let (_, rep) = b.fit().unwrap();
         assert!(rep.nested_skipped);
     }
+    #[test]
+    fn comparison_fold_is_a_fresh_fit_on_the_listed_dots_only() {
+        // One fold equals clearing the held-out dot and fitting from scratch, selection included.
+        let b = builder(4, 0.01, 3);
+        let id = b.run_id(0).unwrap();
+        let dots = b.comparison_dots();
+        assert_eq!(dots.len(), 13);
+        let held = DOTS[2];
+        let train: Vec<(u64, [f32; 2])> = dots.iter().copied().filter(|k| !same_target(k.1, held)).collect();
+        let res = b.comparison_fold(&train, &[id], &[(id, held)]).unwrap();
+        let mut sub = b.clone();
+        sub.clear_target(held);
+        sub.config.nested = false;
+        sub.config.max_mean_error = f32::INFINITY;
+        sub.config.max_relative_error = f32::INFINITY;
+        sub.config.min_targets = 3;
+        let (cal, _) = sub.fit().unwrap();
+        let g = &b.groups[2];
+        let (kept, _) = clean_group(g, &b.config);
+        assert_eq!(res[0].len(), kept.len());
+        for (r, &i) in res[0].iter().zip(&kept) {
+            let p = cal.predict(&g.samples[i]).unwrap().pos;
+            assert!((r[0] - (p[0] - f64::from(held[0]))).abs() < 1e-9 && (r[1] - (p[1] - f64::from(held[1]))).abs() < 1e-9, "{r:?} {p:?}");
+        }
+
+        // Another run that is not listed (garbage, with a head-movement step) changes nothing.
+        let mut more = b.clone();
+        let mut r2 = LandmarkReference { openness: [0.27, 0.29], ..reference() };
+        r2.id = r2.compute_id();
+        more.begin_run(r2);
+        let mut rng = Rng(77);
+        for t in DOTS {
+            for _ in 0..5 {
+                let mut o = observation(&r2, t, &mut rng, 0.05, 0.25);
+                o.features.eyes[0].iris[0] += 0.3;
+                more.add_sample(t, &o).unwrap();
+                more.add_posture_sample([0.5, 0.5], &observation(&r2, [0.1, 0.9], &mut rng, 0.05, 0.25)).unwrap();
+            }
+        }
+        assert_eq!(more.comparison_dots().len(), 26);
+        assert_eq!(more.comparison_fold(&train, &[id], &[(id, held)]).unwrap(), res);
+        // Listed, the other run does change the fold.
+        let mut train2 = train.clone();
+        train2.extend(more.comparison_dots().into_iter().filter(|k| k.0 == r2.id && !same_target(k.1, held)));
+        assert_ne!(more.comparison_fold(&train2, &[id, r2.id], &[(id, held)]).unwrap(), res);
+        // An unknown key cannot be predicted.
+        assert!(b.comparison_fold(&train, &[id], &[(id ^ 1, held)]).is_none());
+    }
+
     #[test]
     fn nested_error_has_no_leakage() {
         // Nested error equals refitting from scratch without each dot (selection included) and

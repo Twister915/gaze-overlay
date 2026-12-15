@@ -291,8 +291,8 @@ fn landmark_runs_pool_across_recorded_sessions() {
         last_file = fitted.file;
         t0 = end + 10.0;
     }
-    assert_eq!(outcomes[0], Some(PoolOutcome { earlier: 0, total: 1, fresh_start: false }));
-    assert_eq!(outcomes[1], Some(PoolOutcome { earlier: 1, total: 2, fresh_start: false }), "same camera: pooled");
+    assert_eq!(outcomes[0], Some(PoolOutcome { earlier: 0, total: 1, fresh_start: false, run_out_error: None }));
+    assert_eq!(outcomes[1], Some(PoolOutcome { earlier: 1, total: 2, fresh_start: false, run_out_error: outcomes[1].and_then(|p| p.run_out_error) }), "same camera: pooled");
     let pool_file = p.pool_file().expect("a pool file");
     let (ctx, blob) = saved::decode(&pool_file).expect("pool file decodes");
     assert_eq!((ctx.engine, ctx.frame_size), (EngineKind::Landmarks, [1920, 1080]));
@@ -435,7 +435,7 @@ fn landmark_runs_pool_across_recorded_sessions() {
     let (fitted, _) = calibrate_on(&mut p, &sessions[3], t0);
     let fitted = fitted.unwrap_or_else(|e| panic!("calibration {} failed: {e}", names[3]));
     eprintln!("{}: error {:.4}; {:?}; notes {:?}", names[3], fitted.summary.mean_error, fitted.pool, fitted.summary.notes);
-    assert_eq!(fitted.pool, Some(PoolOutcome { earlier: 0, total: 1, fresh_start: true }), "moved camera: fresh start");
+    assert_eq!(fitted.pool, Some(PoolOutcome { earlier: 0, total: 1, fresh_start: true, run_out_error: None }), "moved camera: fresh start");
     assert!(fitted.summary.notes[0].starts_with("Camera or seating looks different"));
     assert!(p.commit_calibration());
     let pool_file = p.pool_file().expect("a pool file");

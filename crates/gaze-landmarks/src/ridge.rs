@@ -5,28 +5,34 @@
 //! output. Solved by Cholesky; `p` is at most a dozen.
 //!
 //! This duplicates the idea (not the code) of gaze-core's `calibration::Normal` / `linalg`; it is
-//! a candidate for consolidation once both trackers have settled.
+//! a candidate for consolidation once both trackers have settled. Public because the app's
+//! iPhone calibration (`gaze-overlay`'s `phone::fit`) uses the same solver.
 
 /// Residual scale (normalized screen units, per unit of target weight) that turns a prior SD on a
 /// raw coefficient into a precision comparable with the data term. About the per-dot error of a
 /// usable webcam calibration.
-pub(crate) const PRIOR_RESIDUAL_SD: f64 = 0.08;
+pub const PRIOR_RESIDUAL_SD: f64 = 0.08;
 
 /// Standardisation and coefficients for one fitted model (standardised inputs).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LinearModel {
+pub struct LinearModel {
+    /// Training mean of each input.
     pub mean: Vec<f64>,
+    /// Training scale (weighted SD, floored) of each input.
     pub scale: Vec<f64>,
+    /// Prediction at the training means (screen x, y).
     pub intercept: [f64; 2],
     /// `p` rows of (x, y) coefficients on standardised inputs.
     pub coef: Vec<[f64; 2]>,
 }
 
 impl LinearModel {
+    /// Number of inputs.
     pub fn dim(&self) -> usize {
         self.mean.len()
     }
 
+    /// Screen position for raw inputs `x`.
     pub fn predict(&self, x: &[f64]) -> [f64; 2] {
         let mut y = self.intercept;
         for (j, &v) in x.iter().enumerate().take(self.dim()) {
@@ -45,9 +51,11 @@ impl LinearModel {
 
 /// Weighted, standardised normal equations of one training subset.
 #[derive(Debug, Clone)]
-pub(crate) struct Normal {
+pub struct Normal {
     p: usize,
+    /// Weighted mean of each input on the training rows.
     pub mean: Vec<f64>,
+    /// Weighted SD of each input (floored).
     pub scale: Vec<f64>,
     ybar: [f64; 2],
     wsum: f64,
@@ -59,7 +67,7 @@ pub(crate) struct Normal {
 
 /// Builds the normal equations from rows `rows` of the row-major `n x p` matrix `x`. `None`
 /// without rows, with non-positive total weight or non-finite data.
-pub(crate) fn prepare(x: &[f64], p: usize, y: &[[f64; 2]], w: &[f64], rows: &[usize], floors: &[f64]) -> Option<Normal> {
+pub fn prepare(x: &[f64], p: usize, y: &[[f64; 2]], w: &[f64], rows: &[usize], floors: &[f64]) -> Option<Normal> {
     let wsum: f64 = rows.iter().map(|&i| w[i]).sum();
     if rows.is_empty() || !(wsum > 0.0 && wsum.is_finite()) {
         return None;
@@ -163,7 +171,7 @@ impl Normal {
 
 /// In-place lower Cholesky factor of the symmetric `p x p` matrix `m`; false unless positive
 /// definite.
-pub(crate) fn cholesky(m: &mut [f64], p: usize) -> bool {
+pub fn cholesky(m: &mut [f64], p: usize) -> bool {
     for j in 0..p {
         let mut d = m[j * p + j];
         for k in 0..j {
@@ -191,7 +199,7 @@ pub(crate) fn cholesky(m: &mut [f64], p: usize) -> bool {
 }
 
 /// Solves `L Lᵀ x = b` in place.
-pub(crate) fn chol_solve(l: &[f64], p: usize, b: &mut [f64]) {
+pub fn chol_solve(l: &[f64], p: usize, b: &mut [f64]) {
     for i in 0..p {
         let mut s = b[i];
         for k in 0..i {
@@ -209,7 +217,7 @@ pub(crate) fn chol_solve(l: &[f64], p: usize, b: &mut [f64]) {
 }
 
 /// `(L Lᵀ)⁻¹`, row-major.
-pub(crate) fn chol_inverse(l: &[f64], p: usize) -> Vec<f64> {
+pub fn chol_inverse(l: &[f64], p: usize) -> Vec<f64> {
     let mut inv = vec![0.0; p * p];
     let mut e = vec![0.0; p];
     for c in 0..p {
@@ -224,7 +232,7 @@ pub(crate) fn chol_inverse(l: &[f64], p: usize) -> Vec<f64> {
 }
 
 /// `zᵀ M z` for row-major `M`.
-pub(crate) fn quad_form(m: &[f64], z: &[f64]) -> f64 {
+pub fn quad_form(m: &[f64], z: &[f64]) -> f64 {
     let p = z.len();
     let mut s = 0.0;
     for i in 0..p {

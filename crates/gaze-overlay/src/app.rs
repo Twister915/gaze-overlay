@@ -1090,7 +1090,7 @@ impl<'a> App<'a> {
     fn on_status_change(&mut self, s: &BackendStatus, now: f64) {
         tracing::info!("tracking status: {}", s.describe());
         match s {
-            BackendStatus::NoCamera(_) => self.banners.push(s.describe(), BannerKind::Warning, now, BANNER_ERROR, Some("status")),
+            BackendStatus::NoCamera(_) | BackendStatus::NoPhone(_) => self.banners.push(s.describe(), BannerKind::Warning, now, BANNER_ERROR, Some("status")),
             BackendStatus::Error(_) => self.banners.push(s.describe(), BannerKind::Error, now, BANNER_ERROR, Some("status")),
             BackendStatus::NeedsCalibration if self.calibration.is_none() => {
                 // First time this session: say exactly what to do, and leave it up longer.
@@ -1106,7 +1106,7 @@ impl<'a> App<'a> {
             BackendStatus::Tracking | BackendStatus::Paused => self.banners.remove_key("status"),
             BackendStatus::Starting | BackendStatus::NoFace => {}
         }
-        if matches!(s, BackendStatus::NoFace | BackendStatus::NoCamera(_) | BackendStatus::Error(_) | BackendStatus::Paused) {
+        if matches!(s, BackendStatus::NoFace | BackendStatus::NoCamera(_) | BackendStatus::NoPhone(_) | BackendStatus::Error(_) | BackendStatus::Paused) {
             self.sample_clock.reset();
         }
     }

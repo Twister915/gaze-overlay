@@ -9,9 +9,13 @@
 //! - [`body`]: the records and messages inside a packet.
 //! - [`replay`]: the replay window.
 //! - [`clock`]: phone-to-PC clock offset.
+//! - [`session`]: the PC's side of a session (receive order, one sender, rate limits, time-outs)
+//!   as a state machine without a socket.
+//! - [`sim`]: a simulated phone and synthetic faces, for tests.
 //! - [`geometry`]: column-major transforms and the phone's orientation.
 //!
-//! This crate does no networking; the receiver that uses it lives in the app.
+//! This crate does no networking: the socket and the thread that feed [`session::Receiver`]
+//! live in the app.
 
 pub mod body;
 pub mod clock;
@@ -21,6 +25,8 @@ pub mod hex;
 pub mod keys;
 pub mod pairing;
 pub mod replay;
+pub mod session;
+pub mod sim;
 pub mod wire;
 
 /// UDP port the PC listens on unless the user picks another.

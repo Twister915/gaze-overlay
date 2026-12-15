@@ -18,6 +18,8 @@ pub enum Page {
     Tracking,
     /// State, calibrate, reset.
     Calibration,
+    /// The optional iPhone input: on/off, source, pairing.
+    Iphone,
     /// The four global hotkeys.
     Hotkeys,
     /// Recording calibrations.
@@ -32,8 +34,18 @@ pub enum Page {
 
 impl Page {
     /// All pages in tab order.
-    pub const ALL: [Page; 9] =
-        [Page::Camera, Page::Display, Page::Tracking, Page::Calibration, Page::Hotkeys, Page::Recording, Page::Demo, Page::Advanced, Page::About];
+    pub const ALL: [Page; 10] = [
+        Page::Camera,
+        Page::Display,
+        Page::Tracking,
+        Page::Calibration,
+        Page::Iphone,
+        Page::Hotkeys,
+        Page::Recording,
+        Page::Demo,
+        Page::Advanced,
+        Page::About,
+    ];
 
     /// The tab's title.
     pub fn title(self) -> &'static str {
@@ -42,6 +54,7 @@ impl Page {
             Page::Display => "Display",
             Page::Tracking => "Tracking",
             Page::Calibration => "Calibration",
+            Page::Iphone => "iPhone",
             Page::Hotkeys => "Hotkeys",
             Page::Recording => "Recording",
             Page::Demo => "Demo mode",
@@ -85,12 +98,14 @@ pub enum Kind {
     Path,
     /// The Advanced page's table.
     List,
+    /// A picture the app draws (the pairing QR code).
+    Image,
 }
 
 impl Kind {
     /// Reached with Tab.
     pub fn tab_stop(self) -> bool {
-        !matches!(self, Kind::Label | Kind::Text | Kind::Value | Kind::Path)
+        !matches!(self, Kind::Label | Kind::Text | Kind::Value | Kind::Path | Kind::Image)
     }
 }
 
@@ -246,6 +261,27 @@ pub mod ids {
     /// "Open config folder".
     pub const ABOUT_CONFIG: u16 = 902;
 
+    /// "Use an iPhone" check box.
+    pub const PHONE_ON: u16 = 1000;
+    /// Gaze source drop-down.
+    pub const PHONE_SOURCE: u16 = 1001;
+    /// UDP port.
+    pub const PHONE_PORT: u16 = 1002;
+    /// Connection, addresses, calibrations (text).
+    pub const PHONE_STATUS: u16 = 1003;
+    /// "Show pairing code…".
+    pub const PHONE_SHOW: u16 = 1004;
+    /// "Hide code".
+    pub const PHONE_HIDE: u16 = 1005;
+    /// "Unpair".
+    pub const PHONE_UNPAIR: u16 = 1006;
+    /// The pairing QR code (picture).
+    pub const PHONE_QR: u16 = 1007;
+    /// The pairing code as text, or why it is hidden.
+    pub const PHONE_CODE: u16 = 1008;
+    /// Set-up and placement note.
+    pub const PHONE_NOTE: u16 = 1009;
+
     /// The first label id.
     pub const FIRST_LABEL: u16 = 2000;
 }
@@ -263,6 +299,8 @@ const CTRL_X: i32 = LEFT + LABEL_W;
 const CTRL_W: i32 = RIGHT - CTRL_X;
 /// The bottom of the page area.
 pub const PAGE_BOTTOM: i32 = TABS_RECT[1] + TABS_RECT[3] - 10;
+/// Side of the pairing QR code's picture, logical pixels.
+pub const QR_SIDE: i32 = 170;
 /// Height of a line of text (the message font, Segoe UI 9 pt, needs 16 logical pixels; 15 cut
 /// the descenders of the third line at 150 %).
 pub const LINE: i32 = 16;
@@ -374,6 +412,22 @@ pub fn layout() -> Vec<Item> {
     // The reset question, shown only after "Reset calibration…".
     b.text(CAL_CONFIRM_TEXT, LEFT, 2);
     b.buttons(LEFT, &[(CAL_CONFIRM_YES, "&Yes, forget it", 150), (CAL_CONFIRM_NO, "&Keep it", 150)]);
+
+    b.page(Page::Iphone);
+    b.check(PHONE_ON, "&Use an iPhone for gaze (listens on the local network only while this is on)");
+    let y = b.y;
+    b.label("Gaze &source:", [LEFT, y + 4, LABEL_W - 8, LINE + 1]);
+    b.add(PHONE_SOURCE, Kind::Combo, "", [CTRL_X, y, 220, 23]);
+    b.label("&Port (UDP):", [CTRL_X + 236, y + 4, 86, LINE + 1]);
+    b.add(PHONE_PORT, Kind::NumberEdit, "", [CTRL_X + 326, y, 80, 23]);
+    b.y += 30;
+    b.text(PHONE_STATUS, LEFT, 4);
+    b.buttons(LEFT, &[(PHONE_SHOW, "Show pairing &code…", 170), (PHONE_HIDE, "&Hide code", 110), (PHONE_UNPAIR, "U&npair", 110)]);
+    // The code: hidden until asked for; the picture is redrawn at each DPI.
+    b.add(PHONE_QR, Kind::Image, "", [LEFT, b.y, QR_SIDE, QR_SIDE]);
+    b.add(PHONE_CODE, Kind::Text, "", [LEFT + QR_SIDE + 12, b.y, RIGHT - LEFT - QR_SIDE - 12, QR_SIDE]);
+    b.y += QR_SIDE + 6;
+    b.text(PHONE_NOTE, LEFT, 5);
 
     b.page(Page::Hotkeys);
     for (i, (_, label)) in crate::settings_model::HOTKEYS.iter().enumerate() {

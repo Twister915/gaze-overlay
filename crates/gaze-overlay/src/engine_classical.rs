@@ -174,6 +174,7 @@ impl GazeEngine for ClassicalEngine {
                     dots_used: used,
                     fit_seconds,
                     pool: None,
+                    comparison: None,
                     head_movement: None,
                 })
             }

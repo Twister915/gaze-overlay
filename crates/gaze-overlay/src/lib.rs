@@ -43,10 +43,12 @@ pub mod hotkey;
 pub mod landmark_pool;
 pub mod logging;
 pub mod messages;
+pub mod phone;
 pub mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
 pub mod platform;
+pub mod qr;
 pub mod raw_recorder;
 pub mod recorder;
 pub mod saved;
@@ -127,7 +129,15 @@ impl Integration for DefaultIntegration {
         if simulate {
             Box::new(SimulatedBackend::new(config.simulate.clone()))
         } else {
-            Box::new(CameraBackend::new(CameraSettings::from_config(config)))
+            // The iPhone input sits beside the webcam; it opens no socket while it is off.
+            let webcam: Box<dyn GazeBackend> = Box::new(CameraBackend::new(CameraSettings::from_config(config)));
+            Box::new(phone::backend::CombinedBackend::new(
+                webcam,
+                phone::worker::PhoneEnvironment::from_config(config),
+                phone::worker::PhoneSettings::from_config(config),
+                config.hotkeys.calibrate.to_string(),
+                f64::from(config.calibration.compute_timeout_seconds),
+            ))
         }
     }
 
@@ -220,7 +230,8 @@ fn report_cli_message(e: &clap::Error, console: bool) -> ExitCode {
 }
 
 /// `--reset-calibration`: deletes the saved calibration and calibration runs of the tracker the
-/// config selects (as the running program would choose it, see [`engine::expected_engine`]).
+/// config selects (as the running program would choose it, see [`engine::expected_engine`]),
+/// and the iPhone calibration (not the pairing).
 /// Refused while gaze-overlay runs, since it would write its runs back; its tray menu does it.
 fn reset_calibration_files(config: &Config) -> ExitCode {
     match platform::single_instance::SingleInstance::acquire() {
@@ -236,7 +247,13 @@ fn reset_calibration_files(config: &Config) -> ExitCode {
         engine::find_model_here(model.as_deref()).found.is_some()
     });
     let path = saved::default_path();
-    match saved::reset_files(&path, kind) {
+    // The iPhone calibration goes too; the iPhone pairing stays.
+    let phone_files = phone::store::PhoneFiles::default_location();
+    let phone = phone_files.delete_calibration().map(|removed| removed.then(|| phone_files.calibration()));
+    match saved::reset_files(&path, kind).and_then(|mut removed| {
+        removed.extend(phone?);
+        Ok(removed)
+    }) {
         Ok(removed) => {
             tracing::info!("--reset-calibration: {} tracker, removed {removed:?}", kind);
             if removed.is_empty() {

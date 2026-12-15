@@ -148,6 +148,9 @@ pub struct EngineFit {
     /// For an engine that pools calibration runs ([`GazeEngine::keeps_runs`]): what this fit
     /// integrated. `None` for a single-run engine.
     pub pool: Option<PoolOutcome>,
+    /// The calibration runs as fitted, for the comparison with the iPhone (landmark tracker
+    /// only; `None` otherwise).
+    pub comparison: Option<crate::phone::compare::WebcamRuns>,
     /// How much the head moved in the run's head-movement step (`None`: the run had none).
     pub head_movement: Option<HeadMovementCheck>,
 }
@@ -214,7 +217,7 @@ pub enum PostureRefit {
 }
 
 /// What a pooled fit integrated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PoolOutcome {
     /// Earlier runs the new run was added to (0 for a first run or a fresh start).
     pub earlier: usize,
@@ -223,6 +226,9 @@ pub struct PoolOutcome {
     /// The earlier runs were set aside because the new run evidently comes from another
     /// set-up (camera moved, different seating).
     pub fresh_start: bool,
+    /// Leave-one-run-out error of the pooled fit (each run predicted by a calibration fitted on
+    /// the others), normalized screen units; `None` for a single run.
+    pub run_out_error: Option<f32>,
 }
 
 /// Why a fit failed, engine-neutral (both trackers have these four cases), mapped to the

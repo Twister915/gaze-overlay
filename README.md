@@ -4,7 +4,7 @@
 
 gaze-overlay turns an ordinary webcam into an eye tracker for Windows. It draws your gaze as
 a soft heatmap on top of your game, so people watching your screen share can follow your
-eyes. No special hardware, no account, nothing leaves your PC.
+eyes. No special hardware, no account, nothing goes to the internet.
 
 ## Who it is for, and what it looks like
 
@@ -81,7 +81,12 @@ Double-click the tray icon for the settings window, where the hotkeys can be cha
 - A face-landmark model (MediaPipe Face Mesh) run by the machine-learning runtime built into
   Windows, with a fallback to the app's original tracker if the model cannot load.
 - A native settings window covering every option (Camera, Display, Tracking, Calibration,
-  Hotkeys, Recording, Demo mode, Advanced, About), applied as you change it.
+  iPhone, Hotkeys, Recording, Demo mode, Advanced, About), applied as you change it.
+- Optional iPhone input (off by default): a paired iPhone running gaze-overlay's iPhone app
+  sends its face tracking over your local network. Calibrating measures the webcam and the
+  iPhone on the same dots and compares them like for like; you choose which one draws the
+  heatmap. Whether the iPhone is more accurate than your webcam is not known yet: the
+  comparison is there to measure it.
 - Demo mode: the heatmap follows the mouse, to check the overlay and your share without a
   camera.
 - The camera is on only while the heatmap, the preview or a calibration needs it.
@@ -103,8 +108,14 @@ Double-click the tray icon for the settings window, where the hotkeys can be cha
 
 ## Privacy
 
-- Everything runs on your PC. The app makes no network connections; its code has no
-  networking in it.
+- Everything runs on your PC. The app makes no internet connections. Its only networking is
+  the optional iPhone input, off by default: while it is on and paired, the app listens on one
+  UDP port on your local network for the paired iPhone, and only while gaze is needed or the
+  iPhone tab of the settings window is open. That stream is authenticated and encrypted with
+  the key from pairing; anything else that arrives is dropped. With the iPhone input off, no
+  network socket is opened.
+- The iPhone pairing key is saved in `%APPDATA%\gaze-overlay\phone-pairing.bin`, encrypted
+  for your Windows account. **Unpair** on the iPhone tab deletes it.
 - Camera frames are processed in memory and not saved, unless you turn on recording or ask the
   command-line camera test to save one.
 - Its files are in `%APPDATA%\gaze-overlay`: settings (`config.toml`), a log

@@ -239,11 +239,12 @@ fn model() -> SettingsModel {
     let mut m = SettingsModel::new(crate::config::default_config_text(), Vec::new(), false);
     let set = |m: &mut SettingsModel, s: &str, k: &str, v: &str| m.set(s, k, Some(v.to_string())).unwrap_or_else(|e| panic!("{s}.{k}: {e}"));
     set(&mut m, "camera", "device", &crate::config::toml_string(CAMERAS[0]));
+    set(&mut m, "phone", "enabled", "true");
     set(
         &mut m,
         "debug",
         "record_dir",
-        &crate::config::toml_string(r"C:\Users\joey\Documents\Gaze overlay recordings\Calibration sessions for the tracking diagnosis\December 2026"),
+        &crate::config::toml_string(r"C:\Users\Public\Documents\Gaze overlay recordings\Calibration sessions for the tracking diagnosis\December 2026"),
     );
     m
 }
@@ -261,7 +262,38 @@ fn landmark_info() -> BackendInfo {
         head_movement: true,
         touch_up: true,
         posture_model: Some("steady"),
+        comparison: Some(crate::phone::compare::Comparison {
+            held_out: crate::phone::compare::Figures { webcam: 0.1495, iphone: 0.0612, measurements: 26, dots: 13, runs: 2 },
+            run_out: Some(crate::phone::compare::Figures { webcam: 0.2215, iphone: 0.0811, measurements: 26, dots: 13, runs: 2 }),
+            seconds: 0.4,
+        }),
+        phone: Some(phone_state()),
+        ..BackendInfo::default()
     }
+}
+
+fn phone_state() -> crate::phone::worker::PhoneState {
+    use crate::phone::worker::{CalibrationFacts, PhoneDevice, PhoneState};
+    PhoneState {
+        enabled: true,
+        paired: true,
+        listening: Some("0.0.0.0:47474".parse().unwrap()),
+        device: Some(PhoneDevice { model: Some("iPhone 17 Pro".into()), os: Some("26.1".into()), app: Some("1.0".into()), peer: "192.168.1.31:50000".parse().unwrap() }),
+        last_frame: Some(99.9),
+        fps: Some(60.0),
+        face: true,
+        calibration: Some(CalibrationFacts { held_out: 0.0512, nested: true, run_out: Some(0.0704), runs: 2, model: "eyes+head", offset: false }),
+        ..PhoneState::default()
+    }
+}
+
+/// A pairing code for the snapshot (a fixed, made-up key).
+fn pairing_code_example(addresses: &[std::net::IpAddr]) -> crate::settings_view::PhoneCode {
+    use gaze_phone::pairing::{PairingInfo, group_code, pairing_code};
+    let key = gaze_phone::keys::PairingKey::from_bytes([0x5A; gaze_phone::keys::PAIRING_KEY_LEN]);
+    let info = PairingInfo { versions: vec![1], port: 47474, addresses: addresses.to_vec(), key: key.clone() };
+    let qr = crate::qr::QrCode::encode(info.to_pairing_string().unwrap().as_bytes()).unwrap();
+    crate::settings_view::PhoneCode { qr, code: group_code(&pairing_code(&key).unwrap()), port: 47474, addresses: addresses.to_vec(), capture_excluded: true }
 }
 
 fn fallback_info() -> BackendInfo {
@@ -282,15 +314,24 @@ struct Shot {
     page: Page,
     info: BackendInfo,
     confirm_reset: bool,
+    /// The pairing code is shown.
+    code: bool,
 }
 
 fn shots() -> Vec<Shot> {
     let mut v: Vec<Shot> = Page::ALL
         .iter()
-        .map(|&p| Shot { name: format!("{}-{}", p.index() + 1, p.title().to_lowercase().replace(' ', "-")), page: p, info: landmark_info(), confirm_reset: false })
+        .map(|&p| Shot {
+            name: format!("{}-{}", p.index() + 1, p.title().to_lowercase().replace(' ', "-")),
+            page: p,
+            info: landmark_info(),
+            confirm_reset: false,
+            code: false,
+        })
         .collect();
-    v.push(Shot { name: "3b-tracking-fallback".into(), page: Page::Tracking, info: fallback_info(), confirm_reset: false });
-    v.push(Shot { name: "4b-calibration-confirm-reset".into(), page: Page::Calibration, info: landmark_info(), confirm_reset: true });
+    v.push(Shot { name: "3b-tracking-fallback".into(), page: Page::Tracking, info: fallback_info(), confirm_reset: false, code: false });
+    v.push(Shot { name: "4b-calibration-confirm-reset".into(), page: Page::Calibration, info: landmark_info(), confirm_reset: true, code: false });
+    v.push(Shot { name: "5b-iphone-pairing-code".into(), page: Page::Iphone, info: landmark_info(), confirm_reset: false, code: true });
     v
 }
 
@@ -329,10 +370,12 @@ fn render_all(dir: &Path, dpi: u32, report: &mut Vec<String>) {
     let cameras: Vec<String> = CAMERAS.iter().map(|s| s.to_string()).collect();
     let errors: [Option<String>; crate::settings_model::HOTKEY_COUNT] = [None, None, Some("Hot key is already registered.".into()), None, None];
     let input: [Option<String>; crate::settings_model::HOTKEY_COUNT] = Default::default();
-    let last = CalibrationSummary { mean_error: 0.045, grade: CalibrationGrade::Good, points_used: 12, points_total: 13, notes: Vec::new(), touch_up: None };
+    let last = CalibrationSummary { mean_error: 0.045, grade: CalibrationGrade::Good, points_used: 12, points_total: 13, notes: Vec::new(), touch_up: None, run_out_error: None };
     let adv_row = crate::config::KEYS.iter().position(|k| k.section == "heatmap" && k.key == "uncertainty_dimming");
     let test_text = "Logitech HD Pro Webcam C920: 1920x1080 NV12 at 30 fps, opened in 0.8 s.\r\nMeasured 29.9 fps (0 frames skipped by the \
                      camera). Brightness 112 of 255. Face found in 58 of 60 checks.";
+    let addresses: Vec<std::net::IpAddr> = vec!["192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap()];
+    let code = pairing_code_example(&addresses);
     for shot in shots() {
         let view = build(&ViewInputs {
             model: &m,
@@ -358,6 +401,11 @@ fn render_all(dir: &Path, dpi: u32, report: &mut Vec<String>) {
             config_path: &config_path,
             log_path: Some(&log_path),
             data_dir: dir.to_path_buf(),
+            phone_code: shot.code.then_some(&code),
+            phone_message: "",
+            phone_error: false,
+            addresses: &addresses,
+            now: 100.0,
         });
         view.apply(&mut w);
         if let Some(r) = adv_row {
