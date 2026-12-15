@@ -114,20 +114,29 @@ impl Normal {
     /// Ridge solution: `(A + λ·Σw·I + diag(prior precision)) β = b` for each output, where the
     /// prior precision of input `j` for output `o` comes from `prior_sd[j][o]` (raw units; infinite
     /// or non-positive = no prior).
+    #[cfg(test)]
     pub fn solve(&self, lambda: f64, prior_sd: &[[f64; 2]]) -> Option<LinearModel> {
+        self.solve_centred(lambda, prior_sd, &[])
+    }
+
+    /// [`Self::solve`] with prior means `prior_mean[j][o]` (raw units; missing = 0) for the
+    /// inputs that have a prior.
+    pub fn solve_centred(&self, lambda: f64, prior_sd: &[[f64; 2]], prior_mean: &[[f64; 2]]) -> Option<LinearModel> {
         let p = self.p;
         let mut coef = vec![[0.0; 2]; p];
         for o in 0..2 {
             let mut m = self.a.clone();
+            let mut c: Vec<f64> = self.b.iter().map(|v| v[o]).collect();
             for j in 0..p {
                 let sd = prior_sd.get(j).map_or(f64::INFINITY, |s| s[o]);
                 let prior = if sd.is_finite() && sd > 0.0 { (PRIOR_RESIDUAL_SD / (sd * self.scale[j])).powi(2) } else { 0.0 };
                 m[j * p + j] += lambda * self.wsum + prior + 1e-12;
+                // The prior on the standardised coefficient is centred at mean·scale.
+                c[j] += prior * prior_mean.get(j).map_or(0.0, |v| v[o]) * self.scale[j];
             }
             if !cholesky(&mut m, p) {
                 return None;
             }
-            let mut c: Vec<f64> = self.b.iter().map(|v| v[o]).collect();
             chol_solve(&m, p, &mut c);
             for j in 0..p {
                 coef[j][o] = c[j];
@@ -273,6 +282,10 @@ mod tests {
         let pinned = ne.solve(0.0, &[[1e-4, f64::INFINITY], [f64::INFINITY; 2], [f64::INFINITY; 2]]).unwrap();
         assert!(pinned.raw_coef(0)[0].abs() < 0.01, "{:?}", pinned.raw_coef(0));
         assert!((pinned.raw_coef(0)[1] - 0.5).abs() < 1e-6);
+        // ... and a centred one pins it at its mean, the others refitted around it.
+        let centred = ne.solve_centred(0.0, &[[1e-4, f64::INFINITY], [f64::INFINITY; 2], [f64::INFINITY; 2]], &[[3.0, 0.0]]).unwrap();
+        assert!((centred.raw_coef(0)[0] - 3.0).abs() < 0.01, "{:?}", centred.raw_coef(0));
+        assert!((centred.raw_coef(0)[1] - 0.5).abs() < 1e-6);
     }
 
     #[test]

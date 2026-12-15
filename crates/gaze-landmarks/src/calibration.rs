@@ -43,6 +43,7 @@ use gaze_core::CalibrationQuality;
 
 use crate::correction::{CORRECTION_PAYLOAD_LEN, GazeCorrection};
 use crate::posture::{POSTURE_PAYLOAD_LEN, PostureCompensation, PostureFrame};
+use crate::posture_model::{PostureModel, Priors, pitch_slopes, remove_pitch};
 use crate::appearance::{APPEARANCE_COMPONENTS, AppearanceBasis, EyePatch, PATCH_LEN, PatchStats};
 use crate::setup::{SetupMatch, SetupSignature, SetupVerdict};
 use crate::features::{EYE_VALUES, FeatureSet, Input, LandmarkFeatures};
@@ -116,6 +117,14 @@ pub struct LandmarkCalibrationConfig {
     /// Total weight of one head-movement group ([`LandmarkCalibrationBuilder::add_posture_sample`],
     /// all frames of one target in one run), in units of one calibration dot. Default 3.
     pub posture_weight: f64,
+    /// How head pose enters the model ([`PostureModel`]); saved with the calibration. The
+    /// builder can refit the same samples under another one
+    /// ([`LandmarkCalibrationBuilder::set_posture_model`]). Default [`PostureModel::STEADY`]
+    /// (geometric vertically, free yaw): on the 2026-12-15 recordings it matched the free model
+    /// on same-camera leave-one-run-out error (0.112 both) and lowered the posture-stress score
+    /// 0.093 → 0.081, the vertical shift per 5° of same-dot pitch +0.039 → +0.014 and the
+    /// counter-rotation shift 0.063 → 0.026. [`PostureModel::SHARP`] is the previous model.
+    pub posture_model: PostureModel,
 }
 
 impl Default for LandmarkCalibrationConfig {
@@ -138,6 +147,7 @@ impl Default for LandmarkCalibrationConfig {
             posture: None,
             run_offsets: false,
             posture_weight: 3.0,
+            posture_model: PostureModel::default(),
         }
     }
 }
@@ -338,6 +348,11 @@ pub struct LandmarkCalibration {
     pub(crate) correction: Option<GazeCorrection>,
     /// Geometric posture compensation with the reference posture it was fitted in.
     pub(crate) posture: Option<PostureFrame>,
+    /// Posture model it was fitted under.
+    pub(crate) posture_model: PostureModel,
+    /// Within-fixation pitch slopes removed from the appearance scores (with
+    /// [`PostureModel::appearance_pitch_free`] and an appearance model).
+    pub(crate) pitch_slopes: Option<Vec<f64>>,
 }
 
 impl LandmarkCalibration {
@@ -368,6 +383,17 @@ impl LandmarkCalibration {
     /// saved with the calibration.
     pub fn set_correction(&mut self, correction: Option<GazeCorrection>) {
         self.correction = correction;
+    }
+
+    /// Posture model it was fitted under.
+    pub fn posture_model(&self) -> PostureModel {
+        self.posture_model
+    }
+
+    /// Appearance-score slopes on head pitch it removes (see
+    /// [`PostureModel::appearance_pitch_free`]), one per component.
+    pub fn appearance_pitch_slopes(&self) -> Option<&[f64]> {
+        self.pitch_slopes.as_deref()
     }
 
     /// Chosen feature set.
@@ -447,6 +473,9 @@ impl LandmarkCalibration {
         if x.len() != self.model.dim() {
             return None;
         }
+        if let Some(s) = &self.pitch_slopes {
+            remove_pitch(&mut x, s, f64::from(f.pitch));
+        }
         let out: Vec<(Input, [f64; 2])> = self
             .feature_set
             .inputs()
@@ -481,7 +510,7 @@ impl LandmarkCalibration {
         // The geometric inputs compose the head in: switched off, the head is held at its
         // calibration mean inside them.
         let mut held = *f;
-        if !head_terms && self.feature_set.is_geometric() {
+        if !head_terms && (self.feature_set.is_geometric() || self.pitch_slopes.is_some()) {
             let mean = |input: Input| FeatureSet::DOMAIN.inputs().iter().position(|&i| i == input).map(|j| self.domain.mean[j] as f32);
             held.yaw = mean(Input::Yaw).unwrap_or(f.yaw);
             held.pitch = mean(Input::Pitch).unwrap_or(f.pitch);
@@ -495,6 +524,9 @@ impl LandmarkCalibration {
         }
         if x.len() != self.model.dim() {
             return None;
+        }
+        if let Some(s) = &self.pitch_slopes {
+            remove_pitch(&mut x, s, f64::from(held.pitch));
         }
         if !head_terms {
             for (j, input) in self.feature_set.inputs().into_iter().enumerate() {
@@ -594,6 +626,8 @@ struct Data<'a> {
     y0: Vec<[f64; 2]>,
     /// Per row: screen residual / model residual (the posture gain `k`; 1 without).
     gain: Vec<f64>,
+    /// Per row: its (run, target) fixation, constant gaze within one key.
+    fixation: Vec<u64>,
 }
 
 /// Result of one selection on a subset of dots.
@@ -606,6 +640,8 @@ struct Selection {
     candidates: Vec<Candidate>,
     /// LOTO residual of each row of the subset under the chosen candidate (NaN elsewhere).
     loo: Vec<[f64; 2]>,
+    /// Pitch slopes removed from the appearance scores (pitch-free appearance).
+    pitch_slopes: Option<Vec<f64>>,
 }
 
 /// Same dot position (coordinates equal to 1e-6).
@@ -676,6 +712,20 @@ fn push_row<'a>(data: &mut Data<'a>, g: &'a Group, i: usize, w: f64, posture: Op
     data.y0.push(y);
     data.gain.push(k);
     data.w.push(w);
+    let key = (u64::from(g.target[0].to_bits()) << 32 | u64::from(g.target[1].to_bits())) ^ u64::from(g.run).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    data.fixation.push(key);
+}
+
+/// Pitch of every row (as the model sees it).
+fn row_pitch(data: &Data<'_>) -> Vec<f64> {
+    data.feats.iter().map(|f| f64::from(f.pitch)).collect()
+}
+
+/// Removes the pitch slopes from the appearance columns of the row-major design `x`.
+fn remove_pitch_all(x: &mut [f64], p: usize, slopes: &[f64], pitch: &[f64]) {
+    for (row, &pv) in x.chunks_exact_mut(p).zip(pitch) {
+        remove_pitch(row, slopes, pv);
+    }
 }
 
 /// Weighted mean left − right difference over rows where both eyes are valid.
@@ -742,9 +792,6 @@ fn fold_basis(data: &Data<'_>, subset: &[usize]) -> Option<AppearanceBasis> {
     AppearanceBasis::fit(&s, APPEARANCE_COMPONENTS, data.full_basis.as_ref(), BASIS_ITERATIONS[1])
 }
 
-fn prior_table(inputs: &[Input]) -> Vec<[f64; 2]> {
-    inputs.iter().map(|i| i.prior_sd()).collect()
-}
 
 fn floors(inputs: &[Input]) -> Vec<f64> {
     inputs.iter().map(|i| i.floor()).collect()
@@ -771,12 +818,18 @@ type Fold = (Vec<[f64; 2]>, FeatureSet, f64);
 
 /// Head coefficients of `m` are physically plausible: direct terms not of the wrong sign
 /// (beyond a quarter prior SD) and no head term beyond three prior SDs.
-fn plausible(m: &LinearModel, inputs: &[Input]) -> bool {
+fn plausible(m: &LinearModel, inputs: &[Input], pr: &Priors) -> bool {
     inputs.iter().enumerate().filter(|(_, i)| i.is_head() || i.is_geometric()).all(|(j, i)| {
         let c = m.raw_coef(j);
-        let sd = i.prior_sd();
         let sign = i.expected_sign();
-        (0..2).all(|o| c[o].abs() <= 3.0 * sd[o] && (sign[o] == 0 || f64::from(sign[o]) * c[o] >= -0.25 * sd[o]))
+        // Bounds of the posture model's prior (a pinned coefficient is at its mean by
+        // construction); the sign check uses the physical prior's scale.
+        let (sd, mean, phys) = (pr.sd[j], pr.mean[j], i.prior_sd());
+        (0..2).all(|o| {
+            let within = !sd[o].is_finite() || (c[o] - mean[o]).abs() <= 3.0 * sd[o] + 1e-9;
+            let signed = sign[o] == 0 || !phys[o].is_finite() || f64::from(sign[o]) * c[o] >= -0.25 * phys[o];
+            within && signed
+        })
     })
 }
 
@@ -880,6 +933,12 @@ impl LandmarkCalibrationBuilder {
         &self.config
     }
 
+    /// Switches the posture model for the next [`Self::fit`]: the pooled samples (and any
+    /// head-movement samples) are refitted under it, no recalibration needed.
+    pub fn set_posture_model(&mut self, model: PostureModel) {
+        self.config.posture_model = model;
+    }
+
     /// Adds one frame taken while the user looked at `target`. Blinks, low-confidence frames
     /// and frames without a usable eye are accepted but counted as rejected; a non-finite target
     /// is ignored.
@@ -976,6 +1035,7 @@ impl LandmarkCalibrationBuilder {
             always_stats: None,
             y0: Vec::new(),
             gain: Vec::new(),
+            fixation: Vec::new(),
         };
         let push = push_row;
         let posture = posture.as_ref();
@@ -1071,23 +1131,40 @@ impl LandmarkCalibrationBuilder {
         let rows = Self::train_rows(data, subset);
         let target_rows: Vec<usize> = subset.iter().flat_map(|&t| data.rows_of[t].iter().copied()).collect();
         let diff = eye_diff(data, &rows);
-        let basis = if cfg.feature_sets.iter().any(|s| s.has_appearance()) { fold_basis(data, subset) } else { None };
+        let pm = cfg.posture_model;
+        let sets = pm.feature_sets(&cfg.feature_sets);
+        let basis = if sets.iter().any(|s| s.has_appearance()) { fold_basis(data, subset) } else { None };
+        let pitch = (pm.appearance_pitch_free && basis.is_some()).then(|| row_pitch(data));
         let nl = cfg.lambdas.len();
         let mut candidates = Vec::new();
         let mut resid_all: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-        for &set in &cfg.feature_sets {
+        let mut slopes_all: Vec<Option<Vec<f64>>> = Vec::new();
+        for &set in &sets {
             let inputs = set.inputs();
             let p = inputs.len();
-            let (fl, pr) = (floors(&inputs), prior_table(&inputs));
+            let (fl, pr) = (floors(&inputs), pm.priors(&inputs));
             let mut resid = vec![vec![[f64::NAN; 2]; n]; nl];
-            let x = design(data, set, &diff, basis.as_ref());
+            let mut x = design(data, set, &diff, basis.as_ref());
+            // Pitch-free appearance: slopes from the training rows' fixations (like the basis,
+            // shared by the LOTO folds inside this selection).
+            let slopes = match (&mut x, &pitch) {
+                (Some(x), Some(pv)) if set.has_appearance() => {
+                    let s = pitch_slopes(x, p, APPEARANCE_COMPONENTS, pv, &data.w, &data.fixation, &rows);
+                    if let Some(s) = &s {
+                        remove_pitch_all(x, p, s, pv);
+                    }
+                    s
+                }
+                _ => None,
+            };
+            slopes_all.push(slopes);
             if let Some(x) = &x {
                 for &t in subset {
                     let others: Vec<usize> = subset.iter().copied().filter(|&s| s != t).collect();
                     let train = Self::train_rows(data, &others);
                     let Some(ne) = prepare(x, p, &data.y, &data.w, &train, &fl) else { continue };
                     for (li, &lam) in cfg.lambdas.iter().enumerate() {
-                        if let Some(m) = ne.solve(lam, &pr) {
+                        if let Some(m) = ne.solve_centred(lam, &pr.sd, &pr.mean) {
                             for &i in &data.rows_of[t] {
                                 let q = m.predict(&x[i * p..(i + 1) * p]);
                                 resid[li][i] = [q[0] - data.y[i][0], q[1] - data.y[i][1]];
@@ -1112,7 +1189,7 @@ impl LandmarkCalibrationBuilder {
                         / subset.len() as f64
                 };
                 let ok = !((set.has_head() || set.is_geometric()) && cfg.head_sign_check)
-                    || full.as_ref().and_then(|ne| ne.solve(lam, &pr)).is_some_and(|m| plausible(&m, &inputs));
+                    || full.as_ref().and_then(|ne| ne.solve_centred(lam, &pr.sd, &pr.mean)).is_some_and(|m| plausible(&m, &inputs, &pr));
                 candidates.push(Candidate { feature_set: set, lambda: lam, score, plausible: ok });
             }
             resid_all.push(resid);
@@ -1126,7 +1203,7 @@ impl LandmarkCalibrationBuilder {
         let mut chosen = None;
         if cfg.prefer_in_order {
             // First set with any eligible strength; within it the strongest ridge near its best.
-            for si in 0..cfg.feature_sets.len() {
+            for si in 0..sets.len() {
                 let row = &candidates[si * nl..(si + 1) * nl];
                 let best = row.iter().filter(|c| eligible(c)).map(|c| c.score).fold(f64::INFINITY, f64::min);
                 if !best.is_finite() {
@@ -1142,7 +1219,7 @@ impl LandmarkCalibrationBuilder {
         if !best.is_finite() {
             return None;
         }
-        'sets: for si in 0..cfg.feature_sets.len() {
+        'sets: for si in 0..sets.len() {
             if chosen.is_some() {
                 break;
             }
@@ -1157,12 +1234,17 @@ impl LandmarkCalibrationBuilder {
             }
         }
         let (si, li) = chosen?;
-        let set = cfg.feature_sets[si];
+        let set = sets[si];
         let inputs = set.inputs();
-        let x = design(data, set, &diff, basis.as_ref())?;
-        let model = prepare(&x, inputs.len(), &data.y, &data.w, &rows, &floors(&inputs))?.solve(cfg.lambdas[li], &prior_table(&inputs))?;
+        let pitch_slopes = slopes_all.swap_remove(si);
+        let mut x = design(data, set, &diff, basis.as_ref())?;
+        if let (Some(s), Some(pv)) = (&pitch_slopes, &pitch) {
+            remove_pitch_all(&mut x, inputs.len(), s, pv);
+        }
+        let pr = pm.priors(&inputs);
+        let model = prepare(&x, inputs.len(), &data.y, &data.w, &rows, &floors(&inputs))?.solve_centred(cfg.lambdas[li], &pr.sd, &pr.mean)?;
         let basis = if set.has_appearance() { basis } else { None };
-        Some(Selection { set, basis, lambda: cfg.lambdas[li], model, eye_diff: diff, candidates, loo: resid_all.swap_remove(si).swap_remove(li) })
+        Some(Selection { set, basis, lambda: cfg.lambdas[li], model, eye_diff: diff, candidates, loo: resid_all.swap_remove(si).swap_remove(li), pitch_slopes })
     }
 
     /// Per-run offsets (see [`LandmarkCalibrationConfig::run_offsets`]): two rounds of selecting
@@ -1212,13 +1294,16 @@ impl LandmarkCalibrationBuilder {
         }
         let inputs = sel.set.inputs();
         let p = inputs.len();
-        let x = design(data, sel.set, &sel.eye_diff, sel.basis.as_ref())?;
-        let (fl, pr) = (floors(&inputs), prior_table(&inputs));
+        let mut x = design(data, sel.set, &sel.eye_diff, sel.basis.as_ref())?;
+        if let Some(s) = &sel.pitch_slopes {
+            remove_pitch_all(&mut x, p, s, &row_pitch(data));
+        }
+        let (fl, pr) = (floors(&inputs), self.config.posture_model.priors(&inputs));
         let (mut err, mut n_groups, mut sq, mut n_rows) = (0.0f64, 0usize, [0.0f64; 2], 0usize);
         let mut cov = [[0.0f64; 2]; 2];
         for &r in &runs {
             let train: Vec<usize> = (0..data.feats.len()).filter(|&i| data.run_of[i] != r).collect();
-            let m = prepare(&x, p, &data.y, &data.w, &train, &fl)?.solve(sel.lambda, &pr)?;
+            let m = prepare(&x, p, &data.y, &data.w, &train, &fl)?.solve_centred(sel.lambda, &pr.sd, &pr.mean)?;
             for rows in &data.rows_of {
                 let held: Vec<usize> = rows.iter().copied().filter(|&i| data.run_of[i] == r).collect();
                 if held.is_empty() {
@@ -1278,6 +1363,9 @@ impl LandmarkCalibrationBuilder {
             x.clear();
             if !design_row(&data.feats[i], data.patches[i], sel.set, &sel.eye_diff, sel.basis.as_ref(), &mut x) {
                 return None;
+            }
+            if let Some(s) = &sel.pitch_slopes {
+                remove_pitch(&mut x, s, f64::from(data.feats[i].pitch));
             }
             let q = sel.model.predict(&x);
             out.push([q[0] - data.y[i][0], q[1] - data.y[i][1]]);
@@ -1502,6 +1590,8 @@ impl LandmarkCalibrationBuilder {
                 setup: self.setups.last().cloned().flatten(),
                 correction: None,
                 posture: self.posture_frame(),
+                posture_model: cfg.posture_model,
+                pitch_slopes: sel.pitch_slopes,
             },
             report,
         ))
@@ -1515,9 +1605,10 @@ impl LandmarkCalibrationBuilder {
 /// File magic: distinct from gaze-core's `GAZECAL\0` and the overlay's `GZOVCAL1`.
 pub const CALIBRATION_MAGIC: &[u8; 8] = b"GZLMKCAL";
 /// Format version written by [`LandmarkCalibration::to_bytes`] (2: eye-appearance basis
-/// appended; 3: camera set-up signature appended; 4: touch-up correction appended; versions 1
-/// to 3 are still read).
-pub const CALIBRATION_FORMAT_VERSION: u32 = 4;
+/// appended; 3: camera set-up signature appended; 4: touch-up correction and posture
+/// compensation appended; 5: posture model and appearance pitch slopes appended; versions 1 to
+/// 4 are still read, as the free posture model).
+pub const CALIBRATION_FORMAT_VERSION: u32 = 5;
 const MAX_INPUTS: usize = 64;
 
 /// Errors from [`LandmarkCalibration::from_bytes`].
@@ -1659,6 +1750,15 @@ impl LandmarkCalibration {
             }
             None => o.push(0),
         }
+        // Version 5: posture model, then the pitch slopes of the appearance scores.
+        self.posture_model.put(&mut o);
+        match &self.pitch_slopes {
+            Some(s) => {
+                o.push(1);
+                s.iter().for_each(|&v| put(&mut o, v));
+            }
+            None => o.push(0),
+        }
         let crc = crc32(&o);
         o.extend_from_slice(&crc.to_le_bytes());
         o
@@ -1776,6 +1876,20 @@ impl LandmarkCalibration {
         } else {
             None
         };
+        let (posture_model, pitch_slopes) = if version >= 5 {
+            let m = PostureModel::read(r.take(PostureModel::PAYLOAD_LEN)?).ok_or(Invalid("posture model"))?;
+            let s = match r.take(1)?[0] {
+                0 => None,
+                1 => Some(r.finite_f64s(APPEARANCE_COMPONENTS, "appearance pitch slopes")?),
+                _ => return Err(Invalid("appearance pitch flag")),
+            };
+            if s.is_some() && appearance.is_none() {
+                return Err(Invalid("appearance pitch slopes"));
+            }
+            (m, s)
+        } else {
+            (PostureModel::SHARP, None)
+        };
         let rest = r.b.len() - r.pos;
         if rest != 0 {
             return Err(TrailingBytes(rest));
@@ -1796,6 +1910,8 @@ impl LandmarkCalibration {
             setup,
             correction,
             posture,
+            posture_model,
+            pitch_slopes,
         })
     }
 }
@@ -2042,6 +2158,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::features::EyeFeatures;
     use crate::gaze::LandmarkQuality;
+    use crate::posture_model::HeadModel;
 
     pub(crate) fn reference() -> LandmarkReference {
         let mut r = LandmarkReference {
@@ -2155,7 +2272,10 @@ pub(crate) mod tests {
         let r1 = reference();
         let mut r2 = LandmarkReference { openness: [0.27, 0.29], pose: [0.02, 0.2, 0.0], ..r1 };
         r2.id = r2.compute_id();
-        let mut b = LandmarkCalibrationBuilder::new(r1, LandmarkCalibrationConfig::default());
+        // The synthetic second run has another head pitch with the same iris offsets, which is a
+        // gaze change for the physically coupled steady model; this test is about pooling.
+        let sharp = LandmarkCalibrationConfig { posture_model: PostureModel::SHARP, ..LandmarkCalibrationConfig::default() };
+        let mut b = LandmarkCalibrationBuilder::new(r1, sharp.clone());
         let mut rng = Rng(5);
         for t in DOTS {
             for _ in 0..5 {
@@ -2192,7 +2312,7 @@ pub(crate) mod tests {
 
         // Persistence: same samples, same fit.
         let bytes = b.to_bytes();
-        let back = LandmarkCalibrationBuilder::from_bytes(&bytes, LandmarkCalibrationConfig::default()).unwrap();
+        let back = LandmarkCalibrationBuilder::from_bytes(&bytes, sharp).unwrap();
         assert_eq!(back.groups, b.groups);
         assert_eq!(back.runs, b.runs);
         assert_eq!(back.reference().id, r2.id);
@@ -2432,20 +2552,23 @@ pub(crate) mod tests {
         tampered.model.scale[0] = 0.0;
         assert!(LandmarkCalibration::from_bytes(&tampered.to_bytes()).is_err());
         // Future version.
-        let mut v5 = bytes.clone();
-        v5[8] = 5;
-        let n = v5.len();
-        let crc = crc32(&v5[..n - 4]);
-        v5[n - 4..].copy_from_slice(&crc.to_le_bytes());
-        assert_eq!(LandmarkCalibration::from_bytes(&v5), Err(CalibrationDecodeError::UnsupportedVersion { found: 5, supported: 4 }));
-        // Versions 3 (no correction and posture flags), 2 (no set-up flag either) and 1 (no appearance block
-        // either) are still read.
-        for (version, strip) in [(3u8, 6usize), (2, 7), (1, 11)] {
+        let mut v6 = bytes.clone();
+        v6[8] = 6;
+        let n = v6.len();
+        let crc = crc32(&v6[..n - 4]);
+        v6[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(LandmarkCalibration::from_bytes(&v6), Err(CalibrationDecodeError::UnsupportedVersion { found: 6, supported: 5 }));
+        // Versions 4 (no posture model and pitch slopes), 3 (no correction and posture flags
+        // either), 2 (no set-up flag either) and 1 (no appearance block either) are still read.
+        let v5 = PostureModel::PAYLOAD_LEN + 1;
+        for (version, strip) in [(4u8, 4 + v5), (3, 6 + v5), (2, 7 + v5), (1, 11 + v5)] {
             let mut old = bytes[..bytes.len() - strip].to_vec();
             old[8] = version;
             let crc = crc32(&old);
             old.extend_from_slice(&crc.to_le_bytes());
-            assert_eq!(LandmarkCalibration::from_bytes(&old).unwrap(), cal, "version {version}");
+            // Older calibrations were fitted under the free model.
+            let want = LandmarkCalibration { posture_model: PostureModel::SHARP, ..cal.clone() };
+            assert_eq!(LandmarkCalibration::from_bytes(&old).unwrap(), want, "version {version}");
         }
         // With a set-up signature.
         let mut with = cal.clone();
@@ -2586,7 +2709,7 @@ pub(crate) mod tests {
             }
             b
         };
-        let base = LandmarkCalibrationConfig { feature_sets: vec![FeatureSet::EYES], nested: false, ..LandmarkCalibrationConfig::default() };
+        let base = LandmarkCalibrationConfig { feature_sets: vec![FeatureSet::EYES], nested: false, posture_model: PostureModel::SHARP, ..LandmarkCalibrationConfig::default() };
         let plain = make(base.clone(), &mut Rng(3)).fit().unwrap().1.run_out_error.unwrap();
         let comp = make(LandmarkCalibrationConfig { posture: Some(pc), ..base.clone() }, &mut Rng(3)).fit().unwrap();
         let comp_err = comp.1.run_out_error.unwrap();
@@ -2682,6 +2805,98 @@ pub(crate) mod tests {
         }
         let (c2, _) = nb.fit().unwrap();
         assert!(!c2.uses_appearance());
+    }
+
+    #[test]
+    fn posture_models_refit_the_same_samples_and_roundtrip() {
+        // Vertical gaze only in the patch; within each fixation the head pitch wobbles and
+        // changes the eye's image as a gaze change of 3x the pitch would (an artefact).
+        let r = reference();
+        let cfg = LandmarkCalibrationConfig {
+            feature_sets: vec![FeatureSet::EYES | FeatureSet::OPENNESS | FeatureSet::APPEARANCE, FeatureSet::EYES | FeatureSet::OPENNESS],
+            nested: false,
+            posture_model: PostureModel::SHARP,
+            ..LandmarkCalibrationConfig::default()
+        };
+        let mut b = LandmarkCalibrationBuilder::new(r, cfg);
+        let mut rng = Rng(31);
+        let frame = |t: [f32; 2], d: f32, rng: &mut Rng| {
+            let mut obs = observation(&r, t, rng, 0.004, 0.25 + d);
+            for e in &mut obs.features.eyes {
+                e.iris[1] = -0.03 + 0.01 * rng.normal() as f32;
+                e.openness = 0.28;
+            }
+            obs.patch = Some(patch(t[1] + 3.0 * d, rng));
+            obs
+        };
+        for t in DOTS {
+            for _ in 0..12 {
+                let d = 0.02 * rng.normal() as f32;
+                b.add_sample(t, &frame(t, d, &mut rng)).unwrap();
+            }
+        }
+        let shift = |b: &LandmarkCalibrationBuilder| {
+            let (cal, _) = b.fit().unwrap();
+            let mut rng = Rng(5);
+            let (o0, o1) = (frame([0.5, 0.5], 0.0, &mut rng), frame([0.5, 0.5], 0.05, &mut rng));
+            let d = cal.predict_observation(&o1).unwrap().pos[1] - cal.predict_observation(&o0).unwrap().pos[1];
+            (cal, d.abs())
+        };
+        let (sharp, s_sharp) = shift(&b);
+        assert!(sharp.appearance_pitch_slopes().is_none() && sharp.posture_model() == PostureModel::SHARP);
+        b.set_posture_model(PostureModel { appearance_pitch_free: true, ..PostureModel::SHARP });
+        let (free, s_free) = shift(&b);
+        assert!(free.uses_appearance() && free.appearance_pitch_slopes().is_some());
+        assert!(s_sharp > 0.05 && s_free < 0.3 * s_sharp, "pitch artefact moves y by {s_sharp} (sharp), {s_free} (pitch-free appearance)");
+        assert_eq!(LandmarkCalibration::from_bytes(&free.to_bytes()).unwrap(), free);
+        // Every head model fits these samples and round-trips.
+        for head in [HeadModel::NoPitch, HeadModel::PitchPrior { mean: 0.0, sd: 0.1 }, HeadModel::Geometric, HeadModel::GeometricVertical] {
+            b.set_posture_model(PostureModel { head, appearance_pitch_free: false });
+            let (cal, _) = b.fit().unwrap_or_else(|e| panic!("{head:?}: {e}"));
+            assert_eq!(cal.posture_model().head, head);
+            assert_eq!(LandmarkCalibration::from_bytes(&cal.to_bytes()).unwrap(), cal, "{head:?}");
+        }
+    }
+
+    #[test]
+    fn steady_model_ignores_a_counter_rotated_nod() {
+        // The head pitch follows the vertical gaze (habitual coordination), the iris carries the
+        // rest; a later nod with the eyes counter-rotating must not move the free yaw/pitch
+        // model's estimate much under the steady (geometric vertical) model.
+        let r = reference();
+        let cfg = LandmarkCalibrationConfig { feature_sets: vec![FeatureSet::EYES | FeatureSet::HEAD_ROTATION], nested: false, posture_model: PostureModel::SHARP, ..LandmarkCalibrationConfig::default() };
+        let mut rng = Rng(17);
+        // Vertical gaze direction (rad, down positive) = pitch + EYE_GAIN·iris across.
+        let nod = |t: [f32; 2], pitch: f32, rng: &mut Rng| {
+            let mut o = observation(&r, t, rng, 0.003, pitch);
+            let dir = 0.5 * (t[1] - 0.5);
+            let v = (dir - (pitch - 0.25)) / 2.5 + 0.002 * rng.normal() as f32;
+            for e in &mut o.features.eyes {
+                e.iris[1] = v;
+            }
+            o
+        };
+        let mut b = LandmarkCalibrationBuilder::new(r, cfg);
+        for t in DOTS {
+            for _ in 0..15 {
+                let pitch = 0.25 + 0.4 * 0.5 * (t[1] - 0.5) + 0.004 * rng.normal() as f32;
+                b.add_sample(t, &nod(t, pitch, &mut rng)).unwrap();
+            }
+        }
+        let shift = |b: &LandmarkCalibrationBuilder| {
+            let (cal, _) = b.fit().unwrap();
+            let mut rng = Rng(2);
+            let t = [0.5, 0.7];
+            let p0 = 0.25 + 0.4 * 0.5 * (t[1] - 0.5);
+            let a = cal.predict(&nod(t, p0, &mut rng).features).unwrap().pos[1];
+            let c = cal.predict(&nod(t, p0 + 0.1, &mut rng).features).unwrap().pos[1];
+            ((a - 0.7).abs(), (c - a).abs())
+        };
+        let (e_sharp, s_sharp) = shift(&b);
+        b.set_posture_model(PostureModel::STEADY);
+        let (e_steady, s_steady) = shift(&b);
+        assert!(e_sharp < 0.05 && e_steady < 0.05, "{e_sharp} {e_steady}");
+        assert!(s_steady < 0.5 * s_sharp, "counter-rotated nod moves y by {s_sharp} (sharp), {s_steady} (steady)");
     }
 
     #[test]

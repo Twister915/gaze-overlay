@@ -32,15 +32,23 @@
 //!    as a held-out dot. [LandmarkCalibrationConfig::posture] ([PostureCompensation]) maps head
 //!    translation and distance geometrically, and [LandmarkCalibrationConfig::run_offsets]
 //!    gives each pooled run its own offset; both are off by default (they did not help on
-//!    held-out runs; see their docs).
+//!    held-out runs; see their docs). [LandmarkCalibrationConfig::posture_model]
+//!    ([PostureModel]) decides how head pose enters the model: free yaw and pitch, pitch
+//!    dropped, shrunk or tied to the geometric gain, fully geometric gains, geometric only
+//!    vertically, and optionally appearance with its within-fixation pitch dependence removed.
+//!    [PostureModel::SHARP] and [PostureModel::STEADY] are the presets an app can offer; the
+//!    builder refits the same samples under either
+//!    ([LandmarkCalibrationBuilder::set_posture_model]). STEADY (geometric vertically, free
+//!    yaw) is the default: same held-out error as the free model on the 2026-12-15 recordings,
+//!    a third of its vertical drift under a change of head pitch.
 //! 8. **Touch-up** ([TouchUpBuilder] → [GazeCorrection]): a few dots after calibrating, fitted
 //!    as an offset, per-axis scale or affine map on top of the calibration
 //!    ([LandmarkCalibration::set_correction]); saved with it, or on its own (`GZLMKCOR`).
 //!
 //! # Formats
 //!
-//! Calibrations (`GZLMKCAL`) are at version 4 (adds the touch-up correction and the posture
-//! frame), sample files (`GZLMKSMP`) at version 3 (adds the sample kind: calibration dot or
+//! Calibrations (`GZLMKCAL`) are at version 5 (4 added the touch-up correction and the
+//! posture frame, 5 the posture model and the appearance pitch slopes), sample files (`GZLMKSMP`) at version 3 (adds the sample kind: calibration dot or
 //! head movement). Older versions are still read.
 //!
 //! # Cost
@@ -90,6 +98,7 @@ pub mod iris;
 pub mod mesh;
 pub mod onnx_prep;
 mod posture;
+mod posture_model;
 mod ridge;
 mod setup;
 mod winml;
@@ -115,6 +124,7 @@ pub use frame::{Frame, sample_crop_nchw, sample_crop_nchw_with_taps, yuv_to_rgb}
 pub use geometry::{RotatedRect, rect_from_face_box, rect_from_points};
 pub use mesh::HeadPose;
 pub use posture::PostureCompensation;
+pub use posture_model::{HeadModel, PostureModel};
 pub use setup::{SETUP_MAGIC, SetupAccumulator, SetupMatch, SetupPose, SetupSignature, SetupVerdict};
 pub use winml::{ActiveDevice, DevicePreference};
 

@@ -35,7 +35,7 @@ const EYE_SPAN_CM: f64 = 9.0;
 const SCREENS: [(&str, f64, f64); 2] = [("27in", 59.8, 33.6), ("32in", 70.8, 39.9)];
 /// Input groups for attribution; the last is everything else (the posture compensation when
 /// it is on).
-const NG: usize = 6;
+pub(crate) const NG: usize = 6;
 const GROUP_NAMES: [&str; NG] = ["eyes", "lids", "head-rot", "head-pos", "appear", "posture"];
 
 fn input_group(i: Input) -> usize {
@@ -63,11 +63,13 @@ pub(crate) struct FrameOut {
 
 /// The configurations compared.
 pub(crate) fn variants(base: &LandmarkCalibrationConfig) -> Vec<(String, LandmarkCalibrationConfig)> {
-    use gaze_landmarks::{FeatureSet as F, PostureCompensation};
+    use gaze_landmarks::{FeatureSet as F, PostureCompensation, PostureModel};
+    // The study of 2026-12-15 compares feature sets under the free head model (--verdict`n    // compares posture models).
+    let base = &LandmarkCalibrationConfig { posture_model: PostureModel::SHARP, ..base.clone() };
     let pc = PostureCompensation::default();
     let b = F::EYES | F::OPENNESS;
     let all: Vec<(String, LandmarkCalibrationConfig)> = vec![
-        ("current default".into(), base.clone()),
+        ("free head (PostureModel::SHARP)".into(), base.clone()),
         ("posture compensation (translation + distance, 30 in)".into(), LandmarkCalibrationConfig { posture: Some(pc), ..base.clone() }),
         ("posture compensation + ray angle".into(), LandmarkCalibrationConfig { posture: Some(PostureCompensation { ray_angle: true, ..pc }), ..base.clone() }),
         ("per-run offsets".into(), LandmarkCalibrationConfig { run_offsets: true, ..base.clone() }),
@@ -149,7 +151,7 @@ pub(crate) fn run_model(run: &Run, mi: usize, cal: &LandmarkCalibration, tempora
 
 /// Posture of one frame: [yaw deg, pitch deg, head x cm, head y cm, ln distance %] with the
 /// cm scale of the frame (eye span 9 cm), `aspect` = frame height / width.
-fn posture(f: &LandmarkFeatures, aspect: f64) -> [f64; 5] {
+pub(crate) fn posture(f: &LandmarkFeatures, aspect: f64) -> [f64; 5] {
     let fw_cm = EYE_SPAN_CM * f64::from(f.yaw).cos() / f64::from(f.log_scale).exp();
     [
         f64::from(f.yaw).to_degrees(),
@@ -161,7 +163,7 @@ fn posture(f: &LandmarkFeatures, aspect: f64) -> [f64; 5] {
 }
 
 /// Least squares `y ≈ X b` (no intercept; columns centred by the caller). `None` if singular.
-fn ols(x: &[Vec<f64>], y: &[f64]) -> Option<Vec<f64>> {
+pub(crate) fn ols(x: &[Vec<f64>], y: &[f64]) -> Option<Vec<f64>> {
     let p = x.first()?.len();
     let mut a = vec![vec![0.0; p + 1]; p];
     for (r, &v) in x.iter().zip(y) {
@@ -194,7 +196,7 @@ fn ols(x: &[Vec<f64>], y: &[f64]) -> Option<Vec<f64>> {
     Some((0..p).map(|i| a[i][p] / a[i][i]).collect())
 }
 
-fn mean(v: &[f64]) -> f64 {
+pub(crate) fn mean(v: &[f64]) -> f64 {
     if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 }
 }
 
@@ -299,16 +301,16 @@ pub(crate) fn study(ctx: &Ctx<'_>, variants: &[(String, LandmarkCalibrationConfi
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Errs {
-    raw: f64,
-    filt: f64,
-    rms: [f64; 2],
-    bias: [f64; 2],
+pub(crate) struct Errs {
+    pub raw: f64,
+    pub filt: f64,
+    pub rms: [f64; 2],
+    pub bias: [f64; 2],
 }
 
 /// Collect-frame errors: mean Euclidean raw and filtered, raw rms per axis, mean of the per-dot
 /// mean raw residuals.
-fn errors(o: &[FrameOut]) -> Errs {
+pub(crate) fn errors(o: &[FrameOut]) -> Errs {
     let (mut raw, mut filt, mut sq, mut nr, mut nf) = (0.0, 0.0, [0.0; 2], 0usize, 0usize);
     let mut per_dot: BTreeMap<usize, ([f64; 2], f64)> = BTreeMap::new();
     for f in o {
@@ -528,9 +530,9 @@ fn run_bias(runs: &[Run], passes: &[CalPass], groups: &[String], multi: &[String
 }
 
 /// Per dot of one run: (target, mean raw, mean posture, mean group contributions).
-type DotStat = ([f64; 2], [f64; 2], [f64; 5], [[f64; 2]; NG]);
+pub(crate) type DotStat = ([f64; 2], [f64; 2], [f64; 5], [[f64; 2]; NG]);
 
-fn dot_stats(o: &[FrameOut], aspect: f64) -> BTreeMap<usize, DotStat> {
+pub(crate) fn dot_stats(o: &[FrameOut], aspect: f64) -> BTreeMap<usize, DotStat> {
     let mut acc: BTreeMap<usize, (DotStat, f64)> = BTreeMap::new();
     for f in o {
         let (Phase::Collect, Some((i, t)), Some(r), Some(feat)) = (f.phase, f.dot, f.raw, f.feat.as_ref()) else { continue };
@@ -720,7 +722,7 @@ fn jitter(runs: &[Run], groups: &[String], multi: &[String], loro: &[Option<Land
 
 /// Correction `out = rows · [1, x, y]` from touch-up pairs (prediction, target).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Corr {
+pub(crate) enum Corr {
     None,
     Offset,
     Scale,
@@ -769,12 +771,12 @@ pub(crate) fn fit_correction(kind: u8, pairs: &[([f64; 2], [f64; 2])]) -> [[f64;
     out
 }
 
-fn apply(c: &[[f64; 3]; 2], p: [f64; 2]) -> [f64; 2] {
+pub(crate) fn apply(c: &[[f64; 3]; 2], p: [f64; 2]) -> [f64; 2] {
     [c[0][0] + c[0][1] * p[0] + c[0][2] * p[1], c[1][0] + c[1][1] * p[0] + c[1][2] * p[1]]
 }
 
 /// Per dot in presentation order: (target, raw predictions).
-fn dots_in_order(o: &[FrameOut]) -> Vec<([f64; 2], Vec<[f64; 2]>)> {
+pub(crate) fn dots_in_order(o: &[FrameOut]) -> Vec<([f64; 2], Vec<[f64; 2]>)> {
     let mut order: Vec<usize> = Vec::new();
     let mut by: BTreeMap<usize, ([f64; 2], Vec<[f64; 2]>)> = BTreeMap::new();
     for f in o {
@@ -791,7 +793,7 @@ fn dots_in_order(o: &[FrameOut]) -> Vec<([f64; 2], Vec<[f64; 2]>)> {
     order.into_iter().filter_map(|i| by.remove(&i)).filter(|d| !d.1.is_empty()).collect()
 }
 
-fn median2(v: &[[f64; 2]]) -> [f64; 2] {
+pub(crate) fn median2(v: &[[f64; 2]]) -> [f64; 2] {
     std::array::from_fn(|a| {
         let mut s: Vec<f64> = v.iter().map(|p| p[a]).collect();
         s.sort_by(f64::total_cmp);
@@ -800,7 +802,7 @@ fn median2(v: &[[f64; 2]]) -> [f64; 2] {
 }
 
 /// Touch-up results for one (model, run): error on the dots after the fifth for each (N, kind).
-fn touch_scores(o: &[FrameOut]) -> Option<Vec<(usize, Corr, f64)>> {
+pub(crate) fn touch_scores(o: &[FrameOut]) -> Option<Vec<(usize, Corr, f64)>> {
     let dots = dots_in_order(o);
     if dots.len() < 8 {
         return None;

@@ -31,6 +31,20 @@
 //! implies `--posture` and stops after it. `GAZE_POSTURE_VARIANTS=0,3` picks variants;
 //! `GAZE_REPLAY_MAX_CROP_TAPS` overrides `DetectorOptions::max_crop_taps`.
 //!
+//! `--verdict` prints one table to choose the posture model (`verdict.rs`): per
+//! `PostureModel`, LORO per camera group, the posture-stress score, the pitch slopes, a cross
+//! evaluation between two camera positions (`GAZE_CROSS=A,N`) raw and with a 1-/3-dot
+//! touch-up, and the decision by the stated rule; `GAZE_VERDICT_VARIANTS=0,5` picks models.
+//! Frames labelled `posture` (head-movement phase) and `touchup` in `frames.csv` are used:
+//! every model is fitted without and with the head-movement frames, a held-out run's
+//! head-movement frames are scored as a measured counter-rotation test, and its touch-up
+//! frames as a real touch-up (leave one touch-up dot out). `--as-posture NAME,..` turns whole
+//! runs into head-movement data for older recordings. For the morning recordings:
+//!
+//! ```text
+//! gaze_replay <old runs...> <new runs...> --modes gray --groups ...,M,M,M --verdict
+//! ```
+//!
 //! Reads both layouts:
 //! * raw recordings: `frames.csv` with `phase`, `dot_index`, `dot_x`, `dot_y`, `frame_file`,
 //!   optional `u_file` / `v_file` (else `frame-N.u.pgm` / `frame-N.v.pgm` next to the luma file
@@ -50,6 +64,7 @@
 
 mod appearance;
 mod posture;
+mod verdict;
 mod setup;
 
 use std::collections::{BTreeMap, HashMap};
@@ -77,6 +92,10 @@ enum Phase {
     Travel,
     WaitReference,
     Collect,
+    /// Head-movement phase: fixating the dot while moving the head.
+    Posture,
+    /// Touch-up dots after a calibration.
+    Touchup,
     Other,
 }
 
@@ -123,6 +142,8 @@ fn read_session(dir: &Path, max_frames: usize) -> Result<Session, String> {
                 Some("travel") => Phase::Travel,
                 Some("wait_reference") => Phase::WaitReference,
                 Some("collect") => Phase::Collect,
+                Some("posture") => Phase::Posture,
+                Some("touchup") => Phase::Touchup,
                 _ => Phase::Other,
             };
             let dot = match (num("dot_index"), num("dot_x"), num("dot_y")) {
@@ -736,7 +757,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         if args[i].starts_with("--") {
-            i += if matches!(args[i].as_str(), "--investigate" | "--png" | "--dots" | "--appearance" | "--pooled-only" | "--learning-all" | "--curves" | "--setup" | "--setup-only" | "--posture" | "--posture-warp" | "--posture-only") { 1 } else { 2 };
+            i += if matches!(args[i].as_str(), "--investigate" | "--png" | "--dots" | "--appearance" | "--pooled-only" | "--learning-all" | "--curves" | "--setup" | "--setup-only" | "--posture" | "--posture-warp" | "--posture-only" | "--verdict") { 1 } else { 2 };
         } else {
             dirs.push(PathBuf::from(&args[i]));
             i += 1;
@@ -779,6 +800,7 @@ fn main() {
     let posture_only = args.iter().any(|a| a == "--posture-only");
     let posture_warp = args.iter().any(|a| a == "--posture-warp");
     let posture_on = posture_only || posture_warp || args.iter().any(|a| a == "--posture");
+    let verdict_on = args.iter().any(|a| a == "--verdict");
 
     // 1. Detection (once per frame per mode).
     let mut runs = Vec::new();
@@ -947,6 +969,11 @@ fn main() {
             passes.push(pass);
         }
 
+        if verdict_on && mi == 0 {
+            let as_posture: Vec<String> = arg(&args, "--as-posture").map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_default();
+            verdict::run(&runs, &passes, mi, &groups, &as_posture);
+            return;
+        }
         if posture_on && mi == 0 {
             let ctx = posture::Ctx { runs: &runs, passes: &passes, mi, groups: &groups, model: &model, device, warp: posture_warp };
             posture::study(&ctx, &posture::variants(&cfg));
@@ -970,7 +997,8 @@ fn main() {
         // 3. Cross-run, pooled and per-model comparison.
         use FeatureSet as F;
         let lenient = LandmarkCalibrationConfig { max_mean_error: f32::INFINITY, ..cfg.clone() };
-        let only = |sets: Vec<FeatureSet>| LandmarkCalibrationConfig { feature_sets: sets, ..lenient.clone() };
+        // Explicit feature sets are compared under the free head model, which uses them as given.
+        let only = |sets: Vec<FeatureSet>| LandmarkCalibrationConfig { feature_sets: sets, posture_model: gaze_landmarks::PostureModel::SHARP, ..lenient.clone() };
         let base = F::EYES | F::OPENNESS;
         let mut models: Vec<(String, LandmarkCalibrationConfig)> = vec![
             ("default selection (with appearance)".into(), lenient.clone()),
