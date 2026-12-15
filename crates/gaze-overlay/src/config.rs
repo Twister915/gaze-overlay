@@ -1,0 +1,901 @@
+//! Typed configuration loaded from `%APPDATA%\gaze-overlay\config.toml`.
+//!
+//! * Parsed with `toml`'s parse-only API (no serde) via [`crate::toml_lite`]. Every key is optional; missing keys take their
+//!   default.
+//! * Out-of-range numbers are clamped, wrongly-typed or invalid values fall back to the default;
+//!   both produce a warning naming the key (e.g. `heatmap.decay_seconds`). Unknown keys and
+//!   sections produce warnings too.
+//! * If the file cannot be read or is not valid TOML, all defaults are used and
+//!   [`LoadedConfig::error`] explains why, so a typo never prevents startup.
+//! * On first run the file is created from [`default_config_text`], which documents every key.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use crate::toml_lite::{Table, Value};
+
+use crate::colormap::ColormapKind;
+use crate::hotkey::{Hotkey, parse_hotkey};
+
+/// Which monitor the overlay covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MonitorSelect {
+    /// The primary monitor.
+    #[default]
+    Primary,
+    /// Index as printed by `--list-monitors` (sorted left-to-right, then top-to-bottom).
+    Index(usize),
+}
+
+/// GPU adapter preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PowerPreferenceSetting {
+    /// Use the adapter that drives the target monitor; otherwise wgpu's default.
+    #[default]
+    Auto,
+    /// Prefer the integrated/low-power GPU.
+    LowPower,
+    /// Prefer the discrete/high-performance GPU.
+    HighPerformance,
+}
+
+impl PowerPreferenceSetting {
+    /// Config-file spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::LowPower => "low-power",
+            Self::HighPerformance => "high-performance",
+        }
+    }
+}
+
+/// `[overlay]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayConfig {
+    /// Target monitor.
+    pub monitor: MonitorSelect,
+    /// Overall heatmap opacity, 0..=1.
+    pub opacity: f32,
+    /// Heatmap colormap.
+    pub colormap: ColormapKind,
+    /// Draw a small ring at the latest gaze estimate.
+    pub show_gaze_ring: bool,
+    /// GPU adapter preference.
+    pub power_preference: PowerPreferenceSetting,
+    /// Frame-rate cap while something is animating.
+    pub max_fps: u32,
+    /// Hide the window entirely while nothing is drawn (lets the game keep independent flip).
+    pub hide_when_idle: bool,
+}
+
+/// `[heatmap]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeatmapConfig {
+    /// Exponential decay time constant in seconds.
+    pub decay_seconds: f32,
+    /// Minimum Gaussian standard deviation, fraction of screen height.
+    pub min_sigma: f32,
+    /// Maximum Gaussian standard deviation, fraction of screen height.
+    pub max_sigma: f32,
+    /// Steady-state peak density for a constant confident gaze (1.0 = full colormap).
+    pub intensity: f32,
+    /// Density below which the heatmap is fully transparent.
+    pub threshold: f32,
+    /// Width of the soft ramp above `threshold`.
+    pub softness: f32,
+    /// Accumulation buffer is 1/N of the screen per axis.
+    pub resolution_divisor: u32,
+}
+
+/// `[calibration]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibrationConfig {
+    /// Number of targets: 5, 9 or 13.
+    pub points: u32,
+    /// Margin of the outer targets, fraction of the screen.
+    pub margin: f32,
+    /// Intro text duration (s).
+    pub intro_seconds: f32,
+    /// Travel/settle time before each collect window (s).
+    pub travel_seconds: f32,
+    /// Collect (dwell) window per target (s).
+    pub collect_seconds: f32,
+    /// Result card duration (s).
+    pub result_seconds: f32,
+    /// Give up waiting for the backend's result after this long (s).
+    pub compute_timeout_seconds: f32,
+    /// Opacity of the dark backdrop during calibration, 0..=1.
+    pub backdrop_alpha: f32,
+}
+
+/// `[hotkeys]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct HotkeysConfig {
+    /// Start/cancel calibration.
+    pub calibrate: Hotkey,
+    /// Show/hide the heatmap.
+    pub toggle_heatmap: Hotkey,
+    /// Show/hide the camera preview.
+    pub toggle_preview: Hotkey,
+    /// Quit the app.
+    pub quit: Hotkey,
+}
+
+/// `[camera]` — parsed and exposed for the camera integrator; unused by the shell itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraConfig {
+    /// `"default"`, a device index (`"0"`, `"1"`…) or a substring of the device name.
+    pub device: String,
+    /// Requested capture width.
+    pub width: u32,
+    /// Requested capture height.
+    pub height: u32,
+    /// Requested frame rate.
+    pub fps: u32,
+}
+
+/// `[tracking]` — parsed and exposed for the camera integrator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackingConfig {
+    /// Temporal smoothing of the gaze estimate, 0 (none) ..= 1 (frozen).
+    pub smoothing: f32,
+}
+
+/// `[simulate]` — the `--simulate` backend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimulateConfig {
+    /// Std-dev of position noise, fraction of screen height.
+    pub noise: f32,
+    /// Reported covariance std-dev, fraction of screen height.
+    pub sigma: f32,
+    /// Estimates per second.
+    pub rate_hz: f32,
+    /// Mean error reported by the fake calibration, normalized units.
+    pub calibration_error: f32,
+}
+
+/// The whole configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// `[overlay]`
+    pub overlay: OverlayConfig,
+    /// `[heatmap]`
+    pub heatmap: HeatmapConfig,
+    /// `[calibration]`
+    pub calibration: CalibrationConfig,
+    /// `[hotkeys]`
+    pub hotkeys: HotkeysConfig,
+    /// `[camera]`
+    pub camera: CameraConfig,
+    /// `[tracking]`
+    pub tracking: TrackingConfig,
+    /// `[simulate]`
+    pub simulate: SimulateConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            overlay: OverlayConfig {
+                monitor: MonitorSelect::Primary,
+                opacity: 0.75,
+                colormap: ColormapKind::Inferno,
+                show_gaze_ring: true,
+                power_preference: PowerPreferenceSetting::Auto,
+                max_fps: 60,
+                hide_when_idle: true,
+            },
+            heatmap: HeatmapConfig {
+                decay_seconds: 2.5,
+                min_sigma: 0.035,
+                max_sigma: 0.35,
+                intensity: 1.0,
+                threshold: 0.06,
+                softness: 0.12,
+                resolution_divisor: 8,
+            },
+            calibration: CalibrationConfig {
+                points: 13,
+                margin: 0.08,
+                intro_seconds: 2.5,
+                travel_seconds: 0.8,
+                collect_seconds: 1.0,
+                result_seconds: 3.0,
+                compute_timeout_seconds: 20.0,
+                backdrop_alpha: 0.6,
+            },
+            hotkeys: HotkeysConfig {
+                calibrate: parse_hotkey("Ctrl+Alt+C").expect("valid default"),
+                toggle_heatmap: parse_hotkey("Ctrl+Alt+H").expect("valid default"),
+                toggle_preview: parse_hotkey("Ctrl+Alt+P").expect("valid default"),
+                quit: parse_hotkey("Ctrl+Alt+Q").expect("valid default"),
+            },
+            camera: CameraConfig {
+                device: "default".to_string(),
+                width: 640,
+                height: 480,
+                fps: 30,
+            },
+            tracking: TrackingConfig { smoothing: 0.5 },
+            simulate: SimulateConfig {
+                noise: 0.012,
+                sigma: 0.04,
+                rate_hz: 30.0,
+                calibration_error: 0.03,
+            },
+        }
+    }
+}
+
+/// Result of [`load_or_create`].
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    /// The effective configuration (defaults where the file was missing/invalid).
+    pub config: Config,
+    /// The file that was (or would have been) read.
+    pub path: PathBuf,
+    /// Non-fatal problems, one per key.
+    pub warnings: Vec<String>,
+    /// Set when the whole file was ignored (unreadable or not valid TOML).
+    pub error: Option<String>,
+    /// True if the file did not exist and a default one was written.
+    pub created: bool,
+}
+
+/// `%APPDATA%\gaze-overlay` (falls back to the current directory if `APPDATA` is unset).
+pub fn app_data_dir() -> PathBuf {
+    match std::env::var_os("APPDATA") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("gaze-overlay"),
+        _ => PathBuf::from("gaze-overlay"),
+    }
+}
+
+/// Default config file path: `%APPDATA%\gaze-overlay\config.toml`.
+pub fn default_config_path() -> PathBuf {
+    app_data_dir().join("config.toml")
+}
+
+/// Reads `path`, creating it with documented defaults if it does not exist.
+pub fn load_or_create(path: &Path) -> LoadedConfig {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let (config, warnings, error) = match parse_config(&text) {
+                Ok((config, warnings)) => (config, warnings, None),
+                Err(e) => (Config::default(), Vec::new(), Some(e)),
+            };
+            LoadedConfig { config, path: path.to_path_buf(), warnings, error, created: false }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut warnings = Vec::new();
+            let created = match write_default(path) {
+                Ok(()) => true,
+                Err(e) => {
+                    warnings.push(format!("could not create default config at {}: {e}", path.display()));
+                    false
+                }
+            };
+            LoadedConfig { config: Config::default(), path: path.to_path_buf(), warnings, error: None, created }
+        }
+        Err(e) => LoadedConfig {
+            config: Config::default(),
+            path: path.to_path_buf(),
+            warnings: Vec::new(),
+            error: Some(format!("could not read {}: {e}", path.display())),
+            created: false,
+        },
+    }
+}
+
+fn write_default(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, default_config_text())
+}
+
+/// Parses config text. `Err` only if the text is not valid TOML; otherwise returns the config
+/// plus per-key warnings.
+pub fn parse_config(text: &str) -> Result<(Config, Vec<String>), String> {
+    let table: Table = text.parse::<Table>().map_err(|e| format!("config is not valid TOML: {e}"))?;
+    let mut warnings = Vec::new();
+    let config = config_from_table(&table, &mut warnings);
+    Ok((config, warnings))
+}
+
+const SECTIONS: [&str; 7] = ["overlay", "heatmap", "calibration", "hotkeys", "camera", "tracking", "simulate"];
+
+fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
+    let d = Config::default();
+    for (key, value) in root {
+        if !SECTIONS.contains(&key.as_str()) {
+            warnings.push(format!("unknown section or key `{key}` ignored"));
+        } else if !value.is_table() {
+            warnings.push(format!("`{key}` must be a section ([{key}]), found {}; using defaults", value.type_str()));
+        }
+    }
+
+    let mut s = Section::new(root, "overlay", warnings);
+    let overlay = OverlayConfig {
+        monitor: s.parse("monitor", d.overlay.monitor, parse_monitor),
+        opacity: s.f32("opacity", d.overlay.opacity, 0.0, 1.0),
+        colormap: s.parse("colormap", d.overlay.colormap, |v| {
+            let name = v.as_str().ok_or_else(|| "expected a string".to_string())?;
+            ColormapKind::from_name(name).ok_or_else(|| {
+                let all: Vec<_> = ColormapKind::ALL.iter().map(|k| k.name()).collect();
+                format!("unknown colormap `{name}` (expected one of {})", all.join(", "))
+            })
+        }),
+        show_gaze_ring: s.bool("show_gaze_ring", d.overlay.show_gaze_ring),
+        power_preference: s.parse("power_preference", d.overlay.power_preference, |v| {
+            match v.as_str().map(str::to_ascii_lowercase).as_deref() {
+                Some("auto") => Ok(PowerPreferenceSetting::Auto),
+                Some("low-power" | "low_power" | "low") => Ok(PowerPreferenceSetting::LowPower),
+                Some("high-performance" | "high_performance" | "high") => Ok(PowerPreferenceSetting::HighPerformance),
+                _ => Err("expected \"auto\", \"low-power\" or \"high-performance\"".to_string()),
+            }
+        }),
+        max_fps: s.u32("max_fps", d.overlay.max_fps, 10, 240),
+        hide_when_idle: s.bool("hide_when_idle", d.overlay.hide_when_idle),
+    };
+    s.finish();
+
+    let mut s = Section::new(root, "heatmap", warnings);
+    let mut heatmap = HeatmapConfig {
+        decay_seconds: s.f32("decay_seconds", d.heatmap.decay_seconds, 0.1, 60.0),
+        min_sigma: s.f32("min_sigma", d.heatmap.min_sigma, 0.005, 0.3),
+        max_sigma: s.f32("max_sigma", d.heatmap.max_sigma, 0.01, 1.0),
+        intensity: s.f32("intensity", d.heatmap.intensity, 0.05, 10.0),
+        threshold: s.f32("threshold", d.heatmap.threshold, 0.001, 0.9),
+        softness: s.f32("softness", d.heatmap.softness, 0.001, 2.0),
+        resolution_divisor: s.u32("resolution_divisor", d.heatmap.resolution_divisor, 2, 16),
+    };
+    if heatmap.max_sigma < heatmap.min_sigma {
+        s.warn(format!(
+            "heatmap.max_sigma ({}) is smaller than heatmap.min_sigma ({}); using min_sigma for both",
+            heatmap.max_sigma, heatmap.min_sigma
+        ));
+        heatmap.max_sigma = heatmap.min_sigma;
+    }
+    s.finish();
+
+    let mut s = Section::new(root, "calibration", warnings);
+    let calibration = CalibrationConfig {
+        points: s.parse("points", d.calibration.points, |v| match v.as_integer() {
+            Some(n @ (5 | 9 | 13)) => Ok(n as u32),
+            Some(n) => Err(format!("{n} is not supported (expected 5, 9 or 13)")),
+            None => Err("expected an integer (5, 9 or 13)".to_string()),
+        }),
+        margin: s.f32("margin", d.calibration.margin, 0.02, 0.3),
+        intro_seconds: s.f32("intro_seconds", d.calibration.intro_seconds, 0.0, 15.0),
+        travel_seconds: s.f32("travel_seconds", d.calibration.travel_seconds, 0.2, 5.0),
+        collect_seconds: s.f32("collect_seconds", d.calibration.collect_seconds, 0.3, 10.0),
+        result_seconds: s.f32("result_seconds", d.calibration.result_seconds, 0.5, 30.0),
+        compute_timeout_seconds: s.f32("compute_timeout_seconds", d.calibration.compute_timeout_seconds, 1.0, 300.0),
+        backdrop_alpha: s.f32("backdrop_alpha", d.calibration.backdrop_alpha, 0.0, 1.0),
+    };
+    s.finish();
+
+    let mut s = Section::new(root, "hotkeys", warnings);
+    let hotkeys = HotkeysConfig {
+        calibrate: s.hotkey("calibrate", d.hotkeys.calibrate),
+        toggle_heatmap: s.hotkey("toggle_heatmap", d.hotkeys.toggle_heatmap),
+        toggle_preview: s.hotkey("toggle_preview", d.hotkeys.toggle_preview),
+        quit: s.hotkey("quit", d.hotkeys.quit),
+    };
+    let all = [
+        ("calibrate", hotkeys.calibrate),
+        ("toggle_heatmap", hotkeys.toggle_heatmap),
+        ("toggle_preview", hotkeys.toggle_preview),
+        ("quit", hotkeys.quit),
+    ];
+    for i in 0..all.len() {
+        for j in i + 1..all.len() {
+            if all[i].1 == all[j].1 {
+                s.warn(format!(
+                    "hotkeys.{} and hotkeys.{} are both {}; only the first will work",
+                    all[i].0, all[j].0, all[i].1
+                ));
+            }
+        }
+    }
+    s.finish();
+
+    let mut s = Section::new(root, "camera", warnings);
+    let camera = CameraConfig {
+        device: s.parse("device", d.camera.device.clone(), |v| match v {
+            Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+            Value::Integer(n) if *n >= 0 => Ok(n.to_string()),
+            _ => Err("expected \"default\", a device index or a name".to_string()),
+        }),
+        width: s.u32("width", d.camera.width, 160, 7680),
+        height: s.u32("height", d.camera.height, 120, 4320),
+        fps: s.u32("fps", d.camera.fps, 5, 240),
+    };
+    s.finish();
+
+    let mut s = Section::new(root, "tracking", warnings);
+    let tracking = TrackingConfig { smoothing: s.f32("smoothing", d.tracking.smoothing, 0.0, 0.99) };
+    s.finish();
+
+    let mut s = Section::new(root, "simulate", warnings);
+    let simulate = SimulateConfig {
+        noise: s.f32("noise", d.simulate.noise, 0.0, 0.5),
+        sigma: s.f32("sigma", d.simulate.sigma, 0.001, 0.5),
+        rate_hz: s.f32("rate_hz", d.simulate.rate_hz, 1.0, 240.0),
+        calibration_error: s.f32("calibration_error", d.simulate.calibration_error, 0.0, 0.5),
+    };
+    s.finish();
+
+    Config { overlay, heatmap, calibration, hotkeys, camera, tracking, simulate }
+}
+
+fn parse_monitor(v: &Value) -> Result<MonitorSelect, String> {
+    match v {
+        Value::String(s) if s.eq_ignore_ascii_case("primary") => Ok(MonitorSelect::Primary),
+        Value::String(s) => s
+            .trim()
+            .parse::<usize>()
+            .map(MonitorSelect::Index)
+            .map_err(|_| format!("expected \"primary\" or a monitor index, found \"{s}\"")),
+        Value::Integer(n) if *n >= 0 => Ok(MonitorSelect::Index(*n as usize)),
+        Value::Integer(n) => Err(format!("monitor index {n} is negative")),
+        other => Err(format!("expected \"primary\" or a monitor index, found {}", other.type_str())),
+    }
+}
+
+/// Reads keys from one section, tracking which keys were consumed and collecting warnings.
+struct Section<'a> {
+    name: &'static str,
+    table: Option<&'a Table>,
+    seen: BTreeSet<&'static str>,
+    warnings: &'a mut Vec<String>,
+}
+
+impl<'a> Section<'a> {
+    fn new(root: &'a Table, name: &'static str, warnings: &'a mut Vec<String>) -> Self {
+        let table = root.get(name).and_then(Value::as_table);
+        Self { name, table, seen: BTreeSet::new(), warnings }
+    }
+
+    fn warn(&mut self, msg: String) {
+        self.warnings.push(msg);
+    }
+
+    fn get(&mut self, key: &'static str) -> Option<&'a Value> {
+        self.seen.insert(key);
+        self.table.and_then(|t| t.get(key))
+    }
+
+    fn parse<T>(&mut self, key: &'static str, default: T, f: impl FnOnce(&Value) -> Result<T, String>) -> T {
+        let Some(v) = self.get(key) else { return default };
+        match f(v) {
+            Ok(x) => x,
+            Err(e) => {
+                let name = self.name;
+                self.warn(format!("{name}.{key}: {e}; using the default"));
+                default
+            }
+        }
+    }
+
+    fn number(&mut self, key: &'static str) -> Option<Result<f64, String>> {
+        let v = self.get(key)?;
+        Some(match v {
+            Value::Integer(n) => Ok(*n as f64),
+            Value::Float(x) if x.is_finite() => Ok(*x),
+            Value::Float(x) => Err(format!("{x} is not a finite number")),
+            other => Err(format!("expected a number, found {}", other.type_str())),
+        })
+    }
+
+    fn f32(&mut self, key: &'static str, default: f32, min: f32, max: f32) -> f32 {
+        let name = self.name;
+        match self.number(key) {
+            None => default,
+            Some(Err(e)) => {
+                self.warn(format!("{name}.{key}: {e}; using the default {default}"));
+                default
+            }
+            Some(Ok(x)) => {
+                let clamped = x.clamp(f64::from(min), f64::from(max)) as f32;
+                if x < f64::from(min) || x > f64::from(max) {
+                    self.warn(format!("{name}.{key} = {x} is outside {min}..={max}; clamped to {clamped}"));
+                }
+                clamped
+            }
+        }
+    }
+
+    fn u32(&mut self, key: &'static str, default: u32, min: u32, max: u32) -> u32 {
+        let name = self.name;
+        let Some(v) = self.get(key) else { return default };
+        match v {
+            Value::Integer(n) => {
+                let clamped = (*n).clamp(i64::from(min), i64::from(max)) as u32;
+                if *n < i64::from(min) || *n > i64::from(max) {
+                    self.warn(format!("{name}.{key} = {n} is outside {min}..={max}; clamped to {clamped}"));
+                }
+                clamped
+            }
+            other => {
+                self.warn(format!(
+                    "{name}.{key}: expected an integer, found {}; using the default {default}",
+                    other.type_str()
+                ));
+                default
+            }
+        }
+    }
+
+    fn bool(&mut self, key: &'static str, default: bool) -> bool {
+        self.parse(key, default, |v| {
+            v.as_bool().ok_or_else(|| format!("expected true or false, found {}", v.type_str()))
+        })
+    }
+
+    fn hotkey(&mut self, key: &'static str, default: Hotkey) -> Hotkey {
+        self.parse(key, default, |v| {
+            let s = v.as_str().ok_or_else(|| format!("expected a string like \"Ctrl+Alt+C\", found {}", v.type_str()))?;
+            let h = parse_hotkey(s).map_err(|e| format!("\"{s}\": {e}"))?;
+            if h.modifiers.is_empty() {
+                return Err(format!(
+                    "\"{s}\" has no modifier; a global hotkey without Ctrl/Alt/Shift/Win would block that key in every app"
+                ));
+            }
+            Ok(h)
+        })
+    }
+
+    fn finish(self) {
+        let Some(table) = self.table else { return };
+        for key in table.keys() {
+            if !self.seen.contains(key.as_str()) {
+                self.warnings.push(format!("unknown key `{}.{key}` ignored", self.name));
+            }
+        }
+    }
+}
+
+fn fmt_f32(x: f32) -> String {
+    // Debug formatting is the shortest representation that round-trips and always has a
+    // decimal point (so TOML sees a float).
+    format!("{x:?}")
+}
+
+/// The documented default config file. Every key is present with its default value.
+pub fn default_config_text() -> String {
+    let d = Config::default();
+    let mut s = String::new();
+    let o = &d.overlay;
+    let h = &d.heatmap;
+    let c = &d.calibration;
+    let k = &d.hotkeys;
+    let cam = &d.camera;
+    let sim = &d.simulate;
+    let colormaps: Vec<_> = ColormapKind::ALL.iter().map(|k| k.name()).collect();
+    let _ = write!(
+        s,
+        r#"# gaze-overlay configuration.
+# Edit and restart the app to apply. Delete this file to get the defaults back.
+# Invalid values fall back to their defaults (see gaze-overlay.log next to this file).
+
+[overlay]
+# Which monitor to cover: "primary" or an index from `gaze-overlay --list-monitors`.
+monitor = "primary"
+# Overall heatmap opacity, 0.0 - 1.0.
+opacity = {opacity}
+# Heatmap colours: {colormaps}.
+colormap = "{colormap}"
+# Draw a small ring where you are looking right now.
+show_gaze_ring = {ring}
+# GPU choice: "auto" (the GPU driving the monitor), "low-power" or "high-performance".
+power_preference = "{power}"
+# Frame-rate cap while the overlay is animating (10 - 240). It renders nothing when idle.
+max_fps = {max_fps}
+# Hide the window completely while there is nothing to draw.
+hide_when_idle = {hide}
+
+[heatmap]
+# Seconds for the heat to fade to ~37% (exponential time constant).
+decay_seconds = {decay}
+# Smallest blob size (standard deviation) as a fraction of screen height. Keeps a very
+# confident estimate from turning into a pinpoint.
+min_sigma = {min_sigma}
+# Largest blob size, fraction of screen height.
+max_sigma = {max_sigma}
+# Peak heat for a steady, confident gaze (1.0 reaches the hot end of the colormap).
+intensity = {intensity}
+# Heat below this is fully transparent...
+threshold = {threshold}
+# ...and it fades in over this much additional heat.
+softness = {softness}
+# The heat buffer is 1/N of the screen resolution per axis (2 - 16).
+resolution_divisor = {divisor}
+
+[calibration]
+# Number of targets: 5, 9 or 13.
+points = {points}
+# Distance of the outer targets from the screen edge, fraction of the screen.
+margin = {margin}
+# Seconds of instructions before the first target.
+intro_seconds = {intro}
+# Seconds for the target to move and your eyes to settle (no samples taken).
+travel_seconds = {travel}
+# Seconds of looking at each target while samples are collected.
+collect_seconds = {collect}
+# Seconds the result card stays up.
+result_seconds = {result}
+# Give up waiting for the calibration result after this many seconds.
+compute_timeout_seconds = {timeout}
+# Darkness of the backdrop during calibration, 0.0 - 1.0.
+backdrop_alpha = {backdrop}
+
+[hotkeys]
+# Global hotkeys: modifiers (Ctrl, Alt, Shift, Win) plus one key, e.g. "Ctrl+Shift+F9".
+calibrate = "{hk_cal}"
+toggle_heatmap = "{hk_heat}"
+toggle_preview = "{hk_prev}"
+quit = "{hk_quit}"
+
+[camera]
+# "default", a device index ("0", "1", ...) or part of the camera's name.
+device = "{device}"
+width = {width}
+height = {height}
+fps = {fps}
+
+[tracking]
+# Temporal smoothing of the gaze estimate: 0.0 = none, 0.99 = very heavy.
+smoothing = {smoothing}
+
+[simulate]
+# Settings for `gaze-overlay --simulate` (gaze follows the mouse cursor).
+# Position noise (standard deviation), fraction of screen height.
+noise = {noise}
+# Reported uncertainty (standard deviation), fraction of screen height.
+sigma = {sigma}
+# Gaze estimates per second.
+rate_hz = {rate}
+# Mean error the fake calibration reports, in normalized screen units.
+calibration_error = {cal_err}
+"#,
+        opacity = fmt_f32(o.opacity),
+        colormaps = colormaps.join(", "),
+        colormap = o.colormap.name(),
+        ring = o.show_gaze_ring,
+        power = o.power_preference.name(),
+        max_fps = o.max_fps,
+        hide = o.hide_when_idle,
+        decay = fmt_f32(h.decay_seconds),
+        min_sigma = fmt_f32(h.min_sigma),
+        max_sigma = fmt_f32(h.max_sigma),
+        intensity = fmt_f32(h.intensity),
+        threshold = fmt_f32(h.threshold),
+        softness = fmt_f32(h.softness),
+        divisor = h.resolution_divisor,
+        points = c.points,
+        margin = fmt_f32(c.margin),
+        intro = fmt_f32(c.intro_seconds),
+        travel = fmt_f32(c.travel_seconds),
+        collect = fmt_f32(c.collect_seconds),
+        result = fmt_f32(c.result_seconds),
+        timeout = fmt_f32(c.compute_timeout_seconds),
+        backdrop = fmt_f32(c.backdrop_alpha),
+        hk_cal = k.calibrate,
+        hk_heat = k.toggle_heatmap,
+        hk_prev = k.toggle_preview,
+        hk_quit = k.quit,
+        device = cam.device,
+        width = cam.width,
+        height = cam.height,
+        fps = cam.fps,
+        smoothing = fmt_f32(d.tracking.smoothing),
+        noise = fmt_f32(sim.noise),
+        sigma = fmt_f32(sim.sigma),
+        rate = fmt_f32(sim.rate_hz),
+        cal_err = fmt_f32(sim.calibration_error),
+    );
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_text_round_trips_without_warnings() {
+        let text = default_config_text();
+        let (cfg, warnings) = parse_config(&text).expect("default text is valid TOML");
+        assert!(warnings.is_empty(), "{warnings:#?}");
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn default_text_mentions_every_key() {
+        // Every key the parser knows appears in the default text: parse it, then check that
+        // the root and each section have exactly the expected number of keys.
+        let table: Table = default_config_text().parse().unwrap();
+        let expected = [
+            ("overlay", 7),
+            ("heatmap", 7),
+            ("calibration", 8),
+            ("hotkeys", 4),
+            ("camera", 4),
+            ("tracking", 1),
+            ("simulate", 4),
+        ];
+        assert_eq!(table.len(), expected.len());
+        for (section, n) in expected {
+            assert_eq!(table.get(section).and_then(Value::as_table).unwrap().len(), n, "[{section}]");
+        }
+    }
+
+    #[test]
+    fn empty_file_is_all_defaults() {
+        let (cfg, warnings) = parse_config("").unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn values_are_read() {
+        let (cfg, warnings) = parse_config(
+            r#"
+            [overlay]
+            monitor = 1
+            opacity = 0.5
+            colormap = "Glow"
+            show_gaze_ring = false
+            power_preference = "high-performance"
+            [heatmap]
+            decay_seconds = 4
+            resolution_divisor = 4
+            [calibration]
+            points = 9
+            [hotkeys]
+            calibrate = "ctrl+shift+f9"
+            [camera]
+            device = 2
+            fps = 60
+            [tracking]
+            smoothing = 0.25
+            "#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:#?}");
+        assert_eq!(cfg.overlay.monitor, MonitorSelect::Index(1));
+        assert_eq!(cfg.overlay.opacity, 0.5);
+        assert_eq!(cfg.overlay.colormap, ColormapKind::Glow);
+        assert!(!cfg.overlay.show_gaze_ring);
+        assert_eq!(cfg.overlay.power_preference, PowerPreferenceSetting::HighPerformance);
+        assert_eq!(cfg.heatmap.decay_seconds, 4.0);
+        assert_eq!(cfg.heatmap.resolution_divisor, 4);
+        assert_eq!(cfg.calibration.points, 9);
+        assert_eq!(cfg.hotkeys.calibrate.to_string(), "Ctrl+Shift+F9");
+        assert_eq!(cfg.camera.device, "2");
+        assert_eq!(cfg.camera.fps, 60);
+        assert_eq!(cfg.tracking.smoothing, 0.25);
+        // Untouched keys keep defaults.
+        assert_eq!(cfg.heatmap.min_sigma, Config::default().heatmap.min_sigma);
+        let (cfg, _) = parse_config("[overlay]\nmonitor = \"2\"").unwrap();
+        assert_eq!(cfg.overlay.monitor, MonitorSelect::Index(2));
+        let (cfg, _) = parse_config("[overlay]\nmonitor = \"PRIMARY\"").unwrap();
+        assert_eq!(cfg.overlay.monitor, MonitorSelect::Primary);
+    }
+
+    fn warnings_for(text: &str) -> (Config, Vec<String>) {
+        parse_config(text).unwrap()
+    }
+
+    #[test]
+    fn out_of_range_is_clamped_with_named_warning() {
+        let (cfg, w) = warnings_for("[overlay]\nopacity = 1.7\n[heatmap]\nresolution_divisor = 100\ndecay_seconds = -3");
+        assert_eq!(cfg.overlay.opacity, 1.0);
+        assert_eq!(cfg.heatmap.resolution_divisor, 16);
+        assert_eq!(cfg.heatmap.decay_seconds, 0.1);
+        assert_eq!(w.len(), 3, "{w:#?}");
+        assert!(w[0].contains("overlay.opacity"));
+        assert!(w.iter().any(|m| m.contains("heatmap.resolution_divisor")));
+        assert!(w.iter().any(|m| m.contains("heatmap.decay_seconds")));
+    }
+
+    #[test]
+    fn wrong_types_and_bad_values_fall_back() {
+        let (cfg, w) = warnings_for(
+            r#"
+            [overlay]
+            opacity = "lots"
+            colormap = "jet"
+            show_gaze_ring = 1
+            power_preference = "turbo"
+            monitor = -1
+            [calibration]
+            points = 7
+            [hotkeys]
+            calibrate = "Ctrl+Banana"
+            quit = "Q"
+            "#,
+        );
+        let d = Config::default();
+        assert_eq!(cfg.overlay, d.overlay);
+        assert_eq!(cfg.calibration.points, 13);
+        assert_eq!(cfg.hotkeys, d.hotkeys);
+        assert_eq!(w.len(), 8, "{w:#?}");
+        for key in [
+            "overlay.opacity",
+            "overlay.colormap",
+            "overlay.show_gaze_ring",
+            "overlay.power_preference",
+            "overlay.monitor",
+            "calibration.points",
+            "hotkeys.calibrate",
+            "hotkeys.quit",
+        ] {
+            assert!(w.iter().any(|m| m.starts_with(key)), "missing warning for {key}: {w:#?}");
+        }
+    }
+
+    #[test]
+    fn nan_and_inf_rejected() {
+        let (cfg, w) = warnings_for("[heatmap]\nintensity = nan\nthreshold = inf");
+        assert_eq!(cfg.heatmap.intensity, Config::default().heatmap.intensity);
+        assert_eq!(cfg.heatmap.threshold, Config::default().heatmap.threshold);
+        assert_eq!(w.len(), 2);
+    }
+
+    #[test]
+    fn unknown_keys_and_sections_warn() {
+        let (cfg, w) = warnings_for("top = 1\n[overlay]\nopacityy = 0.3\n[extra]\nx = 1");
+        assert_eq!(cfg, Config::default());
+        assert_eq!(w.len(), 3, "{w:#?}");
+        assert!(w.iter().any(|m| m.contains("`overlay.opacityy`")));
+        assert!(w.iter().any(|m| m.contains("`top`")));
+        assert!(w.iter().any(|m| m.contains("`extra`")));
+    }
+
+    #[test]
+    fn section_of_wrong_type_warns() {
+        let (cfg, w) = warnings_for("overlay = 3");
+        assert_eq!(cfg, Config::default());
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("overlay"));
+    }
+
+    #[test]
+    fn sigma_order_and_duplicate_hotkeys() {
+        let (cfg, w) = warnings_for("[heatmap]\nmin_sigma = 0.1\nmax_sigma = 0.05");
+        assert_eq!(cfg.heatmap.max_sigma, 0.1);
+        assert_eq!(w.len(), 1);
+        let (_, w) = warnings_for("[hotkeys]\nquit = \"Ctrl+Alt+C\"");
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("hotkeys.calibrate") && w[0].contains("hotkeys.quit"));
+    }
+
+    #[test]
+    fn invalid_toml_is_an_error() {
+        let e = parse_config("[overlay\nopacity = ").unwrap_err();
+        assert!(e.contains("TOML"), "{e}");
+    }
+
+    #[test]
+    fn load_or_create_writes_and_reads_back() {
+        let dir = std::env::temp_dir().join(format!("gaze-overlay-test-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("sub").join("config.toml");
+        let first = load_or_create(&path);
+        assert!(first.created && first.error.is_none() && first.warnings.is_empty());
+        assert_eq!(first.config, Config::default());
+        let second = load_or_create(&path);
+        assert!(!second.created && second.error.is_none() && second.warnings.is_empty());
+        assert_eq!(second.config, Config::default());
+        std::fs::write(&path, "this is = = not toml").unwrap();
+        let third = load_or_create(&path);
+        assert!(third.error.is_some());
+        assert_eq!(third.config, Config::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,474 @@
+//! CPU-side heatmap maths: covariance → Gaussian splat parameters, time-based weights, decay,
+//! and a conservative upper bound on the accumulated density (used to stop rendering when the
+//! heatmap has fully faded).
+//!
+//! # Model
+//!
+//! The GPU keeps a low-resolution density field `D`. Every rendered frame with elapsed time
+//! `dt` it computes `D ← D · exp(-dt/τ) + Σ splats`, where each new [`GazeEstimate`] adds a
+//! Gaussian whose shape comes from the estimate's covariance. A splat's weight is
+//!
+//! ```text
+//! w = intensity · confidence · (Δt_sample / τ) · (σ_min² / (σ₁·σ₂))
+//! ```
+//!
+//! * `Δt_sample` is the time the sample stands for (gap to the previous sample, capped), so the
+//!   result does not depend on the camera rate or the render rate;
+//! * dividing by `τ` makes a steady, fully-confident gaze converge to a peak of `intensity`
+//!   (`Σ (Δt/τ)·e^{-kΔt/τ} → 1`);
+//! * the last factor keeps the splat's *integral* proportional to the confidence: a wide,
+//!   uncertain covariance spreads the same probability mass thinner. A splat at the minimum
+//!   sigma has peak factor 1.
+//!
+//! Distances are measured in an isotropic "aspect space" `(x·aspect, y)` where `aspect =
+//! width/height`, so `min_sigma`/`max_sigma` are fractions of the screen *height* and circles
+//! stay round on wide monitors.
+
+use gaze_types::GazeEstimate;
+
+/// Splats evaluated beyond this many squared standard deviations contribute nothing
+/// (e^{-12.5} ≈ 4e-6); the shader uses the same cut-off.
+pub const SPLAT_CUTOFF_Q: f32 = 25.0;
+
+/// Densities below this are flushed to zero by the update shader so the field truly empties.
+pub const DENSITY_FLUSH: f32 = 1e-5;
+
+/// Parameters controlling splat generation (a subset of the `[heatmap]` config).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplatSettings {
+    /// Decay time constant τ in seconds.
+    pub decay_seconds: f32,
+    /// Minimum standard deviation, fraction of screen height.
+    pub min_sigma: f32,
+    /// Maximum standard deviation, fraction of screen height.
+    pub max_sigma: f32,
+    /// Steady-state peak density for a constant, fully confident gaze at `min_sigma`.
+    pub intensity: f32,
+}
+
+/// One Gaussian splat ready for the GPU, in aspect space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplatParams {
+    /// Centre `(x·aspect, y)`.
+    pub center: [f32; 2],
+    /// Inverse covariance as `(a, b, c)`: `q = a·dx² + 2b·dx·dy + c·dy²`.
+    pub inv_cov: [f32; 3],
+    /// Peak value added at the centre.
+    pub weight: f32,
+}
+
+/// Eigen-decomposition of a symmetric 2x2 matrix `[[a, b], [b, c]]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Eigen2 {
+    /// Larger eigenvalue.
+    pub l1: f32,
+    /// Smaller eigenvalue.
+    pub l2: f32,
+    /// Angle (radians) of the eigenvector belonging to `l1`, measured from +x.
+    pub angle: f32,
+}
+
+/// Eigen-decomposes a symmetric 2x2 matrix. Returns `None` for non-finite input.
+pub fn eigen_sym2(a: f32, b: f32, c: f32) -> Option<Eigen2> {
+    if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+        return None;
+    }
+    // Work in f64 for robustness with tiny/huge values.
+    let (a, b, c) = (f64::from(a), f64::from(b), f64::from(c));
+    let mean = 0.5 * (a + c);
+    let diff = 0.5 * (a - c);
+    let r = (diff * diff + b * b).sqrt();
+    let angle = 0.5 * (2.0 * b).atan2(a - c);
+    let out = Eigen2 {
+        l1: (mean + r) as f32,
+        l2: (mean - r) as f32,
+        angle: angle as f32,
+    };
+    (out.l1.is_finite() && out.l2.is_finite() && out.angle.is_finite()).then_some(out)
+}
+
+/// Converts a normalized-units covariance into clamped splat shape parameters.
+///
+/// Returns `(inv_cov (a,b,c), sigma1, sigma2)` in aspect space. Non-finite or degenerate
+/// covariance falls back to an isotropic `min_sigma` Gaussian; negative eigenvalues (a
+/// non-PSD input) are clamped to `min_sigma` too, so the result is always a valid, finite,
+/// positive-definite Gaussian at least `min_sigma` wide.
+pub fn covariance_to_shape(cov: [[f32; 2]; 2], aspect: f32, min_sigma: f32, max_sigma: f32) -> ([f32; 3], f32, f32) {
+    let min_sigma = if min_sigma.is_finite() && min_sigma > 0.0 { min_sigma } else { 1e-3 };
+    let max_sigma = if max_sigma.is_finite() && max_sigma >= min_sigma { max_sigma } else { min_sigma };
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let min_l = min_sigma * min_sigma;
+    let max_l = max_sigma * max_sigma;
+
+    // x' = x·aspect  =>  Σ' = S Σ S with S = diag(aspect, 1). Symmetrize xy/yx.
+    let sxx = cov[0][0] * aspect * aspect;
+    let sxy = 0.5 * (cov[0][1] + cov[1][0]) * aspect;
+    let syy = cov[1][1];
+
+    let (l1, l2, angle) = match eigen_sym2(sxx, sxy, syy) {
+        Some(e) => (e.l1, e.l2, e.angle),
+        None => (min_l, min_l, 0.0),
+    };
+    let l1 = clamp_eigen(l1, min_l, max_l);
+    let l2 = clamp_eigen(l2, min_l, max_l);
+
+    // Σ'^{-1} = R diag(1/l1, 1/l2) Rᵀ, R = [[cos, -sin], [sin, cos]].
+    let (s, c) = angle.sin_cos();
+    let (i1, i2) = (1.0 / l1, 1.0 / l2);
+    let a = c * c * i1 + s * s * i2;
+    let b = c * s * (i1 - i2);
+    let cc = s * s * i1 + c * c * i2;
+    ([a, b, cc], l1.sqrt(), l2.sqrt())
+}
+
+fn clamp_eigen(l: f32, min_l: f32, max_l: f32) -> f32 {
+    if !l.is_finite() || l < min_l {
+        min_l
+    } else if l > max_l {
+        max_l
+    } else {
+        l
+    }
+}
+
+/// Builds the splat for one estimate, or `None` if it carries no usable information
+/// (non-finite position, zero/NaN confidence, or zero time weight).
+pub fn splat_from_estimate(est: &GazeEstimate, aspect: f32, settings: &SplatSettings, sample_dt: f32) -> Option<SplatParams> {
+    let [x, y] = est.pos;
+    if !(x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    // Ignore wildly off-screen estimates (they cannot contribute visibly).
+    if !(-1.0..=2.0).contains(&x) || !(-1.0..=2.0).contains(&y) {
+        return None;
+    }
+    let conf = if est.confidence.is_finite() { est.confidence.clamp(0.0, 1.0) } else { 0.0 };
+    if conf <= 0.0 || !(sample_dt.is_finite() && sample_dt > 0.0) {
+        return None;
+    }
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let (inv_cov, s1, s2) = covariance_to_shape(est.cov, aspect, settings.min_sigma, settings.max_sigma);
+    let min_sigma = settings.min_sigma.max(1e-3);
+    let area_factor = ((min_sigma * min_sigma) / (s1 * s2)).min(1.0);
+    let tau = settings.decay_seconds.max(1e-3);
+    let weight = settings.intensity.max(0.0) * conf * (sample_dt / tau) * area_factor;
+    (weight.is_finite() && weight > 0.0).then_some(SplatParams {
+        center: [x * aspect, y],
+        inv_cov,
+        weight,
+    })
+}
+
+/// Evaluates a splat at an aspect-space point (CPU reference of the shader maths).
+pub fn eval_splat(s: &SplatParams, p: [f32; 2]) -> f32 {
+    let dx = p[0] - s.center[0];
+    let dy = p[1] - s.center[1];
+    let q = s.inv_cov[0] * dx * dx + 2.0 * s.inv_cov[1] * dx * dy + s.inv_cov[2] * dy * dy;
+    if q < SPLAT_CUTOFF_Q { s.weight * (-0.5 * q).exp() } else { 0.0 }
+}
+
+/// `exp(-dt/τ)`, the fraction of density kept after `dt` seconds. Negative or non-finite
+/// `dt` keeps everything.
+pub fn decay_factor(dt: f64, tau: f32) -> f32 {
+    if !dt.is_finite() || dt <= 0.0 {
+        return 1.0;
+    }
+    let tau = f64::from(tau.max(1e-3));
+    (-dt / tau).exp() as f32
+}
+
+/// Converts consecutive sample timestamps into per-sample time weights.
+#[derive(Debug, Clone, Default)]
+pub struct SampleClock {
+    last: Option<f64>,
+}
+
+impl SampleClock {
+    /// Weight assumed for the first sample after a gap or for out-of-order timestamps.
+    pub const NOMINAL_DT: f32 = 1.0 / 30.0;
+    /// Longest interval a single sample may stand for.
+    pub const MAX_DT: f32 = 0.1;
+
+    /// Returns the time (seconds) this sample represents and remembers its timestamp.
+    pub fn sample_dt(&mut self, timestamp: f64) -> f32 {
+        if !timestamp.is_finite() {
+            return Self::NOMINAL_DT;
+        }
+        let dt = match self.last {
+            Some(prev) if timestamp > prev => ((timestamp - prev) as f32).min(Self::MAX_DT),
+            Some(_) | None => Self::NOMINAL_DT,
+        };
+        self.last = Some(timestamp);
+        dt
+    }
+
+    /// Forgets the previous timestamp (e.g. after tracking was lost).
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+/// Conservative upper bound on the maximum of the density field.
+///
+/// Each splat's peak equals its weight and decay is linear, so `bound ← bound·decay + Σw` is
+/// always ≥ the true maximum. When it drops below the visibility threshold the heatmap is
+/// provably invisible and rendering can stop.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DensityBound {
+    /// Current bound.
+    pub value: f32,
+}
+
+impl DensityBound {
+    /// Applies one update step.
+    pub fn step(&mut self, decay: f32, added: f32) {
+        let v = self.value * decay.clamp(0.0, 1.0) + added.max(0.0);
+        self.value = if v.is_finite() { v } else { 0.0 };
+        if self.value < DENSITY_FLUSH {
+            self.value = 0.0;
+        }
+    }
+
+    /// True if any pixel could exceed `threshold`.
+    pub fn may_exceed(&self, threshold: f32) -> bool {
+        self.value >= threshold
+    }
+
+    /// Resets to empty.
+    pub fn clear(&mut self) {
+        self.value = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> SplatSettings {
+        SplatSettings {
+            decay_seconds: 2.0,
+            min_sigma: 0.03,
+            max_sigma: 0.4,
+            intensity: 1.0,
+        }
+    }
+
+    fn est(pos: [f32; 2], cov: [[f32; 2]; 2], confidence: f32) -> GazeEstimate {
+        GazeEstimate { pos, cov, confidence, timestamp: 0.0 }
+    }
+
+    fn approx(a: f32, b: f32, tol: f32) -> bool {
+        (a - b).abs() <= tol * (1.0 + a.abs().max(b.abs()))
+    }
+
+    #[test]
+    fn eigen_of_diagonal_and_rotated() {
+        let e = eigen_sym2(4.0, 0.0, 1.0).unwrap();
+        assert!(approx(e.l1, 4.0, 1e-6) && approx(e.l2, 1.0, 1e-6));
+        assert!(e.angle.abs() < 1e-6);
+        let e = eigen_sym2(1.0, 0.0, 4.0).unwrap();
+        assert!(approx(e.l1, 4.0, 1e-6) && approx(e.l2, 1.0, 1e-6));
+        assert!(approx(e.angle.abs(), std::f32::consts::FRAC_PI_2, 1e-6));
+        // 45° rotated: [[2.5,1.5],[1.5,2.5]] has eigenvalues 4 and 1 along (1,1) and (1,-1).
+        let e = eigen_sym2(2.5, 1.5, 2.5).unwrap();
+        assert!(approx(e.l1, 4.0, 1e-6) && approx(e.l2, 1.0, 1e-6));
+        assert!(approx(e.angle, std::f32::consts::FRAC_PI_4, 1e-6));
+        assert!(eigen_sym2(f32::NAN, 0.0, 1.0).is_none());
+        assert!(eigen_sym2(1.0, f32::INFINITY, 1.0).is_none());
+    }
+
+    #[test]
+    fn inverse_covariance_is_inverse() {
+        // Aspect 1, sigmas well inside the clamp range.
+        let cov = [[0.01, 0.004], [0.004, 0.0064]];
+        let (inv, _, _) = covariance_to_shape(cov, 1.0, 0.01, 1.0);
+        // Σ·Σ⁻¹ = I
+        let m00 = cov[0][0] * inv[0] + cov[0][1] * inv[1];
+        let m01 = cov[0][0] * inv[1] + cov[0][1] * inv[2];
+        let m11 = cov[1][0] * inv[1] + cov[1][1] * inv[2];
+        assert!(approx(m00, 1.0, 1e-4), "{m00}");
+        assert!(m01.abs() < 1e-4, "{m01}");
+        assert!(approx(m11, 1.0, 1e-4), "{m11}");
+    }
+
+    #[test]
+    fn aspect_space_makes_physical_circles_round() {
+        // A covariance that is round in *pixels* on a 16:9 screen is anisotropic in normalized
+        // units: σx_norm = σ/aspect. In aspect space it must come out isotropic.
+        let aspect = 16.0 / 9.0;
+        let s = 0.1f32;
+        let cov = [[(s / aspect).powi(2), 0.0], [0.0, s * s]];
+        let (inv, s1, s2) = covariance_to_shape(cov, aspect, 0.01, 1.0);
+        assert!(approx(s1, s, 1e-4) && approx(s2, s, 1e-4), "{s1} {s2}");
+        assert!(approx(inv[0], inv[2], 1e-3) && inv[1].abs() < 1e-3);
+    }
+
+    #[test]
+    fn min_sigma_clamp_prevents_pinpoints() {
+        let tiny = [[1e-12, 0.0], [0.0, 1e-12]];
+        let (inv, s1, s2) = covariance_to_shape(tiny, 1.5, 0.03, 0.4);
+        assert!(approx(s1, 0.03, 1e-5) && approx(s2, 0.03, 1e-5));
+        assert!(approx(inv[0], 1.0 / (0.03 * 0.03), 1e-4));
+        // Only one axis tiny: the other is preserved.
+        let thin = [[0.0, 0.0], [0.0, 0.01]];
+        let (_, s1, s2) = covariance_to_shape(thin, 1.0, 0.03, 0.4);
+        assert!(approx(s1, 0.1, 1e-4) && approx(s2, 0.03, 1e-4));
+        // Max clamp.
+        let huge = [[50.0, 0.0], [0.0, 50.0]];
+        let (_, s1, s2) = covariance_to_shape(huge, 1.0, 0.03, 0.4);
+        assert!(approx(s1, 0.4, 1e-5) && approx(s2, 0.4, 1e-5));
+    }
+
+    #[test]
+    fn degenerate_and_nan_covariance_fall_back_to_isotropic() {
+        for cov in [
+            [[f32::NAN, 0.0], [0.0, 0.01]],
+            [[f32::INFINITY, 0.0], [0.0, 0.01]],
+            [[0.0, 0.0], [0.0, 0.0]],
+            [[-0.01, 0.0], [0.0, -0.02]],
+            [[0.01, 0.5], [0.5, 0.01]], // indefinite (non-PSD)
+        ] {
+            let (inv, s1, s2) = covariance_to_shape(cov, 16.0 / 9.0, 0.03, 0.4);
+            assert!(inv.iter().all(|v| v.is_finite()), "{cov:?} -> {inv:?}");
+            assert!(s1 >= 0.03 - 1e-6 && s2 >= 0.03 - 1e-6, "{cov:?}");
+            // positive definite
+            assert!(inv[0] > 0.0 && inv[2] > 0.0 && inv[0] * inv[2] - inv[1] * inv[1] > 0.0, "{cov:?}");
+        }
+    }
+
+    #[test]
+    fn splat_rejects_unusable_estimates() {
+        let s = settings();
+        let good = est([0.5, 0.5], [[0.001, 0.0], [0.0, 0.001]], 0.8);
+        assert!(splat_from_estimate(&good, 1.6, &s, 0.033).is_some());
+        assert!(splat_from_estimate(&est([f32::NAN, 0.5], good.cov, 0.8), 1.6, &s, 0.033).is_none());
+        assert!(splat_from_estimate(&est([0.5, 0.5], good.cov, 0.0), 1.6, &s, 0.033).is_none());
+        assert!(splat_from_estimate(&est([0.5, 0.5], good.cov, f32::NAN), 1.6, &s, 0.033).is_none());
+        assert!(splat_from_estimate(&est([5.0, 0.5], good.cov, 0.8), 1.6, &s, 0.033).is_none());
+        assert!(splat_from_estimate(&good, 1.6, &s, 0.0).is_none());
+        // NaN covariance still produces a (min-sigma) splat: position and confidence are fine.
+        let nan_cov = est([0.5, 0.5], [[f32::NAN; 2]; 2], 0.8);
+        let sp = splat_from_estimate(&nan_cov, 1.6, &s, 0.033).unwrap();
+        assert!(sp.weight.is_finite() && sp.inv_cov.iter().all(|v| v.is_finite()));
+        // Confidence above 1 is clamped.
+        let a = splat_from_estimate(&est([0.5, 0.5], good.cov, 1.0), 1.6, &s, 0.033).unwrap();
+        let b = splat_from_estimate(&est([0.5, 0.5], good.cov, 7.0), 1.6, &s, 0.033).unwrap();
+        assert_eq!(a.weight, b.weight);
+    }
+
+    #[test]
+    fn wide_covariance_spreads_mass() {
+        let s = settings();
+        let narrow = splat_from_estimate(&est([0.5, 0.5], [[0.0; 2]; 2], 1.0), 1.0, &s, 0.05).unwrap();
+        let wide = splat_from_estimate(&est([0.5, 0.5], [[0.06 * 0.06, 0.0], [0.0, 0.06 * 0.06]], 1.0), 1.0, &s, 0.05).unwrap();
+        assert!(approx(wide.weight * 4.0, narrow.weight, 1e-4));
+        // Integrals (weight · 2π σ1 σ2) match.
+        let int_n = narrow.weight * 0.03 * 0.03;
+        let int_w = wide.weight * 0.06 * 0.06;
+        assert!(approx(int_n, int_w, 1e-4));
+    }
+
+    #[test]
+    fn eval_matches_gaussian() {
+        let s = settings();
+        let sp = splat_from_estimate(&est([0.5, 0.5], [[0.0; 2]; 2], 1.0), 1.0, &s, 0.05).unwrap();
+        assert!(approx(eval_splat(&sp, [0.5, 0.5]), sp.weight, 1e-6));
+        // One sigma away: e^{-1/2}.
+        let v = eval_splat(&sp, [0.53, 0.5]);
+        assert!(approx(v, sp.weight * (-0.5f32).exp(), 1e-3), "{v}");
+        assert_eq!(eval_splat(&sp, [0.9, 0.9]), 0.0);
+    }
+
+    #[test]
+    fn decay_factor_properties() {
+        assert_eq!(decay_factor(0.0, 2.0), 1.0);
+        assert_eq!(decay_factor(-1.0, 2.0), 1.0);
+        assert_eq!(decay_factor(f64::NAN, 2.0), 1.0);
+        assert!(approx(decay_factor(2.0, 2.0), (-1.0f32).exp(), 1e-6));
+        // Composition: two half steps equal one full step.
+        let a = decay_factor(0.3, 1.7) * decay_factor(0.3, 1.7);
+        assert!(approx(a, decay_factor(0.6, 1.7), 1e-6));
+        assert!(decay_factor(1e9, 2.0) == 0.0);
+    }
+
+    #[test]
+    fn sample_clock_weights() {
+        let mut c = SampleClock::default();
+        assert_eq!(c.sample_dt(10.0), SampleClock::NOMINAL_DT);
+        assert!(approx(c.sample_dt(10.02), 0.02, 1e-4));
+        assert_eq!(c.sample_dt(15.0), SampleClock::MAX_DT);
+        assert_eq!(c.sample_dt(14.0), SampleClock::NOMINAL_DT); // backwards
+        assert_eq!(c.sample_dt(f64::NAN), SampleClock::NOMINAL_DT);
+        c.reset();
+        assert_eq!(c.sample_dt(20.0), SampleClock::NOMINAL_DT);
+    }
+
+    /// Simulates the GPU accumulation at the gaze point for a constant 30 Hz gaze stream,
+    /// rendered at different frame rates. The density must not depend on the frame rate.
+    fn simulate_center_density(render_hz: f64, camera_hz: f64, seconds: f64, s: &SplatSettings) -> f32 {
+        let mut clock = SampleClock::default();
+        let mut d = 0.0f32;
+        let mut next_sample = 0.0f64;
+        let frame_dt = 1.0 / render_hz;
+        let mut t = 0.0f64;
+        let mut pending = Vec::new();
+        while t < seconds {
+            t += frame_dt;
+            while next_sample <= t {
+                let e = GazeEstimate { pos: [0.5, 0.5], cov: [[0.0; 2]; 2], confidence: 1.0, timestamp: next_sample };
+                let dt = clock.sample_dt(e.timestamp);
+                pending.push(splat_from_estimate(&e, 1.0, s, dt).unwrap());
+                next_sample += 1.0 / camera_hz;
+            }
+            d = d * decay_factor(frame_dt, s.decay_seconds) + pending.drain(..).map(|sp| eval_splat(&sp, [0.5, 0.5])).sum::<f32>();
+        }
+        d
+    }
+
+    #[test]
+    fn accumulation_is_frame_rate_independent() {
+        let s = settings();
+        let reference = simulate_center_density(60.0, 30.0, 3.0, &s);
+        for hz in [24.0, 30.0, 75.0, 144.0, 240.0] {
+            let v = simulate_center_density(hz, 30.0, 3.0, &s);
+            assert!((v - reference).abs() / reference < 0.04, "{hz} Hz: {v} vs {reference}");
+        }
+        // And camera-rate independent.
+        for cam in [15.0, 60.0, 90.0] {
+            let v = simulate_center_density(60.0, cam, 3.0, &s);
+            assert!((v - reference).abs() / reference < 0.04, "camera {cam} Hz: {v} vs {reference}");
+        }
+    }
+
+    #[test]
+    fn steady_state_peak_is_intensity() {
+        let s = settings();
+        let v = simulate_center_density(60.0, 30.0, 30.0, &s);
+        assert!((v - s.intensity).abs() < 0.05, "{v}");
+    }
+
+    #[test]
+    fn bound_dominates_true_maximum_and_reaches_zero() {
+        let s = settings();
+        let mut bound = DensityBound::default();
+        let mut field = [0.0f32; 64];
+        let mut clock = SampleClock::default();
+        for frame in 0..120 {
+            let t = frame as f64 / 60.0;
+            let x = 0.2 + 0.6 * ((frame % 17) as f32 / 17.0);
+            let e = GazeEstimate { pos: [x, 0.5], cov: [[0.0004, 0.0], [0.0, 0.0004]], confidence: 0.9, timestamp: t };
+            let sp = splat_from_estimate(&e, 1.0, &s, clock.sample_dt(t)).unwrap();
+            let decay = decay_factor(1.0 / 60.0, s.decay_seconds);
+            for (i, v) in field.iter_mut().enumerate() {
+                *v = *v * decay + eval_splat(&sp, [i as f32 / 63.0, 0.5]);
+            }
+            bound.step(decay, sp.weight);
+            let max = field.iter().cloned().fold(0.0, f32::max);
+            assert!(bound.value + 1e-6 >= max);
+        }
+        // Long idle: bound reaches exactly zero.
+        bound.step(decay_factor(1000.0, s.decay_seconds), 0.0);
+        assert_eq!(bound.value, 0.0);
+        assert!(!bound.may_exceed(0.01));
+    }
+}

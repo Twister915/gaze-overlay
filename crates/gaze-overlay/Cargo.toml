@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The application shell lives in the library so the camera integrator can supply a real
+# `GazeBackend` from `main.rs` (see `src/lib.rs` and `src/backend.rs`).
+[lib]
+name = "gaze_overlay"
+path = "src/lib.rs"
+
 [[bin]]
 name = "gaze-overlay"
 path = "src/main.rs"
@@ -19,4 +25,19 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 toml.workspace = true
 wgpu.workspace = true
-windows = { workspace = true, features = [] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
