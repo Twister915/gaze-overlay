@@ -290,16 +290,17 @@ mod tests {
         }
     }
 
-    /// The README's command-line section is the real `--help` text.
+    /// The development notes' command-line section is the real `--help` text.
     #[test]
     fn readme_shows_the_real_help() {
-        let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")).expect("README");
+        let readme =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/development.md")).expect("docs/development.md");
         let readme = readme.replace("\r\n", "\n");
         let help = long_help();
         let help = help.trim_end();
         assert!(
             readme.contains(&format!("```text\n{help}\n```")),
-            "README.md's \"Command line\" block differs from `gaze-overlay --help`; replace it with:\n```text\n{help}\n```"
+            "docs/development.md's \"Command line\" block differs from `gaze-overlay --help`; replace it with:\n```text\n{help}\n```"
         );
     }
 }
