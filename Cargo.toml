@@ -5,6 +5,7 @@ members = [
     "crates/gaze-core",
     "crates/gaze-capture",
     "crates/gaze-overlay",
+    "crates/gaze-landmarks",
 ]
 
 [workspace.package]

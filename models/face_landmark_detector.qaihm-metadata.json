@@ -1,0 +1,136 @@
+{
+  "aihm_version": "0.1.dev1+g9b426b594",
+  "model_id": "mediapipe_face",
+  "model_name": "MediaPipe-Face-Detection",
+  "runtime": "RUNTIME_ONNX",
+  "precision": "PRECISION_FLOAT",
+  "tool_versions": {
+    "qairt": "2.51.0.260929181845",
+    "onnx_runtime": "1.30.0"
+  },
+  "model_files": [
+    {
+      "filename": "face_detector_onnx/face_detector.onnx",
+      "inputs": [
+        {
+          "name": "image",
+          "shape": [
+            1,
+            3,
+            256,
+            256
+          ],
+          "dtype": "DTYPE_FLOAT32",
+          "value_range": {
+            "double_r": {
+              "min": 0.0,
+              "max": 1.0
+            }
+          },
+          "io_type": "IO_TYPE_IMAGE",
+          "image_metadata": {
+            "color_format": "COLOR_FORMAT_RGB"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "box_coords_1",
+          "shape": [
+            1,
+            512,
+            16
+          ],
+          "dtype": "DTYPE_FLOAT32",
+          "io_type": "IO_TYPE_TENSOR"
+        },
+        {
+          "name": "box_coords_2",
+          "shape": [
+            1,
+            384,
+            16
+          ],
+          "dtype": "DTYPE_FLOAT32",
+          "io_type": "IO_TYPE_TENSOR"
+        },
+        {
+          "name": "box_scores_1",
+          "shape": [
+            1,
+            512,
+            1
+          ],
+          "dtype": "DTYPE_FLOAT32",
+          "io_type": "IO_TYPE_TENSOR"
+        },
+        {
+          "name": "box_scores_2",
+          "shape": [
+            1,
+            384,
+            1
+          ],
+          "dtype": "DTYPE_FLOAT32",
+          "io_type": "IO_TYPE_TENSOR"
+        }
+      ]
+    },
+    {
+      "filename": "face_landmark_detector_onnx/face_landmark_detector.onnx",
+      "inputs": [
+        {
+          "name": "image",
+          "shape": [
+            1,
+            3,
+            192,
+            192
+          ],
+          "dtype": "DTYPE_FLOAT32",
+          "value_range": {
+            "double_r": {
+              "min": 0.0,
+              "max": 1.0
+            }
+          },
+          "io_type": "IO_TYPE_IMAGE",
+          "image_metadata": {
+            "color_format": "COLOR_FORMAT_RGB"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scores",
+          "shape": [
+            1
+          ],
+          "dtype": "DTYPE_FLOAT32",
+          "io_type": "IO_TYPE_TENSOR"
+        },
+        {
+          "name": "landmarks",
+          "shape": [
+            1,
+            468,
+            3
+          ],
+          "dtype": "DTYPE_FLOAT32",
+          "io_type": "IO_TYPE_TENSOR"
+        }
+      ]
+    }
+  ],
+  "supplementary_files": [
+    {
+      "filename": "face_detector_onnx/face_detector.data",
+      "description": "Model weights loaded by face_detector.onnx"
+    },
+    {
+      "filename": "face_landmark_detector_onnx/face_landmark_detector.data",
+      "description": "Model weights loaded by face_landmark_detector.onnx"
+    }
+  ],
+  "use_case": "MODEL_USE_CASE_OBJECT_DETECTION"
+}
