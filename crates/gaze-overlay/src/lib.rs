@@ -11,6 +11,8 @@
 //! * [`backend`] — the [`GazeBackend`] seam and its data types.
 //! * [`camera_backend`] — the real backend: webcam + face detector + [`pipeline`] on a worker thread.
 //! * [`pipeline`] — pure frame-in/events-out tracking and calibration core (unit-tested).
+//! * [`engine`] — the tracker seam ([`engine::GazeEngine`]) and the `[tracking] engine` choice;
+//!   [`engine_classical`] puts gaze-core behind it.
 //! * [`saved`], [`status`], [`messages`], [`recorder`], [`raw_recorder`] — calibration file,
 //!   status debouncing, user-facing texts, session recording, raw (every-frame) recording.
 //! * [`simulate`] — `--simulate` backend (mouse-driven).
@@ -28,6 +30,8 @@ pub mod camera_backend;
 pub mod cli;
 pub mod colormap;
 pub mod config;
+pub mod engine;
+pub mod engine_classical;
 pub mod frame_rate;
 pub mod gpu;
 pub mod heatmap;

@@ -10,6 +10,7 @@ use gaze_types::{FaceBox, GrayImage};
 use crate::backend::BackendStatus;
 use crate::calibration::{CalibrationAction, CalibrationFlow, CalibrationTimings, CalibrationView, calibration_targets};
 use crate::config::Config;
+use crate::engine::EngineKind;
 use crate::pipeline::{Fitted, Pipeline, PipelineConfig};
 use crate::saved;
 
@@ -247,7 +248,10 @@ fn calibration_end_to_end_on_synthetic_video() {
     assert!(s.points_used >= 10, "{s:?}");
     assert!(s.mean_error < 0.1, "{s:?}");
     assert!(p.is_calibrated() && !p.is_calibrating());
-    assert_eq!(fitted.context, saved::CalibrationContext { camera: CAMERA.into(), frame_size: [640, 480], monitor_size: MONITOR });
+    assert_eq!(
+        fitted.context,
+        saved::CalibrationContext { engine: EngineKind::Classical, camera: CAMERA.into(), frame_size: [640, 480], monitor_size: MONITOR }
+    );
     let first = evaluate(&mut p, &mut sim, 6, 5);
     assert_accurate(&first, "after calibration");
 
@@ -303,6 +307,29 @@ fn calibration_end_to_end_on_synthetic_video() {
     }
     assert!(!other_size.is_calibrated());
     assert_eq!(last, Some(BackendStatus::NeedsCalibration));
+    // A calibration made by the other tracker loads (the file is fine) but is never activated:
+    // the same plain "needs calibration" state.
+    let (_, blob) = saved::decode(&fitted.file).unwrap();
+    let landmark_file = saved::encode(&saved::CalibrationContext { engine: EngineKind::Landmarks, ..fitted.context.clone() }, blob);
+    let mut other_engine = new_pipeline();
+    assert_eq!(other_engine.load_saved(&landmark_file).expect("file itself is fine").engine, EngineKind::Landmarks);
+    let mut last = None;
+    for _ in 0..40 {
+        let ev = sim.feed(&mut other_engine, [0.5, 0.5]);
+        assert!(ev.estimate.is_none(), "another tracker's calibration must not produce gaze");
+        last = Some(ev.status);
+    }
+    assert!(!other_engine.is_calibrated());
+    assert_eq!(last, Some(BackendStatus::NeedsCalibration));
+    // A file saved before the header recorded the tracker (version 1) is the classical
+    // tracker's and is used as before.
+    let mut v1 = fitted.file[..8].to_vec();
+    v1.extend_from_slice(&saved::VERSION_1.to_le_bytes());
+    v1.extend_from_slice(&fitted.file[16..]);
+    let mut old_file = new_pipeline();
+    assert_eq!(old_file.load_saved(&v1).expect("version 1 loads"), fitted.context);
+    sim.feed(&mut old_file, [0.5, 0.5]);
+    assert!(old_file.is_calibrated());
 
     // 4. Cancel half-way keeps the previous calibration.
     let mut dots = 0;

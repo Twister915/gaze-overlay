@@ -334,12 +334,14 @@ pub struct BackendUpdate {
     /// current run has been captured. A level, not an event: keep reporting `true` until the run
     /// ends or the reference is requested again.
     pub reference_ready: bool,
+    /// A one-time message for a warning banner (e.g. which tracker runs as a fallback).
+    pub notice: Option<String>,
 }
 
 impl BackendUpdate {
     /// An update carrying only a status.
     pub fn status(status: BackendStatus) -> Self {
-        Self { estimates: Vec::new(), status, preview: None, calibration_result: None, reference_ready: false }
+        Self { estimates: Vec::new(), status, preview: None, calibration_result: None, reference_ready: false, notice: None }
     }
 }
 

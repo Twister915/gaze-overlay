@@ -1,13 +1,17 @@
 //! The saved calibration file: a small header recording what the calibration is valid for
-//! (camera, capture size, monitor size) wrapped around gaze-core's own calibration blob.
+//! (tracker, camera, capture size, monitor size) wrapped around the tracker's own calibration
+//! blob.
 //!
 //! ```text
 //! "GZOVCAL1"              8 bytes magic
-//! version                 u32 LE (= 1)
+//! version                 u32 LE (= 2; 1 is still read)
+//! tracker                 u32 LE (EngineKind::code: 1 classical, 2 landmarks); absent in
+//!                         version 1, whose files are all classical
 //! camera name length      u32 LE, then that many UTF-8 bytes
 //! frame width, height     u32 LE ×2   (camera frame size the calibration was fitted on)
 //! monitor width, height   u32 LE ×2   (physical pixels of the monitor it maps onto)
-//! blob length             u32 LE, then gaze_core::Calibration::to_bytes()
+//! blob length             u32 LE, then the tracker's calibration bytes
+//!                         (gaze_core::Calibration::to_bytes for the classical tracker)
 //! ```
 //!
 //! Written atomically (temp file + rename) so a crash never leaves a half-written file.
@@ -15,16 +19,22 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::engine::EngineKind;
+
 /// File magic.
 pub const MAGIC: &[u8; 8] = b"GZOVCAL1";
-/// Header format version.
-pub const VERSION: u32 = 1;
+/// Header format version written.
+pub const VERSION: u32 = 2;
+/// The first version, without the tracker field (read as classical).
+pub const VERSION_1: u32 = 1;
 /// File name inside the app data folder.
 pub const FILE_NAME: &str = "calibration.bin";
 
-/// What a calibration is valid for. A saved calibration is only used when all three match.
+/// What a calibration is valid for. A saved calibration is only used when all four match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalibrationContext {
+    /// The tracker that fitted it (one tracker's calibration means nothing to the other).
+    pub engine: EngineKind,
     /// Camera friendly name.
     pub camera: String,
     /// Camera frame size `[w, h]`.
@@ -37,8 +47,8 @@ impl std::fmt::Display for CalibrationContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "camera \"{}\" at {}x{}, monitor {}x{}",
-            self.camera, self.frame_size[0], self.frame_size[1], self.monitor_size[0], self.monitor_size[1]
+            "{} tracker, camera \"{}\" at {}x{}, monitor {}x{}",
+            self.engine, self.camera, self.frame_size[0], self.frame_size[1], self.monitor_size[0], self.monitor_size[1]
         )
     }
 }
@@ -50,8 +60,11 @@ pub enum HeaderError {
     #[error("not a gaze-overlay calibration file")]
     BadMagic,
     /// Written by another version.
-    #[error("calibration file version {0} is not supported (expected {VERSION})")]
+    #[error("calibration file version {0} is not supported (expected {VERSION_1} or {VERSION})")]
     Version(u32),
+    /// Made by a tracker this version does not know.
+    #[error("calibration file is for an unknown tracker (code {0})")]
+    UnknownTracker(u32),
     /// Ends early or has trailing garbage.
     #[error("calibration file is truncated or corrupt")]
     Truncated,
@@ -63,10 +76,11 @@ pub enum HeaderError {
 /// Encodes `blob` with its context.
 pub fn encode(ctx: &CalibrationContext, blob: &[u8]) -> Vec<u8> {
     let name = ctx.camera.as_bytes();
-    let mut out = Vec::with_capacity(8 + 4 * 7 + name.len() + blob.len());
+    let mut out = Vec::with_capacity(8 + 4 * 8 + name.len() + blob.len());
     out.extend_from_slice(MAGIC);
     let put = |v: u32, out: &mut Vec<u8>| out.extend_from_slice(&v.to_le_bytes());
     put(VERSION, &mut out);
+    put(ctx.engine.code(), &mut out);
     put(name.len() as u32, &mut out);
     out.extend_from_slice(name);
     for v in [ctx.frame_size[0], ctx.frame_size[1], ctx.monitor_size[0], ctx.monitor_size[1]] {
@@ -99,9 +113,14 @@ pub fn decode(data: &[u8]) -> Result<(CalibrationContext, &[u8]), HeaderError> {
         return Err(HeaderError::BadMagic);
     }
     let version = r.u32()?;
-    if version != VERSION {
-        return Err(HeaderError::Version(version));
-    }
+    let engine = match version {
+        VERSION_1 => EngineKind::Classical,
+        VERSION => {
+            let code = r.u32()?;
+            EngineKind::from_code(code).ok_or(HeaderError::UnknownTracker(code))?
+        }
+        v => return Err(HeaderError::Version(v)),
+    };
     let n = r.u32()? as usize;
     let camera = std::str::from_utf8(r.take(n)?).map_err(|_| HeaderError::BadName)?.to_string();
     let frame_size = [r.u32()?, r.u32()?];
@@ -111,7 +130,7 @@ pub fn decode(data: &[u8]) -> Result<(CalibrationContext, &[u8]), HeaderError> {
     if !r.0.is_empty() {
         return Err(HeaderError::Truncated);
     }
-    Ok((CalibrationContext { camera, frame_size, monitor_size }, blob))
+    Ok((CalibrationContext { engine, camera, frame_size, monitor_size }, blob))
 }
 
 /// `%APPDATA%\gaze-overlay\calibration.bin`.
@@ -146,19 +165,46 @@ mod tests {
     use super::*;
 
     fn ctx() -> CalibrationContext {
-        CalibrationContext { camera: "Logitech BRIO \u{e9}".into(), frame_size: [1280, 720], monitor_size: [2560, 1440] }
+        CalibrationContext { engine: EngineKind::Classical, camera: "Logitech BRIO \u{e9}".into(), frame_size: [1280, 720], monitor_size: [2560, 1440] }
+    }
+
+    /// A file as version 1 wrote it (no tracker field).
+    fn encode_v1(ctx: &CalibrationContext, blob: &[u8]) -> Vec<u8> {
+        let v2 = encode(ctx, blob);
+        let mut v1 = v2[..8].to_vec();
+        v1.extend_from_slice(&VERSION_1.to_le_bytes());
+        v1.extend_from_slice(&v2[16..]);
+        v1
     }
 
     #[test]
     fn round_trip() {
         let blob = [1u8, 2, 3, 4, 5];
-        let bytes = encode(&ctx(), &blob);
-        let (c, b) = decode(&bytes).unwrap();
-        assert_eq!(c, ctx());
-        assert_eq!(b, &blob);
+        for engine in EngineKind::ALL {
+            let c0 = CalibrationContext { engine, ..ctx() };
+            let bytes = encode(&c0, &blob);
+            assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION);
+            let (c, b) = decode(&bytes).unwrap();
+            assert_eq!(c, c0);
+            assert_eq!(b, &blob);
+        }
         let empty = encode(&CalibrationContext { camera: String::new(), ..ctx() }, &[]);
         let (c, b) = decode(&empty).unwrap();
         assert!(c.camera.is_empty() && b.is_empty());
+        assert!(ctx().to_string().starts_with("classical tracker, camera \"Logitech BRIO"), "{}", ctx());
+    }
+
+    /// Files saved before the tracker was recorded were all made by the classical tracker.
+    #[test]
+    fn version_1_files_load_as_classical() {
+        let blob = [7u8; 9];
+        let old = encode_v1(&ctx(), &blob);
+        assert_eq!(old.len() + 4, encode(&ctx(), &blob).len());
+        let (c, b) = decode(&old).unwrap();
+        assert_eq!((c, b), (ctx(), &blob[..]));
+        // Version 1 had no tracker field, so a landmark context cannot even be expressed in it.
+        let lm = CalibrationContext { engine: EngineKind::Landmarks, ..ctx() };
+        assert_eq!(decode(&encode_v1(&lm, &blob)).unwrap().0.engine, EngineKind::Classical);
     }
 
     #[test]
@@ -166,17 +212,22 @@ mod tests {
         let bytes = encode(&ctx(), &[9; 16]);
         assert_eq!(decode(b"nope"), Err(HeaderError::BadMagic));
         assert_eq!(decode(b"GZOVCAL2xxxxxxxx"), Err(HeaderError::BadMagic));
-        for n in [8, 12, 20, bytes.len() - 1] {
+        for n in [8, 12, 16, 20, 24, bytes.len() - 1] {
             assert_eq!(decode(&bytes[..n]), Err(HeaderError::Truncated), "cut at {n}");
         }
         let mut long = bytes.clone();
         long.push(0);
         assert_eq!(decode(&long), Err(HeaderError::Truncated));
-        let mut v2 = bytes.clone();
-        v2[8] = 2;
-        assert_eq!(decode(&v2), Err(HeaderError::Version(2)));
+        for v in [0, 3, 99] {
+            let mut other = bytes.clone();
+            other[8] = v;
+            assert_eq!(decode(&other), Err(HeaderError::Version(u32::from(v))));
+        }
+        let mut tracker = bytes.clone();
+        tracker[12] = 9;
+        assert_eq!(decode(&tracker), Err(HeaderError::UnknownTracker(9)));
         let mut bad_name = bytes;
-        bad_name[16] = 0xFF;
+        bad_name[20] = 0xFF;
         assert_eq!(decode(&bad_name), Err(HeaderError::BadName));
     }
 

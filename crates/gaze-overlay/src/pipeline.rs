@@ -2,9 +2,12 @@
 //! its own (every call takes the time), so the whole calibration protocol is unit-tested on
 //! synthetic video (see `pipeline_tests.rs`). [`crate::camera_backend`] wraps it in a thread.
 //!
-//! It owns the [`GazeTracker`], the [`CalibrationBuilder`] of a running calibration and the
-//! decisions about the saved calibration (which one is active, when a saved one applies, what
-//! to restore after a cancelled or failed run).
+//! It owns the tracker (a [`GazeEngine`]: the classical gaze-core tracker, or later the
+//! face-landmark one) and the decisions about the saved calibration (which one is active, when
+//! a saved one applies, what to restore after a cancelled or failed run). Everything
+//! tracker-specific (reference, samples, model, calibration format) stays behind the engine;
+//! the pipeline handles a calibration only as the engine's bytes plus the context it is valid
+//! for.
 //!
 //! # Calibration protocol
 //!
@@ -17,32 +20,36 @@
 //!   but is *not* active yet: `commit_calibration` activates it once the shell has accepted the
 //!   result, `cancel_calibration` throws it away (the shell gave up waiting, so its card said the
 //!   run failed). On failure (and on cancel) the previous calibration is restored.
-//! * The result card's error is the nested leave-one-target-out estimate when it is affordable
-//!   ([`CalibrationBuilder::nested_loto_error`]); the fit's own held-out error is optimistic
-//!   because the model was selected on it.
+//! * The result card's error is the nested leave-one-target-out estimate when the engine
+//!   computed it; the fit's own held-out error is optimistic because the model was selected on
+//!   it.
 
-use std::time::Instant;
-
-use gaze_capture::{downscale, downscale_factor};
-use gaze_core::{
-    Calibration, CalibrationBuilder, CalibrationConfig, FrameOutput, GazeTracker, RotRect, TemporalConfig, TrackerConfig,
-    TrackingState,
-};
+use gaze_capture::{ChromaPlanes, downscale, downscale_factor};
+use gaze_core::{CalibrationConfig, TemporalConfig, TrackerConfig, TrackingState};
 use gaze_types::{FaceBox, GazeEstimate, GrayImage};
 
 use crate::backend::{BackendStatus, CalibrationGrade, CalibrationSummary, MarkerColor, PreviewFrame, PreviewMarker};
 use crate::config::Config;
+use crate::engine::{EngineInput, EngineKind, GazeEngine};
+use crate::engine_classical::ClassicalEngine;
+pub use crate::engine_classical::{NESTED_BUDGET_SECONDS, rot_rect_bounds};
 use crate::messages;
-use crate::recorder::{FeatureRow, FrameRecord};
+use crate::recorder::FrameRecord;
 use crate::saved::{self, CalibrationContext};
 use crate::status::raw_status;
+
+/// THE SWITCH for colour in live tracking: `true` asks the camera for the colour planes and
+/// hands them to an engine that takes colour ([`GazeEngine::accepts_color`]; the classical
+/// tracker does not). Off: nothing colour-related is captured or allocated per frame (raw
+/// recording still asks for colour for its files, but tracking ignores it).
+pub const TRACK_IN_COLOR: bool = false;
 
 /// Pipeline settings (from `[tracking]` and friends).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineConfig {
-    /// gaze-core tracker settings.
+    /// gaze-core tracker settings (classical engine).
     pub tracker: TrackerConfig,
-    /// gaze-core calibration fit settings.
+    /// gaze-core calibration fit settings (classical engine).
     pub calibration: CalibrationConfig,
     /// Estimates below this confidence are dropped.
     pub min_confidence: f32,
@@ -59,6 +66,8 @@ pub struct PipelineConfig {
     /// End a run early ([`messages::no_eyes`]) when the first dot closes without a head
     /// reference. Off for raw recording, where every dot is shown regardless.
     pub abort_without_eyes: bool,
+    /// Track in colour when the engine takes it ([`TRACK_IN_COLOR`]).
+    pub track_in_color: bool,
 }
 
 impl Default for PipelineConfig {
@@ -105,6 +114,7 @@ impl PipelineConfig {
             preview_max: [640, 480],
             preview_key: cfg.hotkeys.toggle_preview.to_string(),
             abort_without_eyes: true,
+            track_in_color: TRACK_IN_COLOR,
         }
     }
 }
@@ -122,16 +132,17 @@ pub struct FrameEvents {
     pub record: FrameRecord,
 }
 
-/// A calibration with the context it is valid for.
+/// A calibration (the engine's bytes) with the context it is valid for.
 #[derive(Debug, Clone, PartialEq)]
 struct Saved {
     ctx: CalibrationContext,
-    cal: Calibration,
+    blob: Vec<u8>,
 }
 
 #[derive(Debug)]
 struct Session {
-    builder: Option<CalibrationBuilder>,
+    /// The engine collects samples against the reference captured at the first dot.
+    collecting: bool,
     /// The reference capture for this run has been (re)started at the first dot.
     capture_started: bool,
     target: Option<(usize, [f32; 2])>,
@@ -144,7 +155,7 @@ struct Session {
 pub struct Fitted {
     /// For the result card (its error is `nested_error` when available, else `loto_error`).
     pub summary: CalibrationSummary,
-    /// Complete `calibration.bin` contents (header + gaze-core blob).
+    /// Complete `calibration.bin` contents (header + the engine's calibration bytes).
     pub file: Vec<u8>,
     /// What it was fitted for.
     pub context: CalibrationContext,
@@ -154,17 +165,12 @@ pub struct Fitted {
     pub nested_error: Option<f32>,
 }
 
-/// Longest the nested error estimate may be expected to take on the worker thread (it is about
-/// one fit per usable dot, estimated from the time the fit itself took). Beyond this it is
-/// skipped and the fit's own error is shown: the shell is waiting with a timeout
-/// (`[calibration] compute_timeout_seconds`, 20 s by default) and frames are not processed
-/// meanwhile.
-pub const NESTED_BUDGET_SECONDS: f64 = 2.0;
-
 /// See the module docs.
 pub struct Pipeline {
     cfg: PipelineConfig,
-    tracker: GazeTracker,
+    engine: Box<dyn GazeEngine>,
+    /// The engine's name in the preview readout (e.g. "classical (fallback)").
+    engine_label: String,
     camera: String,
     frame_size: Option<[u32; 2]>,
     monitor_size: [u32; 2],
@@ -186,10 +192,17 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    /// New pipeline for a monitor of `monitor_size` physical pixels.
+    /// New pipeline with the classical tracker for a monitor of `monitor_size` physical pixels.
     pub fn new(cfg: PipelineConfig, monitor_size: [u32; 2]) -> Self {
+        let engine = Box::new(ClassicalEngine::new(&cfg));
+        Self::with_engine(cfg, engine, monitor_size)
+    }
+
+    /// New pipeline around `engine`.
+    pub fn with_engine(cfg: PipelineConfig, engine: Box<dyn GazeEngine>, monitor_size: [u32; 2]) -> Self {
         Self {
-            tracker: GazeTracker::new(cfg.tracker.clone()),
+            engine_label: engine.kind().label().to_string(),
+            engine,
             cfg,
             camera: String::new(),
             frame_size: None,
@@ -215,9 +228,29 @@ impl Pipeline {
         &self.cfg
     }
 
+    /// The tracker in use.
+    pub fn engine_kind(&self) -> EngineKind {
+        self.engine.kind()
+    }
+
+    /// The tracker's name in the preview readout.
+    pub fn engine_label(&self) -> &str {
+        &self.engine_label
+    }
+
+    /// Changes the tracker's name in the preview readout (e.g. to mark a fallback).
+    pub fn set_engine_label(&mut self, label: impl Into<String>) {
+        self.engine_label = label.into();
+    }
+
+    /// Whether the camera should deliver the colour planes for tracking.
+    pub fn wants_color(&self) -> bool {
+        self.cfg.track_in_color && self.engine.accepts_color()
+    }
+
     /// The camera (re)opened: its name, and tracking restarts from the next face box.
     pub fn set_camera(&mut self, name: &str) {
-        self.tracker.reset();
+        self.engine.reset();
         self.face_due = true;
         self.last_state = TrackingState::NoFace;
         self.last_face = None;
@@ -238,19 +271,25 @@ impl Pipeline {
 
     /// Context a calibration fitted now would be saved with (`None` before the first frame).
     pub fn context(&self) -> Option<CalibrationContext> {
-        Some(CalibrationContext { camera: self.camera.clone(), frame_size: self.frame_size?, monitor_size: self.monitor_size })
+        Some(CalibrationContext { engine: self.engine.kind(), camera: self.camera.clone(), frame_size: self.frame_size?, monitor_size: self.monitor_size })
     }
 
-    /// Loads a saved `calibration.bin`. It becomes active once (and while) the camera name,
-    /// frame size and monitor size match its header.
+    /// Loads a saved `calibration.bin`. It becomes active once (and while) the tracker, camera
+    /// name, frame size and monitor size match its header. A calibration made by the other
+    /// tracker is kept but never used (the usual "needs calibration" state, with a log line).
     pub fn load_saved(&mut self, bytes: &[u8]) -> Result<CalibrationContext, String> {
         let (ctx, blob) = saved::decode(bytes).map_err(|e| e.to_string())?;
-        let cal = Calibration::from_bytes(blob).map_err(|e| e.to_string())?;
-        if cal.reference().frame_size != ctx.frame_size {
-            return Err(format!("calibration was fitted on {:?} frames but the header says {:?}", cal.reference().frame_size, ctx.frame_size));
+        if ctx.engine == self.engine.kind() {
+            let fitted_on = self.engine.decode_calibration(blob)?;
+            if fitted_on != ctx.frame_size {
+                return Err(format!("calibration was fitted on {fitted_on:?} frames but the header says {:?}", ctx.frame_size));
+            }
         }
-        self.saved = Some(Saved { ctx: ctx.clone(), cal });
-        self.active = false;
+        if self.active {
+            self.engine.clear_calibration();
+            self.active = false;
+        }
+        self.saved = Some(Saved { ctx: ctx.clone(), blob: blob.to_vec() });
         self.sync_calibration();
         Ok(ctx)
     }
@@ -260,10 +299,10 @@ impl Pipeline {
         self.active
     }
 
-    /// The calibration installed in the tracker (tests).
+    /// The installed calibration's bytes (tests).
     #[cfg(test)]
-    pub(crate) fn installed_calibration(&self) -> Option<&Calibration> {
-        self.tracker.calibration()
+    pub(crate) fn installed_calibration_bytes(&self) -> Option<Vec<u8>> {
+        self.engine.calibration_bytes()
     }
 
     /// True while a calibration run is in progress.
@@ -288,20 +327,32 @@ impl Pipeline {
         };
         if wanted && !self.active {
             if let Some(s) = &self.saved {
-                tracing::info!("using the saved calibration ({})", s.ctx);
-                self.tracker.set_calibration(s.cal.clone());
+                match self.engine.install_calibration(&s.blob) {
+                    Ok(()) => {
+                        tracing::info!("using the saved calibration ({})", s.ctx);
+                        self.active = true;
+                        self.mismatch_logged = None;
+                    }
+                    Err(e) => tracing::warn!("the saved calibration ({}) could not be installed: {e}", s.ctx),
+                }
             }
-            self.active = true;
-            self.mismatch_logged = None;
         } else if !wanted && self.active {
-            self.tracker.clear_calibration();
+            self.engine.clear_calibration();
             self.active = false;
         }
         if !wanted
             && let (Some(s), Some(c)) = (&self.saved, &ctx)
             && self.mismatch_logged.as_ref() != Some(c)
         {
-            tracing::warn!("saved calibration is for {} but this is {}; not used - please recalibrate", s.ctx, c);
+            if s.ctx.engine == c.engine {
+                tracing::warn!("saved calibration is for {} but this is {}; not used - please recalibrate", s.ctx, c);
+            } else {
+                tracing::warn!(
+                    "the saved calibration was made by the {} tracker, but the {} tracker is in use; not used - please recalibrate",
+                    s.ctx.engine,
+                    c.engine
+                );
+            }
             self.mismatch_logged = Some(c.clone());
         }
     }
@@ -334,9 +385,15 @@ impl Pipeline {
         self.capture_info = info;
     }
 
-    /// Processes one frame captured at `t` (shell clock). `face` is the OS face box if
+    /// Processes one gray frame captured at `t` (shell clock). `face` is the OS face box if
     /// detection ran on this frame.
     pub fn process(&mut self, frame: &GrayImage, face: Option<FaceBox>, t: f64) -> FrameEvents {
+        self.process_frame(frame, None, face, t)
+    }
+
+    /// [`Self::process`] with the frame's colour planes, when the camera delivered them. They
+    /// reach the engine only when [`Self::wants_color`].
+    pub fn process_frame(&mut self, frame: &GrayImage, chroma: Option<&ChromaPlanes>, face: Option<FaceBox>, t: f64) -> FrameEvents {
         let size = [frame.width, frame.height];
         if self.frame_size != Some(size) {
             if self.frame_size.is_some() {
@@ -348,23 +405,26 @@ impl Pipeline {
         if let Some(b) = face {
             self.last_face = Some((b, t));
         }
-        let out = self.tracker.process(frame, face, t);
+        let chroma = chroma.filter(|_| self.wants_color());
+        let out = self.engine.process(EngineInput { gray: frame, chroma }, face, t);
         if out.state != TrackingState::Tracking && self.last_state == TrackingState::Tracking {
             self.face_due = true;
         }
         self.last_state = out.state;
 
         if let Some(s) = &mut self.session {
-            if let Some(r) = &out.new_reference
-                && s.capture_started
-                && s.builder.is_none()
-            {
-                tracing::info!("calibration: head reference captured");
-                s.builder = Some(CalibrationBuilder::new(r.clone(), self.cfg.calibration.clone()));
+            if out.reference_captured && s.capture_started && !s.collecting {
+                s.collecting = self.engine.start_samples();
+                if s.collecting {
+                    tracing::info!("calibration: head reference captured");
+                }
             }
-            if let (Some((_, pos)), Some(b), Some(obs)) = (s.target, s.builder.as_mut(), out.observation.as_ref()) {
-                // Frames still measured against the previous reference are skipped.
-                let _ = b.add_sample(pos, obs);
+            if let Some((_, pos)) = s.target
+                && s.collecting
+            {
+                // Frames without a measurement, or still measured against the previous
+                // reference, are skipped by the engine.
+                let _ = self.engine.add_sample(pos);
             }
         }
 
@@ -378,7 +438,7 @@ impl Pipeline {
             None
         };
         let status = raw_status(out.state, self.active || self.session.is_some());
-        let preview = self.make_preview(frame, &out, t);
+        let preview = self.make_preview(frame, t);
         let record = FrameRecord {
             t,
             sequence: 0,
@@ -387,21 +447,14 @@ impl Pipeline {
             state: out.state,
             face,
             quality: out.quality,
-            features: out.observation.as_ref().map(|o| FeatureRow {
-                eye_offset: o.features.eye_offset,
-                gaze_offset: o.features.gaze_offset,
-                head_position: o.features.head_position,
-                log_scale: o.features.log_scale,
-                roll: o.features.roll,
-                parallax: o.features.parallax,
-            }),
-            raw_gaze: out.debug.raw_gaze,
+            features: out.features,
+            raw_gaze: out.raw_gaze,
             estimate,
         };
         FrameEvents { estimate, status, preview, record }
     }
 
-    fn make_preview(&mut self, frame: &GrayImage, out: &FrameOutput, t: f64) -> Option<PreviewFrame> {
+    fn make_preview(&mut self, frame: &GrayImage, t: f64) -> Option<PreviewFrame> {
         if !self.preview_enabled || frame.is_empty() {
             return None;
         }
@@ -414,42 +467,17 @@ impl Pipeline {
         let image = if k <= 1 { frame.clone() } else { downscale(frame, k).ok()? };
         let s = 1.0 / k as f32;
         let mut markers = Vec::new();
-        let rect = |r: FaceBox, color| PreviewMarker::Rect { rect: FaceBox { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }, color };
         // The OS face box arrives only on detection frames: keep showing the last one briefly.
         if let Some((b, at)) = self.last_face
             && t - at < 0.5
         {
-            markers.push(rect(b, MarkerColor::Green));
+            markers.push(PreviewMarker::Rect { rect: FaceBox { x: b.x * s, y: b.y * s, w: b.w * s, h: b.h * s }, color: MarkerColor::Green });
         }
-        let d = &out.debug;
-        for (i, roi) in d.eye_rois.iter().enumerate() {
-            if let Some(r) = roi {
-                let color = if out.quality.eye_valid[i] { MarkerColor::Yellow } else { MarkerColor::Red };
-                markers.push(rect(rot_rect_bounds(r), color));
-            }
-        }
-        for r in [d.anchor, d.nose_anchor].into_iter().flatten() {
-            markers.push(rect(rot_rect_bounds(&r), MarkerColor::White));
-        }
-        for p in d.pupils.into_iter().flatten() {
-            markers.push(PreviewMarker::Point { pos: [p[0] * s, p[1] * s], color: MarkerColor::Cyan });
-        }
-        let q = &out.quality;
-        let mut info = if matches!(out.state, TrackingState::NoFace) {
-            "looking for a face".to_string()
-        } else {
-            format!(
-                "anchor {:.2} · eyes {:.2}/{:.2} · conf {:.2}{}",
-                q.anchor_ncc,
-                q.eye_quality[0],
-                q.eye_quality[1],
-                q.confidence,
-                if q.blink { " · blink" } else { "" }
-            )
-        };
+        let mut info = self.engine.preview_overlay(s, &mut markers);
         if let Some(n) = &self.preview_note {
             info = format!("{n} · {info}");
         }
+        info = format!("{} · {info}", self.engine_label);
         if let Some(c) = &self.capture_info {
             info = format!("{c} · {info}");
         }
@@ -463,9 +491,9 @@ impl Pipeline {
         if self.session.is_some() || self.unconfirmed.is_some() {
             self.cancel_calibration();
         }
-        self.tracker.begin_reference_capture();
+        self.engine.begin_reference_capture();
         self.active = false;
-        self.session = Some(Session { builder: None, capture_started: false, target: None, shown: 0, failure: None });
+        self.session = Some(Session { collecting: false, capture_started: false, target: None, shown: 0, failure: None });
     }
 
     /// The first dot has settled: (re)start the head-reference capture now, while the user
@@ -473,16 +501,16 @@ impl Pipeline {
     /// this call the capture restarts at `begin_target(0)` instead.
     pub fn begin_reference(&mut self) {
         let Some(s) = &mut self.session else { return };
-        self.tracker.begin_reference_capture();
+        self.engine.begin_reference_capture();
         s.capture_started = true;
-        s.builder = None;
+        s.collecting = false;
         tracing::info!("calibration: capturing the head reference at the first dot");
     }
 
     /// True once the running calibration has its head reference (from [`Self::begin_reference`]
     /// or the first dot).
     pub fn has_reference(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.capture_started && s.builder.is_some())
+        self.session.as_ref().is_some_and(|s| s.capture_started && s.collecting)
     }
 
     /// Dot `index` at `pos` has settled: collect until `end_target`.
@@ -490,9 +518,9 @@ impl Pipeline {
         let Some(s) = &mut self.session else { return };
         if !s.capture_started {
             // Capture the reference while the user fixates the first (centre) dot.
-            self.tracker.begin_reference_capture();
+            self.engine.begin_reference_capture();
             s.capture_started = true;
-            s.builder = None;
+            s.collecting = false;
         }
         s.target = Some((index, pos));
         s.shown = s.shown.max(index + 1);
@@ -504,7 +532,7 @@ impl Pipeline {
         if s.target.is_some_and(|(i, _)| i == index) {
             s.target = None;
         }
-        if s.failure.is_none() && s.capture_started && s.builder.is_none() {
+        if s.failure.is_none() && s.capture_started && !s.collecting {
             tracing::warn!("calibration: no head reference by the end of dot {index}");
             if !self.cfg.abort_without_eyes {
                 return None; // keep showing dots; the fit fails at the end if it never comes
@@ -523,49 +551,42 @@ impl Pipeline {
     pub fn finish_calibration(&mut self) -> Result<Fitted, String> {
         let Some(s) = self.session.take() else { return Err("No calibration is running.".to_string()) };
         let shown = s.shown;
-        let result = match (s.failure, s.builder) {
+        let result = match (s.failure, s.collecting) {
             (Some(f), _) => Err(f),
-            (None, None) => Err(messages::no_eyes(&self.cfg.preview_key)),
-            (None, Some(b)) => {
-                let started = Instant::now();
-                match b.fit() {
-                    Ok((cal, report)) => {
-                        let fit_seconds = started.elapsed().as_secs_f64();
-                        let used = report.targets.iter().filter(|t| t.used).count();
-                        let nested = nested_error(&b, fit_seconds, used);
-                        tracing::info!(
-                            "calibration fitted in {fit_seconds:.2} s: {} model, held-out (LOTO) mean error {:.4} (optimistic), median {:.4}, max {:.4}, nested held-out error {}, {used}/{shown} dots",
-                            report.feature_set.name(),
-                            report.mean_error,
-                            report.median_error,
-                            report.max_error,
-                            nested.map_or_else(|| "not computed".to_string(), |e| format!("{e:.4}"))
-                        );
-                        let error = nested.unwrap_or(report.mean_error);
-                        let ctx = CalibrationContext {
-                            camera: self.camera.clone(),
-                            frame_size: cal.reference().frame_size,
-                            monitor_size: self.monitor_size,
-                        };
-                        let file = saved::encode(&ctx, &cal.to_bytes());
-                        // Not installed yet: the tracker keeps following the face on the new
-                        // reference (the session left no calibration installed), so committing
-                        // needs no re-acquisition.
-                        self.unconfirmed = Some(Saved { ctx: ctx.clone(), cal });
-                        let summary = CalibrationSummary {
-                            mean_error: error,
-                            grade: CalibrationGrade::from_mean_error(error),
-                            points_used: used,
-                            points_total: shown.max(used),
-                        };
-                        return Ok(Fitted { summary, file, context: ctx, loto_error: report.mean_error, nested_error: nested });
-                    }
-                    Err(e) => {
-                        tracing::warn!("calibration fit failed: {e}");
-                        Err(messages::calibration_error_text(&e, shown))
-                    }
+            (None, false) => Err(messages::no_eyes(&self.cfg.preview_key)),
+            (None, true) => match self.engine.fit() {
+                Ok(fit) => {
+                    let used = fit.dots_used;
+                    tracing::info!(
+                        "calibration fitted ({} tracker) in {:.2} s: {} model, held-out (LOTO) mean error {:.4} (optimistic), median {:.4}, max {:.4}, nested held-out error {}, {used}/{shown} dots",
+                        self.engine.kind(),
+                        fit.fit_seconds,
+                        fit.model,
+                        fit.loto_error,
+                        fit.median_error,
+                        fit.max_error,
+                        fit.nested_error.map_or_else(|| "not computed".to_string(), |e| format!("{e:.4}"))
+                    );
+                    let error = fit.nested_error.unwrap_or(fit.loto_error);
+                    let ctx = CalibrationContext { engine: self.engine.kind(), camera: self.camera.clone(), frame_size: fit.frame_size, monitor_size: self.monitor_size };
+                    let file = saved::encode(&ctx, &fit.calibration);
+                    // Not installed yet: the tracker keeps following the face on the new
+                    // reference (the session left no calibration installed), so committing
+                    // needs no re-acquisition.
+                    self.unconfirmed = Some(Saved { ctx: ctx.clone(), blob: fit.calibration });
+                    let summary = CalibrationSummary {
+                        mean_error: error,
+                        grade: CalibrationGrade::from_mean_error(error),
+                        points_used: used,
+                        points_total: shown.max(used),
+                    };
+                    return Ok(Fitted { summary, file, context: ctx, loto_error: fit.loto_error, nested_error: fit.nested_error });
                 }
-            }
+                Err(e) => {
+                    tracing::warn!("calibration fit failed: {e}");
+                    Err(messages::fit_failure_text(&e, shown, &self.cfg.preview_key))
+                }
+            },
         };
         self.restore_previous();
         result
@@ -577,7 +598,7 @@ impl Pipeline {
         let Some(s) = self.unconfirmed.take() else { return false };
         if self.active {
             // The old one was re-installed meanwhile (e.g. a context change).
-            self.tracker.clear_calibration();
+            self.engine.clear_calibration();
             self.active = false;
         }
         self.saved = Some(s);
@@ -600,10 +621,10 @@ impl Pipeline {
         self.unconfirmed.is_some()
     }
 
-    /// gaze-core cannot abort a reference capture in progress (it would complete later and
-    /// replace the reference under the restored calibration), so the tracker is rebuilt.
+    /// The run is over without a new calibration: the engine drops its run state (gaze-core
+    /// rebuilds its tracker), then the previous calibration is reinstalled.
     fn restore_previous(&mut self) {
-        self.tracker = GazeTracker::new(self.cfg.tracker.clone());
+        self.engine.abandon_run();
         self.active = false;
         self.face_due = true;
         self.last_state = TrackingState::NoFace;
@@ -611,31 +632,10 @@ impl Pipeline {
     }
 }
 
-/// [`CalibrationBuilder::nested_loto_error`] when its expected cost (about one fit per usable
-/// dot, from the time the fit took) is within [`NESTED_BUDGET_SECONDS`]; `None` otherwise.
-fn nested_error(b: &CalibrationBuilder, fit_seconds: f64, used: usize) -> Option<f32> {
-    let expected = fit_seconds * used as f64;
-    if expected > NESTED_BUDGET_SECONDS {
-        tracing::info!("nested calibration error skipped: would take about {expected:.1} s ({fit_seconds:.2} s per fit x {used} dots)");
-        return None;
-    }
-    let started = Instant::now();
-    let e = b.nested_loto_error().filter(|e| e.is_finite());
-    tracing::info!("nested calibration error computed in {:.2} s", started.elapsed().as_secs_f64());
-    e
-}
-
-/// Axis-aligned bounds of a rotated rectangle.
-pub fn rot_rect_bounds(r: &RotRect) -> FaceBox {
-    let (sin, cos) = r.angle.sin_cos();
-    let hx = cos.abs() * r.half_size[0] + sin.abs() * r.half_size[1];
-    let hy = sin.abs() * r.half_size[0] + cos.abs() * r.half_size[1];
-    FaceBox { x: r.center[0] - hx, y: r.center[1] - hy, w: 2.0 * hx, h: 2.0 * hy }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gaze_core::RotRect;
 
     #[test]
     fn config_maps_onto_gaze_core() {
@@ -707,15 +707,42 @@ mod tests {
         assert_eq!(ev.status, BackendStatus::NoFace);
         assert!(ev.estimate.is_none() && ev.preview.is_none());
         assert_eq!(p.context().unwrap().frame_size, [64, 48]);
+        assert_eq!(p.context().unwrap().engine, EngineKind::Classical);
     }
 
     #[test]
     fn corrupt_saved_files_are_refused() {
         let mut p = Pipeline::new(PipelineConfig::default(), [1920, 1080]);
         assert!(p.load_saved(b"garbage").is_err());
-        let ctx = CalibrationContext { camera: "Cam".into(), frame_size: [640, 480], monitor_size: [1920, 1080] };
+        let ctx = CalibrationContext { engine: EngineKind::Classical, camera: "Cam".into(), frame_size: [640, 480], monitor_size: [1920, 1080] };
         let err = p.load_saved(&saved::encode(&ctx, b"not a gaze-core blob")).unwrap_err();
         assert!(!err.is_empty());
         assert!(!p.is_calibrated());
+    }
+
+    /// The colour switch: off by default, and even on it only matters for an engine that takes
+    /// colour (the classical one does not), so no chroma is requested or passed on.
+    #[test]
+    fn colour_only_for_engines_that_take_it() {
+        const { assert!(!TRACK_IN_COLOR, "colour in live tracking is off until it is shown to help") };
+        let p = Pipeline::new(PipelineConfig::default(), [1920, 1080]);
+        assert!(!p.config().track_in_color && !p.wants_color());
+        let p = Pipeline::new(PipelineConfig { track_in_color: true, ..PipelineConfig::default() }, [1920, 1080]);
+        assert!(!p.wants_color(), "the classical tracker is gray only");
+        assert_eq!((p.engine_kind(), p.engine_label()), (EngineKind::Classical, "classical"));
+    }
+
+    /// The readout names the tracker, after the capture info and before the quality numbers.
+    #[test]
+    fn preview_readout_names_the_engine() {
+        let mut p = Pipeline::new(PipelineConfig::default(), [1920, 1080]);
+        p.set_preview_enabled(true);
+        p.set_capture_info(Some("64x48 30 fps".into()));
+        p.set_engine_label("classical (fallback)");
+        let ev = p.process(&GrayImage::new(64, 48), None, 0.0);
+        assert_eq!(ev.preview.expect("due").info, "64x48 30 fps · classical (fallback) · looking for a face");
+        p.set_preview_note(Some("no face detector: centre your face".into()));
+        let ev = p.process(&GrayImage::new(64, 48), None, 1.0);
+        assert_eq!(ev.preview.expect("due").info, "64x48 30 fps · classical (fallback) · no face detector: centre your face · looking for a face");
     }
 }

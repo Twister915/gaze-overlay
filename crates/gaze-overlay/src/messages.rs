@@ -5,6 +5,7 @@ use gaze_capture::CaptureError;
 use gaze_core::CalibrationError;
 
 use crate::backend::{BackendStatus, CalibrationGrade};
+use crate::engine::FitFailure;
 
 /// Seconds between camera open attempts for problems that usually clear up by themselves
 /// (camera busy, unplugged, slow to start).
@@ -55,21 +56,29 @@ pub fn no_eyes(preview_key: &str) -> String {
     format!("Couldn't find your eyes — check lighting and that your face is in view; {preview_key} shows the camera")
 }
 
-/// What went wrong with a calibration fit, phrased for the user, with what to do next.
-/// `shown` is the number of dots that were displayed.
+/// What went wrong with a gaze-core calibration fit, phrased for the user (see
+/// [`fit_failure_text`]).
 pub fn calibration_error_text(e: &CalibrationError, shown: usize) -> String {
+    fit_failure_text(&FitFailure::from(e), shown, "")
+}
+
+/// What went wrong with a calibration fit (either tracker), phrased for the user, with what to
+/// do next. `shown` is the number of dots that were displayed; `preview_key` the hotkey text for
+/// [`no_eyes`].
+pub fn fit_failure_text(e: &FitFailure, shown: usize, preview_key: &str) -> String {
     match e {
-        CalibrationError::TooFewTargets { usable, required } => format!(
+        FitFailure::NoSamples => no_eyes(preview_key),
+        FitFailure::TooFewTargets { usable, required } => format!(
             "Only {usable} of {shown} dots gave usable eye data (need {required}). \
              Add light on your face, keep it in view, follow each dot, then try again."
         ),
-        CalibrationError::TooInaccurate { mean_error, .. } => {
+        FitFailure::TooInaccurate { mean_error, .. } => {
             format!("Too inaccurate to use (off by {}). {}", screen_error_phrase(*mean_error), ADVICE)
         }
-        CalibrationError::Degenerate => {
+        FitFailure::Degenerate => {
             "Your eye position barely changed between dots. Follow each dot with your eyes, then try again.".into()
         }
-        CalibrationError::ReferenceMismatch { .. } => "Tracking was reset during calibration. Please try again.".into(),
+        FitFailure::ReferenceMismatch => "Tracking was reset during calibration. Please try again.".into(),
     }
 }
 
@@ -165,6 +174,10 @@ mod tests {
         assert!(t.contains("try again"));
         let n = no_eyes("Ctrl+Alt+P");
         assert_eq!(n, "Couldn't find your eyes — check lighting and that your face is in view; Ctrl+Alt+P shows the camera");
+        // The engine-neutral failures read the same, and "no samples" is the no-eyes message.
+        assert_eq!(fit_failure_text(&FitFailure::NoSamples, 13, "Ctrl+Alt+P"), n);
+        assert_eq!(fit_failure_text(&FitFailure::TooFewTargets { usable: 4, required: 6 }, 13, "x"), calibration_error_text(&CalibrationError::TooFewTargets { usable: 4, required: 6 }, 13));
+        assert!(fit_failure_text(&FitFailure::TooInaccurate { mean_error: 0.25, limit: 0.2 }, 13, "x").contains("off by about 1/4 of the screen)."));
     }
 
     #[test]

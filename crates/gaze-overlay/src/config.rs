@@ -51,6 +51,29 @@ impl PowerPreferenceSetting {
     }
 }
 
+/// `[tracking] engine`: which eye tracker runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngineSetting {
+    /// The face-landmark tracker when its model loads, otherwise the classical one.
+    #[default]
+    Auto,
+    /// The face-landmark tracker (the classical one, with a banner, if it cannot run).
+    Landmarks,
+    /// The classical tracker (head anchor and pupil fit).
+    Classical,
+}
+
+impl EngineSetting {
+    /// Config-file spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Landmarks => "landmarks",
+            Self::Classical => "classical",
+        }
+    }
+}
+
 /// `[overlay]`
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayConfig {
@@ -142,11 +165,15 @@ pub struct CameraConfig {
     pub device: String,
 }
 
-/// `[tracking]` — tuning knobs of the camera pipeline. None of the computer vision has met a
-/// real face yet, so the values most likely to need adjusting live here (see the generated
+/// `[tracking]` — which tracker, and tuning knobs of the camera pipeline (see the generated
 /// config file for what each does).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackingConfig {
+    /// Which eye tracker runs.
+    pub engine: EngineSetting,
+    /// The face-landmark model file; `None` = [`crate::engine::DEFAULT_LANDMARK_MODEL`] next to
+    /// the executable, then in the current folder. A relative path is looked up the same way.
+    pub landmark_model: Option<PathBuf>,
     /// Temporal smoothing of the gaze estimate, 0 (none) ..= 0.99 (very heavy).
     pub smoothing: f32,
     /// Windows face detections per second while tracking (also run at once when tracking is lost).
@@ -288,6 +315,8 @@ impl Default for Config {
             },
             camera: CameraConfig { device: "default".to_string() },
             tracking: TrackingConfig {
+                engine: EngineSetting::Auto,
+                landmark_model: None,
                 smoothing: 0.5,
                 face_detect_hz: 6.0,
                 min_confidence: 0.15,
@@ -404,12 +433,18 @@ pub fn parse_config(text: &str) -> Result<(Config, Vec<String>), String> {
 }
 
 /// [`parse_config`] plus notes: things worth one log line but no warning (keys of older
-/// versions that are no longer used).
+/// versions that are no longer used, values an older template pinned).
 pub fn parse_config_with_notes(text: &str) -> Result<(Config, Vec<String>, Vec<String>), String> {
     let table: Table = text.parse::<Table>().map_err(|e| format!("config is not valid TOML: {e}"))?;
     let mut warnings = Vec::new();
     let mut notes = Vec::new();
-    let config = config_from_table(&table, &mut warnings, &mut notes);
+    // Files without the current template's first line were written by the old template (or by
+    // hand): their copies of old defaults are dropped (see `OLD_TEMPLATE_DEFAULTS`).
+    let unpinned = if text.contains(TEMPLATE_MARKER) { Vec::new() } else { old_template_defaults_in(&table) };
+    let config = config_from_table(&table, &unpinned, &mut warnings, &mut notes);
+    if !unpinned.is_empty() {
+        notes.push(unpinned_note(&table, &unpinned));
+    }
     Ok((config, warnings, notes))
 }
 
@@ -418,7 +453,180 @@ const SECTIONS: [&str; 8] = ["overlay", "heatmap", "calibration", "hotkeys", "ca
 /// `[camera]` keys of earlier versions: the capture mode is now chosen automatically.
 const RETIRED_CAMERA_KEYS: &[&str] = &["width", "height", "fps"];
 
-fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<String>) -> Config {
+/// First line of the generated file. Its presence means the file was written by the current
+/// template, where tuning keys are commented out, so every active key is the user's choice.
+pub const TEMPLATE_MARKER: &str = "# gaze-overlay configuration (template 2).";
+
+/// A value an old template wrote.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Old {
+    /// A number (integer or float; compared numerically, exactly).
+    N(f64),
+    /// A boolean.
+    B(bool),
+    /// A string.
+    S(&'static str),
+}
+
+/// Every key the first template (all versions before template 2) wrote uncommented that the
+/// current one leaves commented out, with every value any of those versions wrote for it.
+/// Frozen: keys added later were never pinned. In a file without [`TEMPLATE_MARKER`] a key
+/// holding exactly one of these values is treated as unset, so it follows the code's default
+/// from now on (e.g. `face_box_eye_y` 0.36, then 0.425 in gaze-core).
+const OLD_TEMPLATE_DEFAULTS: &[(&str, &str, &[Old])] = {
+    use Old::{B, N, S};
+    &[
+        ("overlay", "show_gaze_ring", &[B(true)]),
+        ("overlay", "power_preference", &[S("auto")]),
+        ("overlay", "max_fps", &[N(60.0)]),
+        ("overlay", "hide_when_idle", &[B(true)]),
+        ("overlay", "click_through", &[B(true)]),
+        ("overlay", "preview_height", &[N(0.25)]),
+        ("heatmap", "decay_seconds", &[N(2.5)]),
+        ("heatmap", "min_sigma", &[N(0.035)]),
+        ("heatmap", "max_sigma", &[N(0.35)]),
+        ("heatmap", "intensity", &[N(1.0)]),
+        ("heatmap", "threshold", &[N(0.06)]),
+        ("heatmap", "softness", &[N(0.12)]),
+        ("heatmap", "resolution_divisor", &[N(8.0)]),
+        ("heatmap", "fixation_seconds", &[N(1.0)]),
+        ("calibration", "points", &[N(13.0)]),
+        ("calibration", "margin", &[N(0.08)]),
+        ("calibration", "intro_seconds", &[N(2.5), N(4.0)]),
+        ("calibration", "travel_seconds", &[N(0.8)]),
+        ("calibration", "collect_seconds", &[N(1.0)]),
+        ("calibration", "result_seconds", &[N(3.0)]),
+        ("calibration", "compute_timeout_seconds", &[N(20.0)]),
+        ("calibration", "backdrop_alpha", &[N(0.6)]),
+        ("calibration", "reference_timeout_seconds", &[N(10.0)]),
+        ("tracking", "smoothing", &[N(0.5)]),
+        ("tracking", "face_detect_hz", &[N(6.0)]),
+        ("tracking", "min_confidence", &[N(0.15)]),
+        ("tracking", "covariance_scale", &[N(1.0)]),
+        ("tracking", "lower_priority", &[B(true)]),
+        ("tracking", "anchor_lost_ncc", &[N(0.55)]),
+        ("tracking", "anchor_good_ncc", &[N(0.85)]),
+        ("tracking", "min_eye_quality", &[N(0.25)]),
+        ("tracking", "blink_ratio", &[N(0.55)]),
+        ("tracking", "reference_frames", &[N(12.0)]),
+        ("tracking", "max_coast_seconds", &[N(0.5)]),
+        ("tracking", "face_box_eye_y", &[N(0.36), N(0.425)]),
+        ("tracking", "face_box_eye_dx", &[N(0.25), N(0.215)]),
+        ("tracking", "calibration_min_confidence", &[N(0.3)]),
+        ("tracking", "calibration_max_error", &[N(0.2)]),
+        ("tracking", "calibration_min_points", &[N(6.0)]),
+        ("tracking", "parallax_gain", &[N(1.0)]),
+        ("tracking", "max_parallax_shift", &[N(1.0)]),
+        ("tracking", "use_parallax", &[B(true)]),
+        ("simulate", "noise", &[N(0.012)]),
+        ("simulate", "sigma", &[N(0.04)]),
+        ("simulate", "rate_hz", &[N(30.0)]),
+        ("simulate", "calibration_error", &[N(0.03)]),
+        ("debug", "record_dir", &[S("")]),
+        ("debug", "record_frame_every", &[N(10.0)]),
+        ("debug", "record_max_mb", &[N(500.0)]),
+        ("debug", "record_seconds_after", &[N(30.0)]),
+        ("debug", "record_raw_dir", &[S("")]),
+        ("debug", "record_raw_max_mb", &[N(2500.0), N(4000.0)]),
+    ]
+};
+
+fn matches_old(v: &Value, old: Old) -> bool {
+    match (v, old) {
+        (Value::Integer(n), Old::N(x)) => *n as f64 == x,
+        (Value::Float(f), Old::N(x)) => *f == x,
+        (Value::Boolean(b), Old::B(x)) => *b == x,
+        (Value::String(s), Old::S(x)) => s == x,
+        _ => false,
+    }
+}
+
+/// The keys of `root` that hold a value the old template wrote, as `(section, key)`.
+fn old_template_defaults_in(root: &Table) -> Vec<(&'static str, &'static str)> {
+    OLD_TEMPLATE_DEFAULTS
+        .iter()
+        .filter(|(section, key, olds)| {
+            root.get(section).and_then(Value::as_table).and_then(|t| t.get(key)).is_some_and(|v| olds.iter().any(|o| matches_old(v, *o)))
+        })
+        .map(|(s, k, _)| (*s, *k))
+        .collect()
+}
+
+/// TOML-ish text of a value for the log.
+fn show_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => format!("\"{s}\""),
+        Value::Integer(n) => n.to_string(),
+        Value::Float(x) => format!("{x:?}"),
+        Value::Boolean(b) => b.to_string(),
+        other => other.type_str().to_string(),
+    }
+}
+
+/// The one log line about keys whose old-template values were dropped.
+fn unpinned_note(root: &Table, unpinned: &[(&'static str, &'static str)]) -> String {
+    let defaults: Table = uncommented(&default_config_text()).parse().unwrap_or_default();
+    let get = |t: &Table, s: &str, k: &str| t.get(s).and_then(Value::as_table).and_then(|t| t.get(k)).cloned();
+    let mut changed = Vec::new();
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for &(section, key) in unpinned {
+        match groups.last_mut() {
+            Some((s, keys)) if *s == section => keys.push(key),
+            _ => groups.push((section, vec![key])),
+        }
+        if let (Some(old), Some(new)) = (get(root, section, key), get(&defaults, section, key))
+            && !same_value(&new, &old)
+        {
+            changed.push(format!("{section}.{key} {} -> {}", show_value(&old), show_value(&new)));
+        }
+    }
+    let listed: Vec<String> = groups.iter().map(|(s, keys)| format!("[{s}] {}", keys.join(", "))).collect();
+    format!(
+        "config: {} setting{} in config.toml still {} the value an older version wrote there, so {} the app's built-in default{}{}. {}: {}. Settings you changed are kept. To stop this note, delete config.toml (the new one lists these settings commented out) and set your changes again.",
+        unpinned.len(),
+        if unpinned.len() == 1 { "" } else { "s" },
+        if unpinned.len() == 1 { "holds" } else { "hold" },
+        if unpinned.len() == 1 { "it now follows" } else { "they now follow" },
+        if unpinned.len() == 1 { "" } else { "s" },
+        if unpinned.len() == 1 { "It is" } else { "They are" },
+        if changed.is_empty() { String::new() } else { format!(", which changed since: {}", changed.join(", ")) },
+        listed.join("; ")
+    )
+}
+
+/// Two parsed values are the same number, boolean or string.
+fn same_value(a: &Value, b: &Value) -> bool {
+    let num = |v: &Value| match v {
+        Value::Integer(n) => Some(*n as f64),
+        Value::Float(x) => Some(*x),
+        _ => None,
+    };
+    match (num(a), num(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// `text` with every commented-out setting (`# key = value`) made active.
+fn uncommented(text: &str) -> String {
+    text.lines()
+        .map(|l| match l.strip_prefix("# ") {
+            Some(rest) if is_setting_line(rest) => rest,
+            _ => l,
+        })
+        .fold(String::with_capacity(text.len()), |mut s, l| {
+            s.push_str(l);
+            s.push('\n');
+            s
+        })
+}
+
+/// `key = ...` with a lower-case key.
+fn is_setting_line(l: &str) -> bool {
+    l.split_once(" = ").is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+}
+
+fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], warnings: &mut Vec<String>, notes: &mut Vec<String>) -> Config {
     let d = Config::default();
     for (key, value) in root {
         if !SECTIONS.contains(&key.as_str()) {
@@ -427,8 +635,9 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<S
             warnings.push(format!("`{key}` must be a section ([{key}]), found {}; using defaults", value.type_str()));
         }
     }
+    let unpinned_in = |section: &str| -> Vec<&'static str> { unpinned.iter().filter(|(s, _)| *s == section).map(|(_, k)| *k).collect() };
 
-    let mut s = Section::new(root, "overlay", warnings);
+    let mut s = Section::new(root, "overlay", warnings, unpinned_in("overlay"));
     let overlay = OverlayConfig {
         monitor: s.parse("monitor", d.overlay.monitor, parse_monitor),
         opacity: s.f32("opacity", d.overlay.opacity, 0.0, 1.0),
@@ -455,7 +664,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<S
     };
     s.finish();
 
-    let mut s = Section::new(root, "heatmap", warnings);
+    let mut s = Section::new(root, "heatmap", warnings, unpinned_in("heatmap"));
     let mut heatmap = HeatmapConfig {
         decay_seconds: s.f32("decay_seconds", d.heatmap.decay_seconds, 0.1, 60.0),
         min_sigma: s.f32("min_sigma", d.heatmap.min_sigma, 0.005, 0.3),
@@ -475,7 +684,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<S
     }
     s.finish();
 
-    let mut s = Section::new(root, "calibration", warnings);
+    let mut s = Section::new(root, "calibration", warnings, unpinned_in("calibration"));
     let calibration = CalibrationConfig {
         points: s.parse("points", d.calibration.points, |v| match v.as_integer() {
             Some(n @ (5 | 9 | 13)) => Ok(n as u32),
@@ -493,7 +702,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<S
     };
     s.finish();
 
-    let mut s = Section::new(root, "hotkeys", warnings);
+    let mut s = Section::new(root, "hotkeys", warnings, unpinned_in("hotkeys"));
     let hotkeys = HotkeysConfig {
         calibrate: s.hotkey("calibrate", d.hotkeys.calibrate),
         toggle_heatmap: s.hotkey("toggle_heatmap", d.hotkeys.toggle_heatmap),
@@ -518,7 +727,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<S
     }
     s.finish();
 
-    let mut s = Section::new(root, "camera", warnings);
+    let mut s = Section::new(root, "camera", warnings, unpinned_in("camera"));
     let camera = CameraConfig {
         device: s.parse("device", d.camera.device.clone(), |v| match v {
             Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
@@ -536,9 +745,27 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<S
     }
     s.finish();
 
-    let mut s = Section::new(root, "tracking", warnings);
+    let mut s = Section::new(root, "tracking", warnings, unpinned_in("tracking"));
     let t = &d.tracking;
     let mut tracking = TrackingConfig {
+        engine: s.parse("engine", t.engine, |v| match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("auto") => Ok(EngineSetting::Auto),
+            Some("landmarks" | "landmark") => Ok(EngineSetting::Landmarks),
+            Some("classical") => Ok(EngineSetting::Classical),
+            _ => Err("expected \"auto\", \"landmarks\" or \"classical\"".to_string()),
+        }),
+        landmark_model: s.parse("landmark_model", t.landmark_model.clone(), |v| match v {
+            Value::String(p) if p.trim().is_empty() => Ok(None),
+            Value::String(p) => {
+                let path = PathBuf::from(p.trim());
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")) {
+                    Ok(Some(path))
+                } else {
+                    Err(format!("\"{}\" is not an .onnx model file", p.trim()))
+                }
+            }
+            other => Err(format!("expected the path of the .onnx model (\"\" = the default location), found {}", other.type_str())),
+        }),
         smoothing: s.f32("smoothing", t.smoothing, 0.0, 0.99),
         face_detect_hz: s.f32("face_detect_hz", t.face_detect_hz, 0.5, 30.0),
         min_confidence: s.f32("min_confidence", t.min_confidence, 0.0, 1.0),
@@ -570,7 +797,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<S
     }
     s.finish();
 
-    let mut s = Section::new(root, "simulate", warnings);
+    let mut s = Section::new(root, "simulate", warnings, unpinned_in("simulate"));
     let simulate = SimulateConfig {
         noise: s.f32("noise", d.simulate.noise, 0.0, 0.5),
         sigma: s.f32("sigma", d.simulate.sigma, 0.001, 0.5),
@@ -579,7 +806,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<S
     };
     s.finish();
 
-    let mut s = Section::new(root, "debug", warnings);
+    let mut s = Section::new(root, "debug", warnings, unpinned_in("debug"));
     let folder = |v: &Value| match v {
         Value::String(p) if p.trim().is_empty() => Ok(None),
         Value::String(p) => Ok(Some(PathBuf::from(p.trim()))),
@@ -618,12 +845,14 @@ struct Section<'a> {
     table: Option<&'a Table>,
     seen: BTreeSet<&'static str>,
     warnings: &'a mut Vec<String>,
+    /// Keys read as absent: an old template's copies of old defaults.
+    unpinned: Vec<&'static str>,
 }
 
 impl<'a> Section<'a> {
-    fn new(root: &'a Table, name: &'static str, warnings: &'a mut Vec<String>) -> Self {
+    fn new(root: &'a Table, name: &'static str, warnings: &'a mut Vec<String>, unpinned: Vec<&'static str>) -> Self {
         let table = root.get(name).and_then(Value::as_table);
-        Self { name, table, seen: BTreeSet::new(), warnings }
+        Self { name, table, seen: BTreeSet::new(), warnings, unpinned }
     }
 
     fn warn(&mut self, msg: String) {
@@ -632,6 +861,9 @@ impl<'a> Section<'a> {
 
     fn get(&mut self, key: &'static str) -> Option<&'a Value> {
         self.seen.insert(key);
+        if self.unpinned.contains(&key) {
+            return None;
+        }
         self.table.and_then(|t| t.get(key))
     }
 
@@ -737,7 +969,10 @@ fn fmt_f32(x: f32) -> String {
     format!("{x:?}")
 }
 
-/// The documented default config file. Every key is present with its default value.
+/// The documented default config file. Every key is present: the ones a user is expected to
+/// set (monitor, opacity, colormap, hotkeys, camera, tracking engine) with their value, every
+/// tuning key commented out with its current default (`# key = value`), so that defaults keep
+/// coming from the code when they improve.
 pub fn default_config_text() -> String {
     let d = Config::default();
     let mut s = String::new();
@@ -752,9 +987,12 @@ pub fn default_config_text() -> String {
     let colormaps: Vec<_> = ColormapKind::ALL.iter().map(|k| k.name()).collect();
     let _ = write!(
         s,
-        r#"# gaze-overlay configuration.
+        r#"{marker}
 # Edit and restart the app to apply. Delete this file to get the defaults back.
 # Invalid values fall back to their defaults (see gaze-overlay.log next to this file).
+#
+# Settings that start with # are not set: the app uses its built-in default (the value
+# shown), which an update may improve. To change one, delete the # and the space after it.
 
 [overlay]
 # Which monitor to cover: "primary" or an index from `gaze-overlay --list-monitors`.
@@ -764,63 +1002,63 @@ opacity = {opacity}
 # Heatmap colours: {colormaps}.
 colormap = "{colormap}"
 # Draw a small ring where you are looking right now.
-show_gaze_ring = {ring}
+# show_gaze_ring = {ring}
 # GPU choice: "auto" (the GPU driving the monitor), "low-power" or "high-performance".
-power_preference = "{power}"
+# power_preference = "{power}"
 # Frame-rate cap while the overlay is animating (10 - 240). It renders nothing when idle.
-max_fps = {max_fps}
+# max_fps = {max_fps}
 # Hide the window completely while there is nothing to draw.
-hide_when_idle = {hide}
+# hide_when_idle = {hide}
 # DIAGNOSTIC ONLY. true = mouse clicks pass through the overlay to the game. Set false only to
 # check whether click-through is what hides the overlay on your system; while false the
 # overlay swallows every click on its monitor.
-click_through = {click_through}
+# click_through = {click_through}
 # Camera preview (Ctrl+Alt+P by default) height as a fraction of the monitor height
 # (0.1 - 0.6). It sits in the bottom-right corner, above the taskbar.
-preview_height = {preview_height}
+# preview_height = {preview_height}
 
 [heatmap]
 # Seconds for the heat to fade to ~37% (exponential time constant).
-decay_seconds = {decay}
+# decay_seconds = {decay}
 # Smallest blob size (standard deviation) as a fraction of screen height. Keeps a very
 # confident estimate from turning into a pinpoint.
-min_sigma = {min_sigma}
+# min_sigma = {min_sigma}
 # Largest blob size, fraction of screen height.
-max_sigma = {max_sigma}
+# max_sigma = {max_sigma}
 # Heat added by a steady, confident gaze (its long-run peak). Colours are scaled to it, so
 # this mostly decides how soon heat crosses `threshold` and becomes visible.
-intensity = {intensity}
+# intensity = {intensity}
 # Heat below this is fully transparent...
-threshold = {threshold}
+# threshold = {threshold}
 # ...and it fades in over this much additional heat.
-softness = {softness}
+# softness = {softness}
 # The heat buffer is 1/N of the screen resolution per axis (2 - 16).
-resolution_divisor = {divisor}
+# resolution_divisor = {divisor}
 # Seconds of steady looking that reach the warm upper part of the colormap (3/4 of the way
 # up). Shorter glances stay in the cool colours; longer stares get hotter but never turn into
 # a flat white blob. Lower = hotter heatmap.
-fixation_seconds = {fixation}
+# fixation_seconds = {fixation}
 
 [calibration]
 # Number of targets: 5, 9 or 13.
-points = {points}
+# points = {points}
 # Distance of the outer targets from the screen edge, fraction of the screen.
-margin = {margin}
+# margin = {margin}
 # Seconds of instructions before the first target.
-intro_seconds = {intro}
+# intro_seconds = {intro}
 # Seconds for the target to move and your eyes to settle (no samples taken).
-travel_seconds = {travel}
+# travel_seconds = {travel}
 # Seconds of looking at each target while samples are collected.
-collect_seconds = {collect}
+# collect_seconds = {collect}
 # Seconds the result card stays up.
-result_seconds = {result}
+# result_seconds = {result}
 # Give up waiting for the calibration result after this many seconds.
-compute_timeout_seconds = {timeout}
+# compute_timeout_seconds = {timeout}
 # Darkness of the backdrop during calibration, 0.0 - 1.0.
-backdrop_alpha = {backdrop}
+# backdrop_alpha = {backdrop}
 # The first (centre) dot waits up to this many seconds for your eyes to be found before the
 # run gives up (1 - 120).
-reference_timeout_seconds = {ref_timeout}
+# reference_timeout_seconds = {ref_timeout}
 
 [hotkeys]
 # Global hotkeys: modifiers (Ctrl, Alt, Shift, Win) plus one key, e.g. "Ctrl+Shift+F9".
@@ -837,90 +1075,103 @@ device = "{device}"
 # that runs at 30 fps (24 if none does), uncompressed (NV12, YUY2) before MJPG. The log and
 # the camera preview show what was chosen and the frame rate actually delivered.
 
-# Tuning for the eye tracker. The defaults have only been tested on synthetic faces, so the
-# first real session may need adjusting here. Record a session ([debug] below) before guessing.
 [tracking]
+# Which eye tracker to use: "auto" (the face-landmark model when it is found and loads,
+# otherwise the classical tracker), "landmarks" or "classical". The log and the camera preview
+# say which one runs.
+engine = "{engine}"
+# The face-landmark model file. "" = {default_model} in the app's folder (or in the current
+# folder). A relative path is looked up the same way.
+# landmark_model = "{landmark_model}"
+#
+# Tuning. The settings from here on are for the classical tracker, except smoothing,
+# face_detect_hz, min_confidence, covariance_scale and lower_priority, which apply to both.
+# Record a session ([debug] below) before changing them.
 # Smoothing of the gaze point: 0.0 = jittery but fast, 0.99 = very smooth but laggy.
-smoothing = {smoothing}
+# smoothing = {smoothing}
 # Windows face detections per second while tracking (it also runs at once when tracking is
 # lost). Higher = faster recovery, more CPU.
-face_detect_hz = {face_hz}
+# face_detect_hz = {face_hz}
 # Estimates less confident than this (0.0 - 1.0) are not drawn. Raise it if stray blobs
 # appear when you look away or blink.
-min_confidence = {min_conf}
+# min_confidence = {min_conf}
 # Multiplies the uncertainty of every estimate: 4.0 = blobs twice as wide, 0.25 = half.
-covariance_scale = {cov_scale}
+# covariance_scale = {cov_scale}
 # Run tracking below normal thread priority so the game always gets the CPU first.
-lower_priority = {lower_prio}
+# lower_priority = {lower_prio}
 # Head anchor (skin between the eyes) match quality, 0 - 1: below anchor_lost_ncc tracking is
 # lost; at anchor_good_ncc it is fully trusted. The match already allows for light that is
 # brighter on one side of the face; lower both a little only if tracking keeps dropping and
 # the preview's "anchor" number stays low.
-anchor_lost_ncc = {lost_ncc}
-anchor_good_ncc = {good_ncc}
+# anchor_lost_ncc = {lost_ncc}
+# anchor_good_ncc = {good_ncc}
 # Minimum iris-detection quality (0 - 1) for an eye to be used. Lower it if eyes are rarely
 # found (small face in the image, glasses); raise it if the gaze point is very noisy.
-min_eye_quality = {eye_q}
+# min_eye_quality = {eye_q}
 # An eye counts as closed below this fraction of its normal openness.
-blink_ratio = {blink}
+# blink_ratio = {blink}
 # Camera frames averaged at the first calibration dot to learn your head's reference.
-reference_frames = {ref_frames}
+# reference_frames = {ref_frames}
 # Seconds the gaze point is held through a blink or a lost frame.
-max_coast_seconds = {coast}
+# max_coast_seconds = {coast}
 # Where the eyes sit inside the box Windows' face detector draws, used to find them: eye line
 # as a fraction of the box height from the top, and each eye's distance from the box centre as
 # a fraction of the box width. Check with the camera preview (Ctrl+Alt+P by default).
-face_box_eye_y = {eye_y}
-face_box_eye_dx = {eye_dx}
+# face_box_eye_y = {eye_y}
+# face_box_eye_dx = {eye_dx}
 # Calibration: samples below this tracking confidence are discarded...
-calibration_min_confidence = {cal_conf}
+# calibration_min_confidence = {cal_conf}
 # ...a calibration worse than this mean error (fraction of the screen) is rejected...
-calibration_max_error = {cal_err_max}
+# calibration_max_error = {cal_err_max}
 # ...and at least this many dots must give usable data.
-calibration_min_points = {cal_points}
+# calibration_min_points = {cal_points}
 # Head-rotation correction, measured from the nose. It is strong (a small nose movement moves
 # the gaze a lot), so camera noise on the nose shows up as gaze jitter. If the gaze point
 # jitters or swims when you move your head, lower parallax_gain (1.0 = full correction,
 # 0.0 = none; 0.0 - 2.0).
-parallax_gain = {px_gain}
+# parallax_gain = {px_gain}
 # Largest shift the head-rotation correction may apply, fraction of the screen per axis
 # (0.0 - 2.0). Turning towards a screen corner legitimately needs about 0.5.
-max_parallax_shift = {px_shift}
-# false = ignore head rotation entirely: calibrations are fitted without it and the correction
-# of a saved one is switched off. Calibrate again after changing this.
-use_parallax = {use_px}
+# max_parallax_shift = {px_shift}
+# Set to false to ignore head rotation entirely: calibrations are fitted without it and the
+# correction of a saved one is switched off. Calibrate again after changing this.
+# use_parallax = {use_px}
 
 [simulate]
 # Settings for `gaze-overlay --simulate` (gaze follows the mouse cursor).
 # Position noise (standard deviation), fraction of screen height.
-noise = {noise}
+# noise = {noise}
 # Reported uncertainty (standard deviation), fraction of screen height.
-sigma = {sigma}
+# sigma = {sigma}
 # Gaze estimates per second.
-rate_hz = {rate}
+# rate_hz = {rate}
 # Mean error the fake calibration reports, in normalized screen units.
-calibration_error = {cal_err}
+# calibration_error = {cal_err}
 
 [debug]
 # Record each calibration and the following record_seconds_after seconds for offline
 # diagnosis: a CSV of per-frame tracking data plus every Nth camera frame as a PGM image.
 # "" = off. Use single quotes for Windows paths, e.g. record_dir = 'C:\gaze-recordings'.
 # `gaze-overlay --record <DIR>` does the same for one run.
-record_dir = "{record_dir}"
-record_frame_every = {rec_every}
+# record_dir = "{record_dir}"
+# record_frame_every = {rec_every}
 # Stop writing once the folder holds this many megabytes (images stop first).
-record_max_mb = {rec_mb}
-record_seconds_after = {rec_after}
+# record_max_mb = {rec_mb}
+# record_seconds_after = {rec_after}
 # Raw recording for offline work on the tracker: during each calibration run EVERY camera frame
 # is saved (gray image plus its two colour planes, as PGM) with a CSV row saying which dot was
 # showing. About 3.1 MB per 1080p frame (93 MB/s at 30 fps): some 2.8 GB for a 30 s run. Runs
 # never stop early in this mode. Takes precedence over record_dir. `gaze-overlay --record-raw
 # <DIR>` does the same for one run. "" = off.
-record_raw_dir = "{raw_dir}"
+# record_raw_dir = "{raw_dir}"
 # Stop a raw recording once it holds this many megabytes (per run). A disk slower than about
 # 100 MB/s drops frames (counted in the CSV and the metadata) rather than slowing tracking.
-record_raw_max_mb = {raw_mb}
+# record_raw_max_mb = {raw_mb}
 "#,
+        marker = TEMPLATE_MARKER,
+        engine = t.engine.name(),
+        default_model = crate::engine::DEFAULT_LANDMARK_MODEL.replace('/', "\\"),
+        landmark_model = t.landmark_model.as_ref().map(|p| p.display().to_string()).unwrap_or_default().replace('\\', "\\\\"),
         opacity = fmt_f32(o.opacity),
         colormaps = colormaps.join(", "),
         colormap = o.colormap.name(),
@@ -999,22 +1250,167 @@ mod tests {
 
     #[test]
     fn default_text_mentions_every_key() {
-        // Every key the parser knows appears in the default text: parse it, then check that
-        // the root and each section have exactly the expected number of keys.
-        let table: Table = default_config_text().parse().unwrap();
+        // Every key the parser knows appears in the default text (most commented out): parse it
+        // with them made active, then check that the root and each section have exactly the
+        // expected number of keys.
+        let text = uncommented(&default_config_text());
+        let table: Table = text.parse().unwrap();
         let expected = [
             ("overlay", 9),
             ("heatmap", 8),
             ("calibration", 9),
             ("hotkeys", 4),
             ("camera", 1),
-            ("tracking", 19),
+            ("tracking", 21),
             ("simulate", 4),
             ("debug", 6),
         ];
         assert_eq!(table.len(), expected.len());
         for (section, n) in expected {
             assert_eq!(table.get(section).and_then(Value::as_table).unwrap().len(), n, "[{section}]");
+        }
+        // Uncommented, it still means the defaults, with no warning.
+        let (cfg, w) = parse_config(&text).unwrap();
+        assert!(w.is_empty(), "{w:#?}");
+        assert_eq!(cfg, Config::default());
+    }
+
+    /// The generated file sets only what a user is expected to choose; every tuning key is
+    /// commented out so that its default keeps coming from the code.
+    #[test]
+    fn generated_file_pins_only_user_settings() {
+        let text = default_config_text();
+        assert!(text.starts_with(TEMPLATE_MARKER));
+        let table: Table = text.parse().unwrap();
+        let mut active: Vec<String> = table
+            .iter()
+            .flat_map(|(s, v)| v.as_table().unwrap().keys().map(move |k| format!("{s}.{k}")).collect::<Vec<_>>())
+            .collect();
+        active.sort();
+        let mut expected = vec![
+            "overlay.monitor",
+            "overlay.opacity",
+            "overlay.colormap",
+            "hotkeys.calibrate",
+            "hotkeys.toggle_heatmap",
+            "hotkeys.toggle_preview",
+            "hotkeys.quit",
+            "camera.device",
+            "tracking.engine",
+        ];
+        expected.sort();
+        assert_eq!(active, expected);
+        assert!(text.contains("\n# face_box_eye_y = 0.425\n"), "tuning keys show their default");
+        assert!(text.contains("\n# landmark_model = \"\"\n") && text.contains("\nengine = \"auto\"\n"));
+    }
+
+    /// The table of values the old template pinned covers exactly the keys the new template
+    /// comments out, and holds each one's current default too (the last old template wrote it).
+    #[test]
+    fn old_template_table_matches_the_template() {
+        let new: Table = uncommented(&default_config_text()).parse().unwrap();
+        let active: Table = default_config_text().parse().unwrap();
+        let mut commented = Vec::new();
+        for (section, keys) in &new {
+            for (key, value) in keys.as_table().unwrap() {
+                let is_active = active.get(section).and_then(Value::as_table).is_some_and(|t| t.get(key).is_some());
+                if !is_active && key != "landmark_model" {
+                    commented.push((section.clone(), key.clone(), value.clone()));
+                }
+            }
+        }
+        assert_eq!(commented.len(), OLD_TEMPLATE_DEFAULTS.len());
+        for (section, key, value) in &commented {
+            let entry = OLD_TEMPLATE_DEFAULTS.iter().find(|(s, k, _)| s == section && k == key);
+            let (_, _, olds) = entry.unwrap_or_else(|| panic!("{section}.{key} missing from OLD_TEMPLATE_DEFAULTS"));
+            assert!(olds.iter().any(|o| matches_old(value, *o)), "{section}.{key}: current default {value:?} not in {olds:?}");
+        }
+    }
+
+    /// A config.toml written by the old template (every key active, no marker) follows the
+    /// current defaults wherever it still holds a value that template wrote; changed values are
+    /// kept, and one note says what happened.
+    #[test]
+    fn old_template_defaults_are_not_pinned() {
+        // The old template: everything active, no marker, no engine keys, and the defaults of
+        // its day.
+        let mut old = String::new();
+        for line in uncommented(&default_config_text()).lines() {
+            if line.starts_with(TEMPLATE_MARKER) || line.starts_with("engine =") || line.starts_with("landmark_model =") {
+                continue;
+            }
+            let line = match line {
+                "face_box_eye_y = 0.425" => "face_box_eye_y = 0.36",
+                "face_box_eye_dx = 0.215" => "face_box_eye_dx = 0.25",
+                "intro_seconds = 4.0" => "intro_seconds = 2.5",
+                "record_raw_max_mb = 4000" => "record_raw_max_mb = 2500",
+                "smoothing = 0.5" => "smoothing = 0.7", // the user's own choice
+                l => l,
+            };
+            old.push_str(line);
+            old.push('\n');
+        }
+        for line in ["face_box_eye_y = 0.36\n", "intro_seconds = 2.5\n", "smoothing = 0.7\n", "record_raw_max_mb = 2500\n"] {
+            assert!(old.contains(line), "{line} not in {old}");
+        }
+        let (cfg, w, notes) = parse_config_with_notes(&old).unwrap();
+        assert!(w.is_empty(), "{w:#?}");
+        let mut expected = Config::default();
+        expected.tracking.smoothing = 0.7;
+        assert_eq!(cfg, expected, "old defaults follow the code; the user's change stays");
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        let n = &notes[0];
+        for part in [
+            "tracking.face_box_eye_y 0.36 -> 0.425",
+            "tracking.face_box_eye_dx 0.25 -> 0.215",
+            "calibration.intro_seconds 2.5 -> 4.0",
+            "debug.record_raw_max_mb 2500 -> 4000",
+            "[heatmap] decay_seconds",
+            "[tracking] face_detect_hz",
+        ] {
+            assert!(n.contains(part), "{part}: {n}");
+        }
+        assert!(n.starts_with(&format!("config: {} settings", OLD_TEMPLATE_DEFAULTS.len() - 1)), "{n}");
+        assert!(!n.contains("smoothing"), "the user's value is kept, not listed: {n}");
+        assert!(!n.contains("opacity") && !n.contains("monitor") && !n.contains("calibrate"), "user settings are never touched: {n}");
+        assert_eq!(n.lines().count(), 1);
+
+        // A file from the new template means what it says, even an old default...
+        let current = format!("{TEMPLATE_MARKER}\n[tracking]\nface_box_eye_y = 0.36\n[calibration]\nintro_seconds = 2.5\n");
+        let (cfg, w, notes) = parse_config_with_notes(&current).unwrap();
+        assert!(w.is_empty() && notes.is_empty(), "{w:#?} {notes:#?}");
+        assert_eq!((cfg.tracking.face_box_eye_y, cfg.calibration.intro_seconds), (0.36, 2.5));
+        // ...and a key whose old default is unchanged reads the same either way.
+        let (cfg, _, notes) = parse_config_with_notes("[heatmap]\ndecay_seconds = 2.5\nmin_sigma = 0.05\n").unwrap();
+        assert_eq!((cfg.heatmap.decay_seconds, cfg.heatmap.min_sigma), (2.5, 0.05));
+        assert!(notes[0].contains("1 setting in") && notes[0].contains("[heatmap] decay_seconds") && !notes[0].contains("changed since"), "{notes:#?}");
+        // An integer written for a float default is the same value.
+        let (_, _, notes) = parse_config_with_notes("[heatmap]\nintensity = 1\n").unwrap();
+        assert!(notes[0].contains("[heatmap] intensity"), "{notes:#?}");
+    }
+
+    #[test]
+    fn engine_and_model_settings() {
+        let d = Config::default();
+        assert_eq!((d.tracking.engine, d.tracking.landmark_model.as_deref()), (EngineSetting::Auto, None));
+        let (cfg, w) = parse_config("[tracking]\nengine = \"Classical\"\nlanding = 1\nlandmark_model = 'D:\\models\\mesh.onnx'").unwrap();
+        assert_eq!(cfg.tracking.engine, EngineSetting::Classical);
+        assert_eq!(cfg.tracking.landmark_model, Some(PathBuf::from("D:\\models\\mesh.onnx")));
+        assert_eq!(w, ["unknown key `tracking.landing` ignored"]);
+        let (cfg, w) = parse_config("[tracking]\nengine = \"landmarks\"\nlandmark_model = \"\"").unwrap();
+        assert!(w.is_empty());
+        assert_eq!((cfg.tracking.engine, cfg.tracking.landmark_model), (EngineSetting::Landmarks, None));
+        let (cfg, w) = parse_config("[tracking]\nengine = \"neural\"\nlandmark_model = \"model.bin\"").unwrap();
+        assert_eq!((cfg.tracking.engine, cfg.tracking.landmark_model), (EngineSetting::Auto, None));
+        assert_eq!(w.len(), 2, "{w:#?}");
+        assert!(w[0].starts_with("tracking.engine: expected \"auto\""), "{w:#?}");
+        assert!(w[1].starts_with("tracking.landmark_model: \"model.bin\" is not an .onnx"), "{w:#?}");
+        let (_, w) = parse_config("[tracking]\nengine = 2\nlandmark_model = 2").unwrap();
+        assert_eq!(w.len(), 2, "{w:#?}");
+        for e in [EngineSetting::Auto, EngineSetting::Landmarks, EngineSetting::Classical] {
+            let (cfg, w) = parse_config(&format!("[tracking]\nengine = \"{}\"", e.name())).unwrap();
+            assert!(w.is_empty());
+            assert_eq!(cfg.tracking.engine, e);
         }
     }
 
@@ -1181,7 +1577,8 @@ mod tests {
         // A Windows path written into the generated text must survive TOML escaping.
         let mut d = Config::default();
         d.debug.record_dir = Some(PathBuf::from("C:\\Users\\me\\rec"));
-        let text = default_config_text().replace("record_dir = \"\"", "record_dir = \"C:\\\\Users\\\\me\\\\rec\"");
+        let text = default_config_text().replace("\n# record_dir = \"\"", "\nrecord_dir = \"C:\\\\Users\\\\me\\\\rec\"");
+        assert!(text.contains("\nrecord_dir = \"C:"), "the key is in the template");
         let (cfg, w) = parse_config(&text).unwrap();
         assert!(w.is_empty(), "{w:#?}");
         assert_eq!(cfg.debug.record_dir, d.debug.record_dir);

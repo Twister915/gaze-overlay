@@ -415,6 +415,7 @@ impl GazeBackend for SimulatedBackend {
             preview: s.out.preview.take(),
             calibration_result: s.out.result.take(),
             reference_ready: s.core.reference_ready(),
+            notice: None,
         }
     }
 

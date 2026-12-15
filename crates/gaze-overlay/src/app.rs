@@ -808,6 +808,10 @@ impl App {
             self.update_tooltip();
             self.dirty = true;
         }
+        if let Some(text) = u.notice {
+            self.banners.push(text, BannerKind::Warning, now, BANNER_WARN, Some("engine"));
+            self.dirty = true;
+        }
         self.check_pending_calibration(now);
         if u.reference_ready
             && let Some(flow) = &mut self.calibration

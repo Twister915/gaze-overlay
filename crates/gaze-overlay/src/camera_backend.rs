@@ -25,7 +25,8 @@ use gaze_types::{FaceBox, GazeEstimate};
 use crate::backend::{
     BackendStatus, BackendUpdate, CalibrationStage, CalibrationSummary, GazeBackend, PreviewFrame, ShellClock, TargetMonitor, UiWaker,
 };
-use crate::config::{CameraConfig, Config};
+use crate::config::{CameraConfig, Config, EngineSetting};
+use crate::engine;
 use crate::frame_rate::{self, FrameRateMonitor};
 use crate::messages::{self, RETRY_FAST, camera_error_status};
 use crate::pipeline::{Fitted, Pipeline, PipelineConfig};
@@ -111,6 +112,10 @@ pub struct CameraSettings {
     pub raw: Option<RawConfig>,
     /// Status debounce times.
     pub debounce: DebounceTimes,
+    /// `[tracking] engine`.
+    pub engine: EngineSetting,
+    /// `[tracking] landmark_model` (`None` = the default location).
+    pub landmark_model: Option<PathBuf>,
 }
 
 impl CameraSettings {
@@ -142,6 +147,8 @@ impl CameraSettings {
             recorder,
             raw,
             debounce: DebounceTimes::default(),
+            engine: cfg.tracking.engine,
+            landmark_model: cfg.tracking.landmark_model.clone(),
         }
     }
 }
@@ -173,11 +180,13 @@ struct Outbox {
     result: Option<(u64, Result<CalibrationSummary, String>)>,
     /// Run and request number of the latest head reference captured.
     reference: Option<(u64, u64)>,
+    /// A one-time message for the user (the tracker fallback).
+    notice: Option<String>,
 }
 
 impl Outbox {
     fn new() -> Self {
-        Self { estimates: VecDeque::new(), status: BackendStatus::Starting, preview: None, result: None, reference: None }
+        Self { estimates: VecDeque::new(), status: BackendStatus::Starting, preview: None, result: None, reference: None, notice: None }
     }
 }
 
@@ -296,6 +305,7 @@ impl GazeBackend for CameraBackend {
             preview: o.preview.take(),
             calibration_result: result,
             reference_ready,
+            notice: o.notice.take(),
         };
         drop(o);
         if let Some(g) = commit {
@@ -484,6 +494,7 @@ impl Worker {
         if self.settings.lower_priority {
             lower_thread_priority();
         }
+        self.choose_engine();
         self.load_saved();
         loop {
             let wait = if self.camera.is_some() {
@@ -514,6 +525,27 @@ impl Worker {
         if let Some(r) = &mut self.raw {
             // Part of the shell's shutdown budget; a writer still busy finishes on its own.
             r.finish("the app is closing", Duration::from_millis(500));
+        }
+    }
+
+    /// Applies `[tracking] engine` (loading a model happens here, on the worker thread, while
+    /// the status still says "starting"). Before [`Self::load_saved`]: the saved calibration
+    /// must be read by the engine that will use it.
+    fn choose_engine(&mut self) {
+        let model = self.settings.landmark_model.clone();
+        let choice = engine::choose_engine(self.settings.engine, &self.settings.pipeline, engine::landmark_loader(), || {
+            engine::find_model_here(model.as_deref())
+        });
+        if choice.warn {
+            tracing::warn!("{}", choice.log);
+        } else {
+            tracing::info!("{}", choice.log);
+        }
+        self.pipeline = Pipeline::with_engine(self.settings.pipeline.clone(), choice.engine, self.monitor);
+        self.pipeline.set_engine_label(choice.label);
+        if let Some(text) = choice.banner {
+            lock(&self.outbox).notice = Some(text);
+            self.waker.wake();
         }
     }
 
@@ -604,7 +636,8 @@ impl Worker {
                     ));
                 }
                 if let Some(r) = &mut self.raw {
-                    let header = raw_header(&self.camera_desc, self.frame_size, self.monitor, self.settings.request.capture_chroma);
+                    let chroma = self.settings.request.capture_chroma || self.pipeline.wants_color();
+                    let header = raw_header(&self.camera_desc, self.frame_size, self.monitor, chroma);
                     r.start(&header);
                 }
             }
@@ -684,7 +717,9 @@ impl Worker {
     }
 
     fn open_camera(&mut self) {
-        let req = self.settings.request.clone();
+        let mut req = self.settings.request.clone();
+        // Colour for tracking only when the switch is on and the engine takes it.
+        req.capture_chroma |= self.pipeline.wants_color();
         match Camera::open(&req) {
             Ok(cam) => {
                 let info = cam.info();
@@ -813,7 +848,7 @@ impl Worker {
         } else {
             None
         };
-        let mut ev = self.pipeline.process(&frame.image, face, t);
+        let mut ev = self.pipeline.process_frame(&frame.image, frame.chroma.as_ref(), face, t);
         ev.record.sequence = frame.sequence;
         if let Some(r) = &mut self.recorder {
             r.record(&ev.record, &frame.image);
@@ -1188,7 +1223,43 @@ mod tests {
         assert!(w.pipeline.is_calibrated(), "the previous calibration is back in use");
         assert_eq!(std::fs::read(&path).unwrap(), first, "the saved file is untouched");
         let (_, blob) = saved::decode(&first).unwrap();
-        assert_eq!(w.pipeline.installed_calibration().map(|c| c.to_bytes()), Some(blob.to_vec()));
+        assert_eq!(w.pipeline.installed_calibration_bytes(), Some(blob.to_vec()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The worker applies `[tracking] engine` before loading the saved calibration: the label
+    /// reaches the preview readout, and only a choice that could not be honoured leaves a notice
+    /// for the user.
+    #[test]
+    fn worker_applies_the_engine_setting() {
+        use crate::engine::EngineKind;
+        use crate::pipeline_tests::MONITOR;
+        let worker = |setting: EngineSetting| {
+            let mut cfg = Config::default();
+            cfg.tracking.engine = setting;
+            let mut settings = CameraSettings::from_config(&cfg);
+            assert_eq!(settings.engine, setting);
+            settings.landmark_model = Some(PathBuf::from("no-such-dir/none.onnx"));
+            let (_tx, rx) = mpsc::channel();
+            let outbox = Arc::new(Mutex::new(Outbox::new()));
+            let mut w = Worker::new(settings, rx, Arc::clone(&outbox), UiWaker::noop(), ShellClock::new(), MONITOR);
+            w.choose_engine();
+            let notice = lock(&outbox).notice.take();
+            (w, notice)
+        };
+        // Auto in a build without the landmark tracker: classical, quietly.
+        let (w, notice) = worker(EngineSetting::Auto);
+        assert_eq!((w.pipeline.engine_kind(), w.pipeline.engine_label(), notice), (EngineKind::Classical, "classical", None));
+        let (w, notice) = worker(EngineSetting::Classical);
+        assert_eq!((w.pipeline.engine_label(), notice), ("classical", None));
+        // Landmarks asked for but unavailable: the fallback, labelled, with a banner.
+        let (w, notice) = worker(EngineSetting::Landmarks);
+        assert_eq!((w.pipeline.engine_kind(), w.pipeline.engine_label()), (EngineKind::Classical, "classical (fallback)"));
+        assert!(notice.expect("a banner").starts_with("Using the classical eye tracker"));
+        // The notice reaches the shell once.
+        let mut b = CameraBackend::new(CameraSettings::from_config(&Config::default()));
+        lock(&b.outbox).notice = Some("x".into());
+        assert_eq!(b.poll().notice.as_deref(), Some("x"));
+        assert_eq!(b.poll().notice, None);
     }
 }

@@ -60,9 +60,11 @@ at low priority while something else is running, use
    - Press Esc or Ctrl+Alt+C at any time to cancel. Your previous calibration is kept.
 
 The calibration is saved to `%APPDATA%\gaze-overlay\calibration.bin` and loaded on the next
-start. It only applies to the same camera, camera resolution and monitor resolution. If
-any of those change, calibrate again. Also calibrate again after big changes in lighting,
-seating, or glasses.
+start. It only applies to the same eye tracker (see "Eye tracker" below), camera, camera
+resolution and monitor resolution. If any of those change, calibrate again: the app shows the
+usual "Not calibrated yet" banner and the log says why. Also calibrate again after big changes
+in lighting, seating, or glasses. Calibrations saved by earlier versions count as made by the
+classical tracker.
 
 A calibration made before the camera mode became automatic (at 1280x720) does not match the
 new 1080p frames. The app then shows the usual "Not calibrated yet" banner and logs why.
@@ -90,6 +92,25 @@ brings it back to 30.
 
 Older config files may still contain `[camera] width`, `height` and `fps`. They are ignored,
 with one line in the log, and you can delete them.
+
+### Eye tracker
+
+The app has room for two eye trackers, chosen with `[tracking] engine`:
+
+- **`"landmarks"`** follows a face-landmark model (MediaPipe Face Mesh through Windows ML)
+  and copes better when you turn your head toward the dots. It needs the model file, by default
+  `models\face_landmark_detector.winml.onnx` in the app's folder (or in the current folder);
+  `[tracking] landmark_model` points elsewhere. **This build does not include it yet.**
+- **`"classical"`** is the original tracker: a head anchor between the eyes, pupil fits and a
+  nose-based head-rotation correction. It needs no model file.
+- **`"auto"`** (the default) uses the landmark tracker when its model is found and loads, and
+  the classical one otherwise. In this build that is always the classical one, without a
+  banner.
+
+If `"landmarks"` is set but cannot run (not in the build, model missing, or model fails to
+load), the app uses the classical tracker, shows a short banner, and logs the reason. The log
+and the camera preview readout always name the tracker in use, for example
+`1920x1080 30 fps · classical · anchor 0.91 …`. Each tracker needs its own calibration.
 
 ## Showing it on Discord
 
@@ -119,7 +140,13 @@ with one line in the log, and you can delete them.
 ## Configuration
 
 Edit `%APPDATA%\gaze-overlay\config.toml` and restart the app. Every key is documented in
-the file. Invalid values fall back to the default with a warning. The most useful keys:
+the file. Invalid values fall back to the default with a warning.
+
+Only the settings you are expected to choose are set in a new file: the monitor, opacity,
+colormap, hotkeys, camera and eye tracker. Every other key is listed commented out with its
+current default, for example `# face_box_eye_y = 0.425`. A commented-out key follows the
+app's built-in default, which an update may improve. To change one, delete the `#` and the
+space after it. The most useful keys:
 
 - **`[overlay]`**
   - `monitor`: which screen to cover (see `--list-monitors`).
@@ -139,13 +166,15 @@ the file. Invalid values fall back to the default with a warning. The most usefu
   - `device`: `"default"`, an index from `--list-cameras`, or part of the camera's name.
   - The capture mode is not a setting. See "Camera mode" below.
 - **`[tracking]`**
+  - `engine`: `"auto"`, `"landmarks"` or `"classical"` (see "Eye tracker" above).
+  - `landmark_model`: path of the landmark model file; empty means the default location.
   - `smoothing`: how much the gaze point is smoothed.
   - `min_confidence`: hide low-confidence estimates.
   - `covariance_scale`: makes the blobs wider or narrower.
   - `face_detect_hz`: how often Windows face detection runs.
   - `parallax_gain`, `max_parallax_shift` and `use_parallax`: the head-rotation correction
     (see "Gaze jitters or swims when you move your head" below).
-  - Plus low-level tracker thresholds, explained in the file.
+  - Plus low-level thresholds of the classical tracker, explained in the file.
 - **`[calibration]`**
   - `reference_timeout_seconds`: how long the first dot waits for your eyes (default 10 s).
 - **`[debug]`**
@@ -157,9 +186,15 @@ the file. Invalid values fall back to the default with a warning. The most usefu
 The log is `%APPDATA%\gaze-overlay\gaze-overlay.log`. Set `GAZE_LOG=debug` for more detail.
 
 New keys added in an update take their defaults without any warning, so an existing
-`config.toml` keeps working. It does not show the new keys, though. A key already in the file
-keeps the value written there, even if the default changed. To get every new key
+`config.toml` keeps working. It does not show the new keys, though. To get every new key
 documented in the file, rename the old file and restart.
+
+Files written by earlier versions set every key, which used to freeze the defaults of that
+day. When the app loads such a file (it lacks the new file's first line), a tuning key that
+still holds exactly a value an earlier version wrote there is treated as unset and follows the
+current default. For example, `face_box_eye_y = 0.36` becomes 0.425. A value you changed is
+kept. The log lists the affected keys, and any default that changed, in one line at every
+start. Delete or rename the old file to stop it.
 
 ### Command line
 
@@ -211,7 +246,7 @@ Go to Settings > Privacy & security > Camera and allow **desktop apps** to use t
   still.
 - Open the preview (Ctrl+Alt+P) and check that the green face box and both yellow eye boxes
   sit on your face. If the eye boxes are off, adjust `face_box_eye_y` and `face_box_eye_dx`
-  in `[tracking]`.
+  in `[tracking]` (classical tracker; remove the `#` in front of them first).
 
 ### Gaze jitters or swims when you move your head
 

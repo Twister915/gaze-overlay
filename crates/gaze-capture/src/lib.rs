@@ -1,9 +1,11 @@
 //! Webcam capture and face detection using only Windows built-in APIs.
 //!
 //! * **Capture** — Media Foundation `IMFSourceReader` ([`Camera`]): picks a camera, negotiates
-//!   the best format for gaze tracking (≥ 1280x720 up to 1920x1080, ≥ 30 fps, decoding MJPG to
-//!   NV12 through the reader's video processing when needed) and delivers luminance-only
-//!   [`GrayImage`] frames ([`Frame`]) with monotonic timestamps. Frames are never mirrored.
+//!   the format per [`CapturePreference`] (by default the largest mode up to 1920x1080 that runs
+//!   at ≥ 30 fps, else the largest at ≥ 24 fps, else the fastest; at equal size and rate NV12
+//!   before YUY2 before MJPG, which the reader's video processing decodes to NV12) and delivers
+//!   luminance-only [`GrayImage`] frames ([`Frame`]) with monotonic timestamps. Frames are never
+//!   mirrored.
 //!   On request ([`CameraRequest::capture_chroma`]) frames also carry the half-resolution colour
 //!   planes ([`ChromaPlanes`]).
 //! * **Face detection** — `Windows.Media.FaceAnalysis.FaceDetector` ([`FaceFinder`]): returns a
