@@ -9,7 +9,7 @@
 //!   width and height (4:2:0), raw camera code values, same PGM format; absent when the camera
 //!   format has no chroma;
 //! * `frames.csv` — one row per frame saved (header names every column, see
-//!   [`RAW_CSV_COLUMNS`]): the calibration phase and dot, timestamps, drop counters, the face
+//!   [`raw_csv_columns`]): the calibration phase and dot, timestamps, drop counters, the face
 //!   box when the detector ran, and the tracker's columns of the normal recording;
 //! * `metadata.txt` — camera, capture format, frame and monitor size, the file layout, the dot
 //!   order and timings, the timeline of calibration phases, and final counts. Written when the
@@ -91,7 +91,7 @@ pub struct RawFrame {
 }
 
 /// Columns of `frames.csv`: these, then the normal recording's [`CSV_COLUMNS`] (`t` …
-/// `frame_file`), then `u_file`, `v_file`.
+/// `frame_file`, `engine`, `lm_*`), then `u_file`, `v_file`.
 pub const RAW_PREFIX_COLUMNS: &[&str] =
     &["phase", "dot_index", "dot_x", "dot_y", "arrival_t", "device_time_hns", "camera_dropped", "writer_dropped", "face_checked"];
 
@@ -142,7 +142,7 @@ pub fn raw_csv_row(frame: &RawFrame, stage: Option<&StageMark>, writer_dropped: 
         let _ = write!(s, "{d}");
     }
     let _ = write!(s, ",{},{writer_dropped},{},", frame.camera_dropped, u8::from(frame.face_checked));
-    // The normal recording's columns, ending with frame_file (and its newline, replaced).
+    // The normal recording's columns, ending with the landmark ones (newline replaced).
     let row = csv_row(&frame.record, files[0]);
     s.push_str(row.trim_end_matches('\n'));
     let _ = writeln!(s, ",{},{}", files[1], files[2]);

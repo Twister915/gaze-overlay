@@ -32,10 +32,14 @@ pub mod colormap;
 pub mod config;
 pub mod engine;
 pub mod engine_classical;
+pub mod engine_landmarks;
+#[cfg(test)]
+mod engine_landmarks_session_tests;
 pub mod frame_rate;
 pub mod gpu;
 pub mod heatmap;
 pub mod hotkey;
+pub mod landmark_pool;
 pub mod logging;
 pub mod messages;
 pub mod pipeline;
@@ -120,6 +124,73 @@ impl Integration for DefaultIntegration {
     }
 }
 
+static ALLOCATOR_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Names the binary's global allocator for the startup log line (the library cannot see the
+/// `#[global_allocator]` of the binary). Call before [`run`]; without it the log says "system".
+pub fn set_allocator_name(name: &'static str) {
+    let _ = ALLOCATOR_NAME.set(name);
+}
+
+/// Shows what the command-line parser returned instead of a command line: help or version text
+/// (exit code 0) or a usage error (2). On the console it is printed (help and version to
+/// stdout, errors to stderr). Without one (started by double-click or a shortcut) a usage error
+/// goes to a message box, so it cannot vanish; help and version have nowhere to go then.
+fn report_cli_message(e: &clap::Error, console: bool) -> ExitCode {
+    let text = e.render().to_string();
+    let code = ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2));
+    if !e.use_stderr() {
+        if console {
+            print!("{text}");
+        }
+        return code;
+    }
+    if console {
+        eprint!("{text}");
+    } else {
+        platform::shell::error_box(&format!("{}\n\nRun it from a terminal with --help for usage.", text.trim_end()));
+    }
+    code
+}
+
+/// `--reset-calibration`: deletes the saved calibration and calibration runs of the tracker the
+/// config selects (as the running program would choose it, see [`engine::expected_engine`]).
+/// Refused while gaze-overlay runs, since it would write its runs back; its tray menu does it.
+fn reset_calibration_files(config: &Config) -> ExitCode {
+    match platform::single_instance::SingleInstance::acquire() {
+        Ok(Some(_guard)) => {}
+        Ok(None) => {
+            eprintln!("gaze-overlay is running: use Reset calibration in its tray menu instead.");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => tracing::warn!("single-instance check failed ({e}); resetting anyway"),
+    }
+    let model = config.tracking.landmark_model.clone();
+    let kind = engine::expected_engine(config.tracking.engine, engine::landmark_loader().is_some(), || {
+        engine::find_model_here(model.as_deref()).found.is_some()
+    });
+    let path = saved::default_path();
+    match saved::reset_files(&path, kind) {
+        Ok(removed) => {
+            tracing::info!("--reset-calibration: {} tracker, removed {removed:?}", kind);
+            if removed.is_empty() {
+                println!("No saved calibration for the {kind} eye tracker; nothing to reset.");
+            } else {
+                for p in &removed {
+                    println!("Removed {}", p.display());
+                }
+                println!("Calibration reset for the {kind} eye tracker. Start gaze-overlay and calibrate.");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            tracing::error!("--reset-calibration failed: {e}");
+            eprintln!("gaze-overlay: could not reset the calibration in {}: {e}", path.parent().map_or_else(String::new, |p| p.display().to_string()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Reports a fatal startup error on every available channel.
 fn fatal(msg: &str, console: bool) -> ExitCode {
     tracing::error!("{msg}");
@@ -134,33 +205,17 @@ fn fatal(msg: &str, console: bool) -> ExitCode {
 /// Entry point: parses the command line, sets up logging/config and runs the overlay.
 pub fn run(integration: &dyn Integration) -> ExitCode {
     let console = platform::console::attach_parent_console();
-    let cli = match cli::parse_args(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())) {
+    // Parsed only now that the console is attached: clap neither prints nor exits by itself.
+    let cli = match cli::parse_args(std::env::args_os().skip(1)) {
         Ok(c) => c,
-        Err(e) => {
-            if console {
-                eprintln!("gaze-overlay: {e}\n\n{}", cli::HELP);
-            } else {
-                platform::shell::error_box(&format!("{e}\n\nRun from a terminal with --help for usage."));
-            }
-            return ExitCode::from(2);
-        }
+        Err(e) => return report_cli_message(&e, console),
     };
-    match cli.command {
-        cli::Command::Help => {
-            println!("{}", cli::HELP);
-            return ExitCode::SUCCESS;
-        }
-        cli::Command::Version => {
-            println!("gaze-overlay {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
-        }
-        _ => {}
-    }
+    let action = cli.action();
 
     // Before any monitor query or window: all coordinates are physical pixels.
     platform::shell::set_dpi_awareness();
 
-    if cli.command == cli::Command::ListMonitors {
+    if action == cli::Command::ListMonitors {
         print!("{}", platform::monitor::describe_monitors(&platform::monitor::enumerate_monitors()));
         return ExitCode::SUCCESS;
     }
@@ -170,6 +225,7 @@ pub fn run(integration: &dyn Integration) -> ExitCode {
     let log_path = logging::init(&log_dir, console);
     logging::install_panic_hook(platform::tray::emergency_remove);
     tracing::info!("gaze-overlay {} starting (simulate={})", env!("CARGO_PKG_VERSION"), cli.simulate);
+    tracing::info!("memory allocator: {}", ALLOCATOR_NAME.get().copied().unwrap_or("system"));
 
     let mut loaded = config::load_or_create(&config_path);
     for note in &loaded.notes {
@@ -187,7 +243,7 @@ pub fn run(integration: &dyn Integration) -> ExitCode {
         tracing::warn!("raw recording needs the camera; it is off with --simulate");
     }
 
-    match cli.command {
+    match action {
         cli::Command::ListCameras => {
             return match integration.list_cameras() {
                 Ok(list) if list.is_empty() => {
@@ -207,6 +263,7 @@ pub fn run(integration: &dyn Integration) -> ExitCode {
             };
         }
         cli::Command::CameraTest => return integration.camera_test(&loaded.config, cli.save_frame.as_deref()),
+        cli::Command::ResetCalibration => return reset_calibration_files(&loaded.config),
         _ => {}
     }
 

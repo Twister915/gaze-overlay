@@ -138,6 +138,42 @@ pub fn default_path() -> PathBuf {
     crate::config::app_data_dir().join(FILE_NAME)
 }
 
+/// The pooled calibration runs (landmark tracker), beside the calibration: same header, the
+/// engine's pool bytes as the blob.
+pub const SAMPLES_FILE_NAME: &str = "calibration-samples.bin";
+/// The pool replaced by a new set (an automatic fresh start after the camera moved, or a first
+/// run for another camera or screen), kept once.
+pub const SAMPLES_BACKUP_FILE_NAME: &str = "calibration-samples.previous.bin";
+
+/// `calibration-samples.bin` beside the calibration file at `calibration`.
+pub fn samples_path(calibration: &Path) -> PathBuf {
+    calibration.with_file_name(SAMPLES_FILE_NAME)
+}
+
+/// `calibration-samples.previous.bin` beside the calibration file at `calibration`.
+pub fn samples_backup_path(calibration: &Path) -> PathBuf {
+    calibration.with_file_name(SAMPLES_BACKUP_FILE_NAME)
+}
+
+/// "Reset calibration" on disk: deletes the calibration and the pooled runs beside it when they
+/// belong to `engine` (a file of the other tracker, or one that cannot be read, is left alone;
+/// a backup of runs is kept). Returns the files deleted.
+pub fn reset_files(calibration: &Path, engine: EngineKind) -> io::Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for path in [calibration.to_path_buf(), samples_path(calibration)] {
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if decode(&bytes).is_ok_and(|(ctx, _)| ctx.engine == engine) {
+            std::fs::remove_file(&path)?;
+            removed.push(path);
+        }
+    }
+    Ok(removed)
+}
+
 /// Writes `bytes` to `path` atomically: a sibling temp file is written and flushed, then
 /// renamed over the target (`std::fs::rename` replaces an existing file on Windows).
 pub fn save_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -240,6 +276,23 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"second, longer");
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 1, "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_removes_only_the_trackers_files() {
+        let dir = std::env::temp_dir().join(format!("gaze-overlay-reset-test-{}", std::process::id()));
+        let cal = dir.join(FILE_NAME);
+        let landmarks = CalibrationContext { engine: EngineKind::Landmarks, ..ctx() };
+        save_atomic(&cal, &encode(&ctx(), b"classical")).unwrap();
+        save_atomic(&samples_path(&cal), &encode(&landmarks, b"runs")).unwrap();
+        save_atomic(&samples_backup_path(&cal), &encode(&landmarks, b"old runs")).unwrap();
+        assert_eq!(samples_path(&cal), dir.join(SAMPLES_FILE_NAME));
+        // The landmark reset leaves the classical calibration and the backup alone.
+        assert_eq!(reset_files(&cal, EngineKind::Landmarks).unwrap(), [samples_path(&cal)]);
+        assert!(cal.exists() && samples_backup_path(&cal).exists() && !samples_path(&cal).exists());
+        assert_eq!(reset_files(&cal, EngineKind::Classical).unwrap(), std::slice::from_ref(&cal));
+        assert!(reset_files(&cal, EngineKind::Classical).unwrap().is_empty(), "nothing left to remove");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

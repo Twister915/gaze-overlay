@@ -449,6 +449,34 @@ fn first_dot_waits_for_the_head_reference() {
     assert!(err.starts_with("Couldn't find your eyes"), "{err}");
 }
 
+/// "Reset calibration" leaves the tracker uncalibrated (a run in progress cancelled), and the
+/// saved calibration is not reinstalled afterwards.
+#[test]
+fn reset_forgets_the_calibration() {
+    let mut sim = Sim::new(31);
+    let mut p = new_pipeline();
+    for _ in 0..30 {
+        sim.feed(&mut p, [0.5, 0.5]);
+    }
+    let fitted = run_calibration(&mut p, &mut sim, 1, |_| false).expect("ran").expect("fits");
+    assert!(fitted.summary.notes.is_empty() && fitted.pool.is_none(), "the classical tracker keeps no runs");
+    sim.feed(&mut p, [0.5, 0.5]);
+    assert!(p.is_calibrated());
+    // Mid-run: cancelled, and nothing comes back.
+    p.begin_calibration();
+    sim.feed(&mut p, [0.5, 0.5]);
+    p.reset_calibration();
+    assert!(!p.is_calibrating() && !p.has_uncommitted_calibration());
+    for _ in 0..10 {
+        sim.feed(&mut p, [0.5, 0.5]);
+    }
+    assert!(!p.is_calibrated(), "the reset calibration stays gone");
+    // A new calibration works as usual.
+    run_calibration(&mut p, &mut sim, 2, |_| false).expect("ran").expect("fits");
+    sim.feed(&mut p, [0.5, 0.5]);
+    assert!(p.is_calibrated());
+}
+
 /// The automatic camera mode gives 1080p frames: the pipeline tracks them (head reference,
 /// eyes, preview at a third of the size) and the per-frame time is printed for
 /// `cargo test --release ... -- --nocapture` (no timing assertion; debug builds are slow).

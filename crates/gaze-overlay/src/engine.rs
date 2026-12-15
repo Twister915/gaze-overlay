@@ -1,7 +1,7 @@
 //! The tracker seam: everything the [`crate::pipeline::Pipeline`] needs from "a gaze tracker",
 //! behind one object-safe trait, [`GazeEngine`], so the classical tracker (gaze-core,
-//! [`crate::engine_classical`]) and the face-landmark tracker (gaze-landmarks, to come) are
-//! interchangeable.
+//! [`crate::engine_classical`]) and the face-landmark tracker (gaze-landmarks,
+//! [`crate::engine_landmarks`]) are interchangeable.
 //!
 //! # Division of labour
 //!
@@ -41,12 +41,13 @@ use crate::backend::PreviewMarker;
 use crate::config::EngineSetting;
 use crate::engine_classical::ClassicalEngine;
 use crate::pipeline::PipelineConfig;
-use crate::recorder::FeatureRow;
+use crate::recorder::{FeatureRow, LandmarkRow};
 
 /// Which tracker. Recorded in the saved calibration so one never activates for the other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum EngineKind {
     /// gaze-core: head anchor template, pupil fit, nose parallax.
+    #[default]
     Classical,
     /// gaze-landmarks: MediaPipe face mesh through Windows ML.
     Landmarks,
@@ -106,13 +107,20 @@ pub struct EngineFrame {
     /// A head-reference capture requested by [`GazeEngine::begin_reference_capture`] completed
     /// on this frame.
     pub reference_captured: bool,
-    /// Quality numbers for the session recorder's CSV, in gaze-core's terms (another engine
-    /// maps its own numbers onto these columns).
+    /// Quality numbers for the session recorder's CSV, in gaze-core's terms. The landmark
+    /// engine fills only the engine-neutral ones (openness, validity, blink, confidence); the
+    /// recorder leaves the classical-only columns empty for it.
     pub quality: Quality,
-    /// Feature values for the session recorder, when the frame had a measurement.
+    /// The classical tracker's feature values for the recorder, when the frame had a
+    /// measurement.
     pub features: Option<FeatureRow>,
+    /// The landmark tracker's measurement for the recorder, when the frame had one.
+    pub landmarks: Option<LandmarkRow>,
     /// Calibrated, unfiltered gaze.
     pub raw_gaze: Option<[f32; 2]>,
+    /// The tracker is failing persistently (e.g. the model keeps erroring): a short message for
+    /// an error status. `None` while it works, including through brief hiccups.
+    pub failure: Option<String>,
 }
 
 /// A successful fit: the engine's own serialised calibration and the numbers for the result
@@ -137,6 +145,21 @@ pub struct EngineFit {
     pub dots_used: usize,
     /// Seconds the fit itself took (without the nested error).
     pub fit_seconds: f64,
+    /// For an engine that pools calibration runs ([`GazeEngine::keeps_runs`]): what this fit
+    /// integrated. `None` for a single-run engine.
+    pub pool: Option<PoolOutcome>,
+}
+
+/// What a pooled fit integrated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolOutcome {
+    /// Earlier runs the new run was added to (0 for a first run or a fresh start).
+    pub earlier: usize,
+    /// Runs in the pool once this fit is accepted (`earlier + 1`).
+    pub total: usize,
+    /// The earlier runs were set aside because the new run evidently comes from another
+    /// set-up (camera moved, different seating).
+    pub fresh_start: bool,
 }
 
 /// Why a fit failed, engine-neutral (both trackers have these four cases), mapped to the
@@ -197,6 +220,37 @@ pub trait GazeEngine: Send {
     /// Keeps the reference and calibration.
     fn reset(&mut self);
 
+    /// Whether calibration runs are pooled: each accepted run is added to the earlier ones
+    /// (same context), kept with [`Self::pool_bytes`] / [`Self::load_pool`]. Default: no, every
+    /// calibration replaces the previous one.
+    fn keeps_runs(&self) -> bool {
+        false
+    }
+
+    /// The committed pool of runs, serialized (`None` when empty or not pooling).
+    fn pool_bytes(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Replaces the pool with a saved one; the number of runs.
+    fn load_pool(&mut self, _bytes: &[u8]) -> Result<usize, String> {
+        Err("this tracker keeps no calibration runs".into())
+    }
+
+    /// Empties the pool (and drops a fitted run not yet committed).
+    fn clear_pool(&mut self) {}
+
+    /// The shell accepted the last successful [`Self::fit`]: the pool becomes what that fit
+    /// used (see [`PoolOutcome`]).
+    fn commit_run(&mut self) {}
+
+    /// Seconds between OS face detections, given the configured interval (`[tracking]
+    /// face_detect_hz`). Asked before every frame; detection also runs at once whenever
+    /// tracking is lost. Default: the configured interval.
+    fn face_interval(&self, configured: f64) -> f64 {
+        configured
+    }
+
     /// Processes one frame captured at `t` (seconds, increasing). `face` is the OS face box
     /// when detection ran on this frame.
     fn process(&mut self, frame: EngineInput<'_>, face: Option<FaceBox>, t: f64) -> EngineFrame;
@@ -224,7 +278,8 @@ pub trait GazeEngine: Send {
 
     /// A calibration run ended without a new calibration (cancelled, failed, or a fit the shell
     /// did not take): abandon any reference capture still running and the samples. The
-    /// pipeline then reinstalls the previous calibration, or none.
+    /// pipeline then reinstalls the previous calibration, or none. A pooling engine drops only
+    /// this run; the committed pool stays as it was.
     fn abandon_run(&mut self);
 
     /// Validates the engine's calibration bytes; returns the frame size they were fitted on.
@@ -243,9 +298,13 @@ pub trait GazeEngine: Send {
 // ---- engine selection --------------------------------------------------------------------
 
 /// Where the landmark model is looked for when `[tracking] landmark_model` is empty, relative to
-/// the executable's folder, then to the current folder. Same as gaze-landmarks'
-/// `DEFAULT_MODEL_PATH` (not a dependency yet).
-pub const DEFAULT_LANDMARK_MODEL: &str = "models/face_landmark_detector.winml.onnx";
+/// the executable's folder, then to the current folder (see [`find_model`]).
+pub const DEFAULT_LANDMARK_MODEL: &str = gaze_landmarks::DEFAULT_MODEL_PATH;
+
+/// How many folders above the executable's are searched for the model (a development build in
+/// `target\release\` finds `models\` at the repository root, two levels up; a little slack for
+/// `target\<triple>\release\`).
+pub const MODEL_SEARCH_LEVELS: usize = 4;
 
 /// Result of looking for the landmark model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,14 +317,21 @@ pub struct ModelSearch {
 
 /// Candidates for the model file: an absolute `configured` path as is; a relative one (or the
 /// default, [`DEFAULT_LANDMARK_MODEL`]) under the executable's folder, then under the current
-/// folder. The first for which `exists` holds is `found`.
+/// folder, then under each of the [`MODEL_SEARCH_LEVELS`] folders above the executable's (the
+/// repository layout of a development build). The first for which `exists` holds is `found`.
 pub fn find_model(configured: Option<&Path>, exe_dir: Option<&Path>, current_dir: Option<&Path>, exists: impl Fn(&Path) -> bool) -> ModelSearch {
     let rel = configured.unwrap_or(Path::new(DEFAULT_LANDMARK_MODEL));
     let tried: Vec<PathBuf> = if rel.is_absolute() {
         vec![rel.to_path_buf()]
     } else {
-        let mut v: Vec<PathBuf> = [exe_dir, current_dir].into_iter().flatten().map(|d| d.join(rel)).collect();
-        v.dedup();
+        let above = exe_dir.into_iter().flat_map(|d| d.ancestors().skip(1).take(MODEL_SEARCH_LEVELS));
+        let mut v: Vec<PathBuf> = Vec::new();
+        for d in [exe_dir, current_dir].into_iter().flatten().chain(above) {
+            let p = d.join(rel);
+            if !v.contains(&p) {
+                v.push(p);
+            }
+        }
         v
     };
     let found = tried.iter().find(|p| exists(p)).cloned();
@@ -282,13 +348,18 @@ pub fn find_model_here(configured: Option<&Path>) -> ModelSearch {
 /// Creates the landmark engine from a model file (on the worker thread; loading takes a moment).
 pub type LandmarkLoader = fn(&Path, &PipelineConfig) -> Result<Box<dyn GazeEngine>, String>;
 
-/// THE PLUG-IN POINT for the landmark tracker. `None` in this build: gaze-landmarks is not a
-/// dependency yet. Once it is, return `Some(loader)` where `loader` builds the adapter
-/// (`LandmarkGazeTracker::new(model, config)` wrapped in a [`GazeEngine`]); nothing else in the
-/// app changes: [`choose_engine`] already handles `[tracking] engine`, the model search, the
-/// fallback, the log line and the banner.
+/// The plug-in point for the landmark tracker: [`crate::engine_landmarks::load`].
+/// [`choose_engine`] handles `[tracking] engine`, the model search, the fallback, the log line
+/// and the banner.
 pub fn landmark_loader() -> Option<LandmarkLoader> {
-    None
+    Some(crate::engine_landmarks::load)
+}
+
+/// The tracker [`choose_engine`] would pick, without loading a model (for
+/// `--reset-calibration`): `model_found` is whether the model search finds the file. A model
+/// that is found but fails to load is not foreseen (the running program falls back then).
+pub fn expected_engine(setting: EngineSetting, has_loader: bool, model_found: impl FnOnce() -> bool) -> EngineKind {
+    if setting != EngineSetting::Classical && has_loader && model_found() { EngineKind::Landmarks } else { EngineKind::Classical }
 }
 
 /// The engine to run, and what to tell the user about the choice.
@@ -360,40 +431,6 @@ pub fn choose_engine(setting: EngineSetting, cfg: &PipelineConfig, loader: Optio
     }
 }
 
-// ---- colour ------------------------------------------------------------------------------
-
-/// Interleaved 8-bit RGB from luma and 4:2:0 chroma planes (BT.601 limited range, the usual
-/// webcam encoding), into `out` (resized; its allocation is reused frame to frame). For an
-/// engine that takes RGB, e.g. gaze-landmarks' `Frame::Rgb`. False (and `out` untouched) when
-/// the plane sizes do not match the luma.
-pub fn yuv420_to_rgb_into(gray: &GrayImage, chroma: &ChromaPlanes, out: &mut Vec<u8>) -> bool {
-    let (w, h) = (gray.width as usize, gray.height as usize);
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let ok = gray.data.len() == w * h
-        && [&chroma.u, &chroma.v].iter().all(|p| p.width as usize == cw && p.height as usize == ch && p.data.len() == cw * ch);
-    if !ok {
-        return false;
-    }
-    out.resize(w * h * 3, 0);
-    // Fixed point (<< 16): Y' = 1.164 (Y - 16); R = Y' + 1.596 V'; G = Y' - 0.392 U' - 0.813 V';
-    // B = Y' + 2.017 U' (U' = U - 128, V' = V - 128).
-    let clamp = |x: i32| (x >> 16).clamp(0, 255) as u8;
-    for y in 0..h {
-        let row = &gray.data[y * w..(y + 1) * w];
-        let crow = (y / 2) * cw;
-        let dst = &mut out[y * w * 3..(y + 1) * w * 3];
-        for (x, (&luma, px)) in row.iter().zip(dst.as_chunks_mut::<3>().0).enumerate() {
-            let yy = 76_309 * (i32::from(luma) - 16);
-            let u = i32::from(chroma.u.data[crow + x / 2]) - 128;
-            let v = i32::from(chroma.v.data[crow + x / 2]) - 128;
-            px[0] = clamp(yy + 104_597 * v + 32_768);
-            px[1] = clamp(yy - 25_675 * u - 53_279 * v + 32_768);
-            px[2] = clamp(yy + 132_201 * u + 32_768);
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,22 +450,29 @@ mod tests {
         let exe = Path::new("C:\\app");
         let cwd = Path::new("D:\\work");
         let none = |_: &Path| false;
-        // Default: next to the executable, then the current folder.
+        let m = DEFAULT_LANDMARK_MODEL;
+        // Default: next to the executable, then the current folder, then above the executable.
         let s = find_model(None, Some(exe), Some(cwd), none);
-        assert_eq!(s.tried, [exe.join(DEFAULT_LANDMARK_MODEL), cwd.join(DEFAULT_LANDMARK_MODEL)]);
+        assert_eq!(s.tried, [exe.join(m), cwd.join(m), Path::new("C:\\").join(m)]);
         assert_eq!(s.found, None);
         let s = find_model(None, Some(exe), Some(cwd), |p| p.starts_with(cwd));
-        assert_eq!(s.found, Some(cwd.join(DEFAULT_LANDMARK_MODEL)));
+        assert_eq!(s.found, Some(cwd.join(m)));
         let s = find_model(None, Some(exe), Some(cwd), |_| true);
-        assert_eq!(s.found, Some(exe.join(DEFAULT_LANDMARK_MODEL)), "the executable's folder first");
+        assert_eq!(s.found, Some(exe.join(m)), "the executable's folder first");
+        // A development build: target\release\ finds models\ at the repository root.
+        let dev = Path::new("C:\\src\\eye-tracking\\target\\release");
+        let repo = Path::new("C:\\src\\eye-tracking");
+        let s = find_model(None, Some(dev), Some(Path::new("C:\\Windows")), |p| p.starts_with(repo) && !p.starts_with(repo.join("target")));
+        assert_eq!(s.found, Some(repo.join(m)));
+        assert_eq!(s.tried.len(), 2 + MODEL_SEARCH_LEVELS, "{:?}", s.tried);
         // A configured relative path follows the same order; an absolute one is used as is.
         let s = find_model(Some(Path::new("m.onnx")), Some(exe), None, none);
-        assert_eq!(s.tried, [exe.join("m.onnx")]);
+        assert_eq!(s.tried, [exe.join("m.onnx"), Path::new("C:\\m.onnx").to_path_buf()]);
         let abs = Path::new("E:\\models\\m.onnx");
         let s = find_model(Some(abs), Some(exe), Some(cwd), |_| true);
         assert_eq!((s.tried.as_slice(), s.found.as_deref()), ([abs.to_path_buf()].as_slice(), Some(abs)));
-        // Started from its own folder: one candidate, not two.
-        assert_eq!(find_model(None, Some(exe), Some(exe), none).tried.len(), 1);
+        // Started from its own folder: no candidate twice.
+        assert_eq!(find_model(None, Some(exe), Some(exe), none).tried.len(), 2);
     }
 
     fn loads(_: &Path, cfg: &PipelineConfig) -> Result<Box<dyn GazeEngine>, String> {
@@ -447,8 +491,9 @@ mod tests {
         let missing = || ModelSearch { found: None, tried: vec![PathBuf::from("C:\\app\\m.onnx"), PathBuf::from("D:\\m.onnx")] };
         let never = || -> ModelSearch { panic!("no model search for this choice") };
 
-        // This build (no loader): auto quietly uses the classical tracker...
-        let c = choose_engine(EngineSetting::Auto, &cfg, landmark_loader(), never);
+        // A build without the landmark tracker: auto quietly uses the classical tracker...
+        assert!(landmark_loader().is_some(), "this build has it");
+        let c = choose_engine(EngineSetting::Auto, &cfg, None, never);
         assert_eq!((c.engine.kind(), c.label.as_str(), c.warn, c.banner.as_deref()), (EngineKind::Classical, "classical", false, None));
         assert!(c.log.contains("not part of this build"), "{}", c.log);
         // ...an explicit request for landmarks is a visible fallback...
@@ -470,6 +515,14 @@ mod tests {
             let c = choose_engine(setting, &cfg, Some(fails), found);
             assert!(c.log.contains("the runtime refused it") && c.banner.as_deref().is_some_and(|b| b.contains("did not load")), "{c:?}");
         }
+
+        // What --reset-calibration resets.
+        assert_eq!(expected_engine(EngineSetting::Classical, true, || panic!("no search")), EngineKind::Classical);
+        for setting in [EngineSetting::Auto, EngineSetting::Landmarks] {
+            assert_eq!(expected_engine(setting, true, || true), EngineKind::Landmarks);
+            assert_eq!(expected_engine(setting, true, || false), EngineKind::Classical);
+            assert_eq!(expected_engine(setting, false, || true), EngineKind::Classical);
+        }
     }
 
     #[test]
@@ -479,23 +532,5 @@ mod tests {
         assert_eq!(FitFailure::from(&CalibrationError::Degenerate), FitFailure::Degenerate);
         assert_eq!(FitFailure::from(&CalibrationError::ReferenceMismatch { expected: 1, got: 2 }), FitFailure::ReferenceMismatch);
         assert_eq!(FitFailure::from(&e).to_string(), e.to_string());
-    }
-
-    #[test]
-    fn rgb_from_camera_planes() {
-        let gray = GrayImage { width: 3, height: 3, data: vec![16, 235, 126, 16, 235, 126, 126, 126, 126] };
-        let plane = |v: u8| GrayImage { width: 2, height: 2, data: vec![v; 4] };
-        let mut out = Vec::new();
-        // No colour: black, white and mid gray.
-        assert!(yuv420_to_rgb_into(&gray, &ChromaPlanes { u: plane(128), v: plane(128) }, &mut out));
-        assert_eq!(out.len(), 27);
-        assert_eq!(&out[..9], &[0, 0, 0, 255, 255, 255, 128, 128, 128]);
-        // Strong Cr: red up, green down.
-        assert!(yuv420_to_rgb_into(&gray, &ChromaPlanes { u: plane(128), v: plane(200) }, &mut out));
-        assert!(out[6] > 200 && out[7] < 90 && (i32::from(out[8]) - 128).abs() <= 1, "{:?}", &out[6..9]);
-        // Mismatched planes are refused and leave the buffer alone.
-        let before = out.clone();
-        assert!(!yuv420_to_rgb_into(&gray, &ChromaPlanes { u: GrayImage::new(1, 1), v: plane(128) }, &mut out));
-        assert_eq!(out, before);
     }
 }

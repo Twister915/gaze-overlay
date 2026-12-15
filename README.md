@@ -29,7 +29,10 @@ Build the release binary:
 cargo build --release -p gaze-overlay
 ```
 
-The output is `target\release\gaze-overlay.exe`, a single file with no installer. To build
+The output is `target\release\gaze-overlay.exe`, a single file with no installer. It links the
+C runtime statically (`.cargo\config.toml` sets `-C target-feature=+crt-static` for
+`x86_64-pc-windows-msvc`, which the C code of the mimalloc allocator follows too), so it runs
+without the Visual C++ Redistributable: it imports only DLLs that ship with Windows. To build
 at low priority while something else is running, use
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/lowprio.ps1 build --release -p gaze-overlay`.
 
@@ -58,6 +61,43 @@ at low priority while something else is running, use
    - For a Fair or Poor grade, the card says what to improve. Fix it and press Ctrl+Alt+C
      again.
    - Press Esc or Ctrl+Alt+C at any time to cancel. Your previous calibration is kept.
+
+### Calibrating more than once (landmark tracker)
+
+With the landmark tracker (see "Eye tracker" below), every calibration is **added** to the
+earlier ones instead of replacing them. The result card says what was combined:
+
+- The first calibration says **"Started fresh (1 run)."** and suggests: "Calibrate once more
+  (Ctrl+Alt+C) to roughly halve the vertical error."
+- The next one says **"Added to 1 earlier run (2 in total)."** and reminds you: "Moved the
+  camera since? Use Reset calibration in the tray menu, then press Ctrl+Alt+C."
+- Up to 6 runs are kept; a seventh drops the oldest.
+
+Two runs from the same camera position predict a new sitting about a quarter better than one
+(measured: 0.126 of the screen instead of 0.170), mostly in the vertical direction. Runs from
+different camera positions do not mix: pooled they are two to three times worse.
+
+**After moving the camera, or sitting very differently, reset first.** Right-click the tray
+icon and choose **Reset calibration**, then calibrate again. That forgets the calibration and
+every run of the tracker in use; the "Not calibrated yet" banner follows.
+`gaze-overlay --reset-calibration` does the same without starting the overlay.
+
+The app also checks each new run against the earlier ones: it tries the earlier runs'
+calibration on the new run's dots. Only when that is clearly worse than the new run on its
+own (more than twice its error, and more than 1/10 of the screen worse), it concludes the
+set-up changed, starts a fresh set with the new run, and the card says "Camera or seating
+looks different from earlier calibrations, so this one started fresh (1 run)." The check is
+deliberately cautious: when in doubt it keeps adding, so after a small camera move use Reset
+calibration yourself. The replaced runs are kept once, in
+`calibration-samples.previous.bin`. Every calibration logs the numbers behind the decision
+(lines starting with `calibration runs:`).
+
+The runs are stored beside the calibration in `calibration-samples.bin` (a few MB for six
+runs). Like the calibration, they apply only to the same tracker, camera, camera resolution
+and monitor resolution; for anything else a new set starts, and the log says why. The
+classical tracker keeps no runs: each of its calibrations replaces the previous one.
+
+### Where the calibration is kept
 
 The calibration is saved to `%APPDATA%\gaze-overlay\calibration.bin` and loaded on the next
 start. It only applies to the same eye tracker (see "Eye tracker" below), camera, camera
@@ -95,22 +135,48 @@ with one line in the log, and you can delete them.
 
 ### Eye tracker
 
-The app has room for two eye trackers, chosen with `[tracking] engine`:
+The app has two eye trackers, chosen with `[tracking] engine`:
 
-- **`"landmarks"`** follows a face-landmark model (MediaPipe Face Mesh through Windows ML)
-  and copes better when you turn your head toward the dots. It needs the model file, by default
-  `models\face_landmark_detector.winml.onnx` in the app's folder (or in the current folder);
-  `[tracking] landmark_model` points elsewhere. **This build does not include it yet.**
+- **`"landmarks"`** follows a face-landmark model (MediaPipe Face Mesh, run by the Windows ML
+  built into Windows): eyelid outlines, iris and head pose from a 3D face mesh. It copes
+  better when you turn your head toward the dots. It needs the model file.
 - **`"classical"`** is the original tracker: a head anchor between the eyes, pupil fits and a
   nose-based head-rotation correction. It needs no model file.
 - **`"auto"`** (the default) uses the landmark tracker when its model is found and loads, and
-  the classical one otherwise. In this build that is always the classical one, without a
-  banner.
+  the classical one otherwise, with a short banner saying why.
 
-If `"landmarks"` is set but cannot run (not in the build, model missing, or model fails to
-load), the app uses the classical tracker, shows a short banner, and logs the reason. The log
-and the camera preview readout always name the tracker in use, for example
-`1920x1080 30 fps · classical · anchor 0.91 …`. Each tracker needs its own calibration.
+**Where the model goes.** Ship the model next to the program, in a `models` folder:
+
+```
+gaze-overlay.exe
+models\face_landmark_detector.winml.onnx
+```
+
+The app looks for `models\face_landmark_detector.winml.onnx` in the app's folder, then in the
+current folder, then in up to four folders above the app's. That last step lets a development
+build in `target\release\` find `models\` at the repository root. `[tracking] landmark_model`
+points elsewhere; a relative path is looked up the same way. The log names the file used.
+
+If the landmark tracker cannot run (model missing, or it fails to load), the app uses the
+classical tracker, shows a short banner, and logs the reason. It never switches trackers while
+running. If the model keeps failing on every frame for about two seconds, the app shows an
+error. The log and the camera preview readout always name the tracker in use, for example
+`1920x1080 30 fps · landmarks · presence 0.99 …`. Each tracker needs its own calibration.
+
+With the landmark tracker the camera preview shows:
+
+- the model's face crop as a white outline;
+- each eye's lid outline and corners, yellow when the eye is used and red when it is not
+  (closed, or not found well enough);
+- the iris as a cyan ring with its centre;
+- the points the head pose comes from (nose, forehead, chin, cheeks) in green.
+
+The readout gives the face presence score, each iris's confidence, the head's yaw and pitch,
+and the overall confidence.
+
+The landmark tracker follows the face from frame to frame by itself. Windows face detection
+then runs only about once a second as a check. It runs at `face_detect_hz` while the face is
+being found.
 
 ## Showing it on Discord
 
@@ -130,8 +196,9 @@ and the camera preview readout always name the tracker in use, for example
 | Ctrl+Alt+P | Camera preview, with the face box, eye regions, pupils and a readout of the capture size, measured frame rate and tracking quality. It sits in the bottom-right corner above the taskbar, a quarter of the screen height tall (`[overlay] preview_height`). |
 | Ctrl+Alt+Q | Quit. |
 
-- **Tray menu:** right-click the icon for Calibrate, Show heatmap, Camera preview, Open config
-  folder and Quit.
+- **Tray menu:** right-click the icon for Calibrate, Reset calibration, Show heatmap, Camera
+  preview, Open config folder and Quit. Reset calibration forgets the calibration and every
+  calibration run of the tracker in use (do it after moving the camera); it has no hotkey.
 - **Tray tooltip:** always shows the current state, such as Tracking, No face in view, Needs
   calibration, Paused (camera off), or a camera problem.
 - **Camera use:** the camera is only on while something needs it: the heatmap, the preview,
@@ -171,10 +238,18 @@ space after it. The most useful keys:
   - `smoothing`: how much the gaze point is smoothed.
   - `min_confidence`: hide low-confidence estimates.
   - `covariance_scale`: makes the blobs wider or narrower.
-  - `face_detect_hz`: how often Windows face detection runs.
-  - `parallax_gain`, `max_parallax_shift` and `use_parallax`: the head-rotation correction
-    (see "Gaze jitters or swims when you move your head" below).
-  - Plus low-level thresholds of the classical tracker, explained in the file.
+  - `face_detect_hz`: how often Windows face detection runs (the landmark tracker needs it
+    only to find the face).
+  - `use_parallax`: whether the calibration uses head rotation (both trackers).
+  - `parallax_gain` and `max_parallax_shift`: the classical tracker's head-rotation
+    correction (see "Gaze jitters or swims when you move your head" below).
+  - `calibration_min_confidence` and `calibration_min_points` apply to both trackers.
+    `calibration_max_error` applies to the classical one only: the landmark tracker refuses a
+    calibration only when it is no better than a guess, and grades the rest.
+  - Plus low-level thresholds of the classical tracker, explained in the file and marked
+    "classical engine only" there: `anchor_lost_ncc`, `anchor_good_ncc`, `min_eye_quality`,
+    `blink_ratio`, `reference_frames`, `face_box_eye_y` and `face_box_eye_dx`. The landmark
+    tracker uses its own values for these.
 - **`[calibration]`**
   - `reference_timeout_seconds`: how long the first dot waits for your eyes (default 10 s).
 - **`[debug]`**
@@ -198,24 +273,94 @@ start. Delete or rename the old file to stop it.
 
 ### Command line
 
-```
-gaze-overlay [--simulate] [--config <PATH>] [--record <DIR>] [--record-raw <DIR>]
-gaze-overlay --list-monitors | --list-cameras | --camera-test [--save-frame <FILE.pgm>]
+Run it from a terminal (Command Prompt or PowerShell): the output appears there. This is
+the output of `gaze-overlay --help` (`-h` gives a shorter summary, `/?` works too):
+
+```text
+Webcam gaze heatmap overlay: transparent, click-through and always on top.
+Without options it runs in the tray and draws where you look.
+
+Usage: gaze-overlay [OPTIONS]
+
+Options:
+      --simulate
+          Gaze follows the mouse cursor, no camera needed: checks the overlay and a
+          screen share. Cannot be combined with the camera commands or the recording
+          options.
+
+      --config <PATH>
+          Use this config file instead of %APPDATA%\gaze-overlay\config.toml
+
+      --record <DIR>
+          Record each calibration and the 30 s after it into a new folder in DIR: a
+          CSV of per-frame tracking data plus every Nth camera frame as a PGM image,
+          for offline diagnosis. Overrides [debug] record_dir.
+
+      --record-raw <DIR>
+          Save EVERY camera frame of each calibration run (gray image and colour
+          planes as PGM, a CSV row per frame, metadata) into a new folder in DIR; the
+          run never stops early. Capped at 4 GB per run ([debug] record_raw_max_mb).
+          For offline replay. Overrides [debug] record_raw_dir. Cannot be combined
+          with --record.
+
+      --list-monitors
+          Print monitor indices for [overlay] monitor = N, then exit
+
+      --list-cameras
+          Print available cameras, then exit
+
+      --camera-test
+          Run a camera and face-detection check, then exit: opens the camera, lets it
+          settle for 1.5 s and measures for 3 s. Reports the camera and format chosen,
+          the frame rate on the camera's own clock, how often a face was found and the
+          brightness, then the camera's native formats.
+
+      --save-frame <FILE>
+          With --camera-test: also save the first camera frame as FILE (PGM image),
+          and the last one with a face next to it with a -face suffix.
+
+      --reset-calibration
+          Forget the calibration of the tracker in use, then exit: deletes its
+          calibration.bin and calibration-samples.bin (every calibration run). The tray
+          menu's Reset calibration does the same while running. Use it after moving the
+          camera, then calibrate again.
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+Hotkeys (defaults, see config.toml):
+  Ctrl+Alt+C  calibrate (again to cancel; Esc also cancels while calibrating)
+  Ctrl+Alt+H  show/hide heatmap
+  Ctrl+Alt+P  show/hide camera preview
+  Ctrl+Alt+Q  quit
+
+Files:
+  Config:      %APPDATA%\gaze-overlay\config.toml (created on first start; every key
+               documented in it)
+  Calibration: %APPDATA%\gaze-overlay\calibration.bin, and calibration-samples.bin
+               (the eye tracker's calibration runs; tray menu: Reset calibration)
+  Log:         %APPDATA%\gaze-overlay\gaze-overlay.log (set GAZE_LOG=debug for more)
+  Eye model:   models\face_landmark_detector.winml.onnx next to gaze-overlay.exe
 ```
 
-- **`--simulate`:** gaze follows the mouse, with no camera. Use it to check the overlay and
-  your Discord setup.
-- **`--record <DIR>`:** for this run, record each calibration and the 30 s after it.
-- **`--record-raw <DIR>`:** for this run, save every camera frame of each calibration,
-  colour included (see "Raw recording" below). It takes precedence over `--record`.
-- **`--camera-test`:** opens the camera, lets it settle for 1.5 s, then measures for 3 s
-  (longer if few frames arrive). The answers come first:
-  - the camera and the format it chose;
-  - the frame rate on the camera's own clock, after start-up;
-  - how often a face was found, and the brightness.
+A mistyped option is refused with a suggestion (exit code 2), for example `--simulat`
+suggests `--simulate`. Started without a terminal, for example from a shortcut, the app
+shows the same message in a message box. Combinations that cannot work are refused too:
+two of `--list-monitors`, `--list-cameras`, `--camera-test` and `--reset-calibration`;
+`--save-frame` without `--camera-test`; `--record` with `--record-raw`; `--simulate` with
+the camera commands or a recording option; and `--reset-calibration` with `--simulate` or a
+recording option. The config file may still set both `record_dir` and
+`record_raw_dir`; the raw recording then wins, as before.
 
-  The camera's full list of native formats follows under "Details", one line per pixel
-  format.
+`--camera-test` lists the camera's native formats under "Details", one line per pixel
+format, after the answers.
+
+`--reset-calibration` resets the tracker the config selects (the landmark tracker when its
+model is found, unless `[tracking] engine = "classical"`) and leaves the other tracker's
+calibration alone. It refuses while gaze-overlay is running; use the tray menu then.
 
 ## Troubleshooting
 
@@ -241,12 +386,16 @@ Go to Settings > Privacy & security > Camera and allow **desktop apps** to use t
 - Light your face from the front, and don't sit with a bright window behind you.
 - Sit closer, and put the camera at eye level, centred above the screen.
 - Avoid glare on glasses.
-- Calibrate again whenever you change position.
+- Calibrate again whenever you change position. With the landmark tracker, calibrations add
+  up: calibrate twice at the same position for the best result, and after moving the camera
+  or your seat use **Reset calibration** in the tray menu first, so the old runs don't drag
+  the new ones off.
 - During calibration, let your head turn toward the dots a little instead of holding it
   still.
 - Open the preview (Ctrl+Alt+P) and check that the green face box and both yellow eye boxes
   sit on your face. If the eye boxes are off, adjust `face_box_eye_y` and `face_box_eye_dx`
-  in `[tracking]` (classical tracker; remove the `#` in front of them first).
+  in `[tracking]` (classical tracker; remove the `#` in front of them first). With the
+  landmark tracker, check that the lid outlines and iris rings sit on your eyes.
 
 ### Gaze jitters or swims when you move your head
 
@@ -270,9 +419,17 @@ Run with `--record C:\gaze-rec`, or set `[debug] record_dir`, then calibrate. Ea
 calibration creates a folder that contains:
 
 - `frames.csv`: one row per camera frame, with a header. It holds the target, tracking
-  state, quality numbers, eye features, the raw gaze and the emitted estimate.
+  state, quality numbers, eye features, the raw gaze and the emitted estimate. After
+  `frame_file` come `engine` (the tracker) and the landmark tracker's columns: `lm_presence`,
+  the iris offset per eye (`lm_iris_h_l`, `lm_iris_v_l`, `lm_iris_h_r`, `lm_iris_v_r`, in eye
+  widths), `lm_iris_conf_l` and `lm_iris_conf_r`, `lm_open_l` and `lm_open_r`, `lm_yaw`,
+  `lm_pitch` and `lm_roll` (radians), `lm_eye_span` (pixels between the outer eye corners) and
+  `lm_head_x`, `lm_head_y` (fractions of the frame). `_l` is the eye on the image's left. With
+  the classical tracker the `lm_` columns are empty. With the landmark tracker the classical
+  feature and match columns (`anchor_ncc`, `nose_ncc`, `eye_quality_*`, `eye_offset_*` and
+  so on) are empty.
 - Every Nth camera frame as a `.pgm` image.
-- `session.txt`: the settings used.
+- `session.txt`: the settings used, including the tracker.
 
 Recording continues for 30 s after the calibration ends. Total disk use is capped by
 `record_max_mb` (default 500 MB).
@@ -306,7 +463,7 @@ Each calibration creates a `gaze-raw-<UTC date and time>` folder that contains:
   - whether face detection ran on this frame;
   - the colour file names.
 - `metadata.txt`, which records:
-  - the camera, its format, the frame size and the monitor size;
+  - the tracker, the camera, its format, the frame size and the monitor size;
   - the dot order and timings, and a timeline of what the screen showed when;
   - this file layout;
   - the totals (frames saved and dropped, bytes, why the recording stopped).
@@ -333,6 +490,12 @@ A worker thread, running just below normal priority, does the tracking:
 4. A per-user ridge regression, fitted during the 13-dot calibration, maps the features to
    a screen position. A Kalman filter smooths the result, and a covariance tells the overlay
    how wide to draw the blob.
+
+   With the landmark tracker, `gaze-landmarks` replaces steps 3 and 4: a face-mesh model
+   (Windows ML) gives eyelids, irises and head pose; the tracker follows the face from its own
+   previous mesh, so Windows face detection runs only to find the face and once a second as a
+   check. Its own calibration fit maps those measurements (and the look of each eye) to the
+   screen, fitted on all calibration runs of the same set-up together.
 5. The UI thread splats each estimate as a Gaussian into a decaying heat buffer and composites
    it with wgpu (DirectX 12, DirectComposition, premultiplied alpha). The window is
    transparent to clicks and never takes focus.
@@ -347,6 +510,10 @@ Dependencies are kept minimal:
 - `thiserror`: error types.
 - `tracing` and `tracing-subscriber`: logging.
 - `toml`: parsing the config file only.
+- `mimalloc`: the app's memory allocator (the log names it at startup). Its C source is
+  compiled during `cargo build` with the MSVC compiler the Rust toolchain already uses (through
+  the `cc` crate) and linked into the exe statically, so there is no extra DLL. It applies to
+  the app only, not to the libraries' tests.
 
 ## What has and hasn't been tested
 

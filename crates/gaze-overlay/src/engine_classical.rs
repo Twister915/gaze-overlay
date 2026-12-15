@@ -81,7 +81,16 @@ impl GazeEngine for ClassicalEngine {
         self.state = out.state;
         self.quality = out.quality;
         self.debug = out.debug;
-        EngineFrame { state: out.state, gaze: out.gaze, reference_captured, quality: out.quality, features, raw_gaze: out.debug.raw_gaze }
+        EngineFrame {
+            state: out.state,
+            gaze: out.gaze,
+            reference_captured,
+            quality: out.quality,
+            features,
+            landmarks: None,
+            raw_gaze: out.debug.raw_gaze,
+            failure: None,
+        }
     }
 
     fn preview_overlay(&self, s: f32, markers: &mut Vec<PreviewMarker>) -> String {
@@ -158,6 +167,7 @@ impl GazeEngine for ClassicalEngine {
                     nested_error: nested,
                     dots_used: used,
                     fit_seconds,
+                    pool: None,
                 })
             }
             Err(e) => Err(FitFailure::from(&e)),

@@ -30,7 +30,7 @@ use gaze_types::{FaceBox, GazeEstimate, GrayImage};
 
 use crate::backend::{BackendStatus, CalibrationGrade, CalibrationSummary, MarkerColor, PreviewFrame, PreviewMarker};
 use crate::config::Config;
-use crate::engine::{EngineInput, EngineKind, GazeEngine};
+use crate::engine::{EngineInput, EngineKind, GazeEngine, PoolOutcome};
 use crate::engine_classical::ClassicalEngine;
 pub use crate::engine_classical::{NESTED_BUDGET_SECONDS, rot_rect_bounds};
 use crate::messages;
@@ -63,6 +63,8 @@ pub struct PipelineConfig {
     pub preview_max: [u32; 2],
     /// Hotkey text for "shows the camera" in the no-eyes message.
     pub preview_key: String,
+    /// Hotkey text for "calibrate" in the calibration result.
+    pub calibrate_key: String,
     /// End a run early ([`messages::no_eyes`]) when the first dot closes without a head
     /// reference. Off for raw recording, where every dot is shown regardless.
     pub abort_without_eyes: bool,
@@ -113,6 +115,7 @@ impl PipelineConfig {
             // without shipping full frames to the UI thread.
             preview_max: [640, 480],
             preview_key: cfg.hotkeys.toggle_preview.to_string(),
+            calibrate_key: cfg.hotkeys.calibrate.to_string(),
             abort_without_eyes: true,
             track_in_color: TRACK_IN_COLOR,
         }
@@ -163,6 +166,29 @@ pub struct Fitted {
     pub loto_error: f32,
     /// Nested leave-one-target-out error, when it was computed (see [`NESTED_BUDGET_SECONDS`]).
     pub nested_error: Option<f32>,
+    /// What a pooling engine integrated (`None` for a single-run engine).
+    pub pool: Option<PoolOutcome>,
+}
+
+/// Where the runs a new calibration run is pooled with come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolSource {
+    /// The engine's pool already belongs to this context.
+    Keep,
+    /// The saved pool (its context matches).
+    Saved,
+    /// None: a new set (no saved pool, another context, or no context yet).
+    Empty,
+}
+
+/// [`PoolSource`] for a run in context `now`, the engine's pool being for `in_memory` and the
+/// saved one for `saved`.
+fn pool_source(now: Option<&CalibrationContext>, in_memory: Option<&CalibrationContext>, saved: Option<&CalibrationContext>) -> PoolSource {
+    match now {
+        Some(c) if in_memory == Some(c) => PoolSource::Keep,
+        Some(c) if saved == Some(c) => PoolSource::Saved,
+        _ => PoolSource::Empty,
+    }
 }
 
 /// See the module docs.
@@ -189,6 +215,11 @@ pub struct Pipeline {
     last_preview: Option<f64>,
     preview_note: Option<String>,
     capture_info: Option<String>,
+    /// The saved pool of calibration runs (pooling engines): read from disk or written by the
+    /// last commit.
+    pool_file: Option<Saved>,
+    /// The context the engine's in-memory pool belongs to (`None`: not set up yet).
+    pool_ctx: Option<CalibrationContext>,
 }
 
 impl Pipeline {
@@ -220,6 +251,8 @@ impl Pipeline {
             last_preview: None,
             preview_note: None,
             capture_info: None,
+            pool_file: None,
+            pool_ctx: None,
         }
     }
 
@@ -231,6 +264,11 @@ impl Pipeline {
     /// The tracker in use.
     pub fn engine_kind(&self) -> EngineKind {
         self.engine.kind()
+    }
+
+    /// Whether the tracker pools calibration runs (saved as `calibration-samples.bin`).
+    pub fn engine_keeps_runs(&self) -> bool {
+        self.engine.keeps_runs()
     }
 
     /// The tracker's name in the preview readout.
@@ -292,6 +330,71 @@ impl Pipeline {
         self.saved = Some(Saved { ctx: ctx.clone(), blob: blob.to_vec() });
         self.sync_calibration();
         Ok(ctx)
+    }
+
+    /// Loads a saved pool of calibration runs (`calibration-samples.bin`). It is used by the
+    /// next calibration run when its context (tracker, camera, frame size, monitor) matches the
+    /// one in force then; otherwise that run starts a new pool.
+    pub fn load_pool(&mut self, bytes: &[u8]) -> Result<CalibrationContext, String> {
+        let (ctx, blob) = saved::decode(bytes).map_err(|e| e.to_string())?;
+        if ctx.engine != self.engine.kind() || !self.engine.keeps_runs() {
+            return Err(format!("the saved calibration runs belong to the {} tracker, not the one in use", ctx.engine));
+        }
+        self.pool_file = Some(Saved { ctx: ctx.clone(), blob: blob.to_vec() });
+        self.pool_ctx = None;
+        Ok(ctx)
+    }
+
+    /// The pool file to write after a commit (`None` when the engine keeps no runs or the pool
+    /// is empty): the context header around the engine's pool bytes.
+    pub fn pool_file(&self) -> Option<Vec<u8>> {
+        self.pool_file.as_ref().map(|s| saved::encode(&s.ctx, &s.blob))
+    }
+
+    /// Before a run: makes the engine's pool the one for the current context (kept when it
+    /// already is; the saved one when it matches; empty otherwise, with a log line).
+    fn prepare_pool(&mut self) {
+        if !self.engine.keeps_runs() {
+            return;
+        }
+        let ctx = self.context();
+        let source = pool_source(ctx.as_ref(), self.pool_ctx.as_ref(), self.pool_file.as_ref().map(|f| &f.ctx));
+        if source == PoolSource::Keep {
+            return;
+        }
+        self.engine.clear_pool();
+        self.pool_ctx = ctx.clone();
+        let (Some(ctx), Some(f)) = (ctx, &self.pool_file) else {
+            if let Some(ctx) = self.pool_ctx.as_ref() {
+                tracing::info!("calibration runs: no saved set; starting a new one ({ctx})");
+            }
+            return;
+        };
+        match source {
+            PoolSource::Saved => match self.engine.load_pool(&f.blob) {
+                Ok(n) => tracing::info!("calibration runs: continuing the saved set of {n} run(s) ({ctx})"),
+                Err(e) => tracing::warn!("calibration runs: the saved set cannot be read ({e}); starting a new set"),
+            },
+            _ => tracing::info!("calibration runs: the saved set was made for {}, not {ctx}; starting a new set", f.ctx),
+        }
+    }
+
+    /// Forgets the calibration and every pooled run of the tracker in use (the files are the
+    /// caller's to delete). A run in progress is cancelled.
+    pub fn reset_calibration(&mut self) {
+        self.cancel_calibration();
+        if self.active {
+            self.engine.clear_calibration();
+            self.active = false;
+        }
+        if self.saved.as_ref().is_some_and(|s| s.ctx.engine == self.engine.kind()) {
+            self.saved = None;
+        }
+        self.engine.clear_pool();
+        self.pool_file = None;
+        self.pool_ctx = None;
+        self.mismatch_logged = None;
+        tracing::info!("calibration reset: the {} tracker has no calibration and no calibration runs", self.engine.kind());
     }
 
     /// True when a calibration is installed in the tracker.
@@ -357,10 +460,13 @@ impl Pipeline {
         }
     }
 
-    /// Whether to run face detection on the frame at `t`. Due at the configured rate, and at
-    /// once after tracking was lost. Returning `true` books the slot.
+    /// Whether to run face detection on the frame at `t`. Due at the engine's rate (the
+    /// configured one, or slower while an engine follows the face by itself, see
+    /// [`GazeEngine::face_interval`]), and at once after tracking was lost. Returning `true`
+    /// books the slot.
     pub fn needs_face(&mut self, t: f64) -> bool {
-        let due = self.face_due || self.last_face_check.is_none_or(|l| t - l >= self.cfg.face_interval || t < l);
+        let interval = self.engine.face_interval(self.cfg.face_interval);
+        let due = self.face_due || self.last_face_check.is_none_or(|l| t - l >= interval || t < l);
         if due {
             self.face_due = false;
             self.last_face_check = Some(t);
@@ -437,9 +543,13 @@ impl Pipeline {
         } else {
             None
         };
-        let status = raw_status(out.state, self.active || self.session.is_some());
+        let status = match out.failure {
+            Some(message) => BackendStatus::Error(message),
+            None => raw_status(out.state, self.active || self.session.is_some()),
+        };
         let preview = self.make_preview(frame, t);
         let record = FrameRecord {
+            engine: self.engine.kind(),
             t,
             sequence: 0,
             calibrating: self.session.is_some(),
@@ -448,6 +558,7 @@ impl Pipeline {
             face,
             quality: out.quality,
             features: out.features,
+            landmarks: out.landmarks,
             raw_gaze: out.raw_gaze,
             estimate,
         };
@@ -491,6 +602,7 @@ impl Pipeline {
         if self.session.is_some() || self.unconfirmed.is_some() {
             self.cancel_calibration();
         }
+        self.prepare_pool();
         self.engine.begin_reference_capture();
         self.active = false;
         self.session = Some(Session { collecting: false, capture_started: false, target: None, shown: 0, failure: None });
@@ -579,8 +691,16 @@ impl Pipeline {
                         grade: CalibrationGrade::from_mean_error(error),
                         points_used: used,
                         points_total: shown.max(used),
+                        notes: fit.pool.map(|p| messages::pool_notes(&p, &self.cfg.calibrate_key)).unwrap_or_default(),
                     };
-                    return Ok(Fitted { summary, file, context: ctx, loto_error: fit.loto_error, nested_error: fit.nested_error });
+                    return Ok(Fitted {
+                        summary,
+                        file,
+                        context: ctx,
+                        loto_error: fit.loto_error,
+                        nested_error: fit.nested_error,
+                        pool: fit.pool,
+                    });
                 }
                 Err(e) => {
                     tracing::warn!("calibration fit failed: {e}");
@@ -600,6 +720,11 @@ impl Pipeline {
             // The old one was re-installed meanwhile (e.g. a context change).
             self.engine.clear_calibration();
             self.active = false;
+        }
+        if self.engine.keeps_runs() {
+            self.engine.commit_run();
+            self.pool_file = self.engine.pool_bytes().map(|blob| Saved { ctx: s.ctx.clone(), blob });
+            self.pool_ctx = Some(s.ctx.clone());
         }
         self.saved = Some(s);
         self.mismatch_logged = None;
@@ -636,6 +761,40 @@ impl Pipeline {
 mod tests {
     use super::*;
     use gaze_core::RotRect;
+
+    #[test]
+    fn pool_follows_the_context() {
+        let ctx = |camera: &str, monitor: [u32; 2]| CalibrationContext { engine: EngineKind::Landmarks, camera: camera.into(), frame_size: [1920, 1080], monitor_size: monitor };
+        let here = ctx("cam", [2560, 1440]);
+        let other_screen = ctx("cam", [1920, 1080]);
+        let other_camera = ctx("cam 2", [2560, 1440]);
+        let other_engine = CalibrationContext { engine: EngineKind::Classical, ..here.clone() };
+        // The pool in memory is this context's: kept.
+        assert_eq!(pool_source(Some(&here), Some(&here), Some(&other_screen)), PoolSource::Keep);
+        // A matching saved pool continues; any other context starts a new set.
+        assert_eq!(pool_source(Some(&here), None, Some(&here)), PoolSource::Saved);
+        assert_eq!(pool_source(Some(&here), Some(&other_camera), Some(&here)), PoolSource::Saved);
+        for saved in [&other_screen, &other_camera, &other_engine] {
+            assert_eq!(pool_source(Some(&here), None, Some(saved)), PoolSource::Empty, "{saved}");
+        }
+        assert_eq!(pool_source(Some(&here), None, None), PoolSource::Empty);
+        // No frame yet: no context, no pool.
+        assert_eq!(pool_source(None, None, None), PoolSource::Empty);
+        assert_eq!(pool_source(None, Some(&here), Some(&here)), PoolSource::Empty);
+    }
+
+    /// The classical tracker keeps no runs: nothing pooled, nothing saved beside the
+    /// calibration, a pool file is refused.
+    #[test]
+    fn classical_keeps_no_runs() {
+        let mut p = Pipeline::new(PipelineConfig::default(), [1920, 1080]);
+        assert!(!p.engine_keeps_runs());
+        assert!(p.pool_file().is_none());
+        let ctx = CalibrationContext { engine: EngineKind::Landmarks, camera: "c".into(), frame_size: [640, 480], monitor_size: [1920, 1080] };
+        assert!(p.load_pool(&saved::encode(&ctx, b"x")).is_err());
+        p.reset_calibration();
+        assert!(!p.is_calibrated());
+    }
 
     #[test]
     fn config_maps_onto_gaze_core() {

@@ -251,6 +251,25 @@ pub enum PreviewMarker {
         /// Dot colour.
         color: MarkerColor,
     },
+    /// Circle outline (e.g. a fitted iris).
+    Circle {
+        /// Centre `[x, y]`.
+        center: [f32; 2],
+        /// Radius, image pixels.
+        radius: f32,
+        /// Outline colour.
+        color: MarkerColor,
+    },
+    /// Thin line through `points` (e.g. an eyelid contour, a rotated crop), drawn as a dotted
+    /// trace.
+    Polyline {
+        /// Vertices `[x, y]`.
+        points: Vec<[f32; 2]>,
+        /// Join the last vertex back to the first.
+        closed: bool,
+        /// Line colour.
+        color: MarkerColor,
+    },
 }
 
 /// A camera frame for the debug preview panel plus markers.
@@ -316,6 +335,9 @@ pub struct CalibrationSummary {
     pub points_used: usize,
     /// Targets shown.
     pub points_total: usize,
+    /// Further lines for the result card, in order (e.g. how many calibration runs the result
+    /// combines and what to do next).
+    pub notes: Vec<String>,
 }
 
 /// Everything that happened since the previous [`GazeBackend::poll`].
@@ -548,6 +570,11 @@ pub trait GazeBackend: Send {
 
     /// Enable/disable producing [`PreviewFrame`]s (disabled initially).
     fn set_preview_enabled(&mut self, enabled: bool);
+
+    /// "Reset calibration": forget the calibration and every saved calibration run of the
+    /// tracker in use (files included). A run in progress is cancelled. Default: nothing to
+    /// forget.
+    fn reset_calibration(&mut self) {}
 
     /// Stop threads and release the camera. Called once at exit; must not take long (< 1 s).
     fn shutdown(&mut self) {}

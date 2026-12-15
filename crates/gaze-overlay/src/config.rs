@@ -1081,16 +1081,17 @@ device = "{device}"
 # say which one runs.
 engine = "{engine}"
 # The face-landmark model file. "" = {default_model} in the app's folder (or in the current
-# folder). A relative path is looked up the same way.
+# folder, or in a folder above the app's). A relative path is looked up the same way.
 # landmark_model = "{landmark_model}"
 #
-# Tuning. The settings from here on are for the classical tracker, except smoothing,
-# face_detect_hz, min_confidence, covariance_scale and lower_priority, which apply to both.
-# Record a session ([debug] below) before changing them.
+# Tuning. Settings marked "classical engine only" do nothing for the landmark tracker, which
+# uses its own built-in values for those; the rest apply to both trackers. Record a session
+# ([debug] below) before changing them.
 # Smoothing of the gaze point: 0.0 = jittery but fast, 0.99 = very smooth but laggy.
 # smoothing = {smoothing}
 # Windows face detections per second while tracking (it also runs at once when tracking is
-# lost). Higher = faster recovery, more CPU.
+# lost). Higher = faster recovery, more CPU. The landmark tracker follows the face by itself:
+# it uses this rate only while it is finding the face, and once a second otherwise.
 # face_detect_hz = {face_hz}
 # Estimates less confident than this (0.0 - 1.0) are not drawn. Raise it if stray blobs
 # appear when you look away or blink.
@@ -1102,39 +1103,45 @@ engine = "{engine}"
 # Head anchor (skin between the eyes) match quality, 0 - 1: below anchor_lost_ncc tracking is
 # lost; at anchor_good_ncc it is fully trusted. The match already allows for light that is
 # brighter on one side of the face; lower both a little only if tracking keeps dropping and
-# the preview's "anchor" number stays low.
+# the preview's "anchor" number stays low. Classical engine only.
 # anchor_lost_ncc = {lost_ncc}
 # anchor_good_ncc = {good_ncc}
 # Minimum iris-detection quality (0 - 1) for an eye to be used. Lower it if eyes are rarely
 # found (small face in the image, glasses); raise it if the gaze point is very noisy.
+# Classical engine only.
 # min_eye_quality = {eye_q}
-# An eye counts as closed below this fraction of its normal openness.
+# An eye counts as closed below this fraction of its normal openness. Classical engine only.
 # blink_ratio = {blink}
 # Camera frames averaged at the first calibration dot to learn your head's reference.
+# Classical engine only.
 # reference_frames = {ref_frames}
 # Seconds the gaze point is held through a blink or a lost frame.
 # max_coast_seconds = {coast}
 # Where the eyes sit inside the box Windows' face detector draws, used to find them: eye line
 # as a fraction of the box height from the top, and each eye's distance from the box centre as
 # a fraction of the box width. Check with the camera preview (Ctrl+Alt+P by default).
+# Classical engine only.
 # face_box_eye_y = {eye_y}
 # face_box_eye_dx = {eye_dx}
 # Calibration: samples below this tracking confidence are discarded...
 # calibration_min_confidence = {cal_conf}
-# ...a calibration worse than this mean error (fraction of the screen) is rejected...
+# ...a calibration worse than this mean error (fraction of the screen) is rejected (classical
+# engine only: the landmark tracker refuses only a calibration no better than a guess)...
 # calibration_max_error = {cal_err_max}
 # ...and at least this many dots must give usable data.
 # calibration_min_points = {cal_points}
 # Head-rotation correction, measured from the nose. It is strong (a small nose movement moves
 # the gaze a lot), so camera noise on the nose shows up as gaze jitter. If the gaze point
 # jitters or swims when you move your head, lower parallax_gain (1.0 = full correction,
-# 0.0 = none; 0.0 - 2.0).
+# 0.0 = none; 0.0 - 2.0). Classical engine only.
 # parallax_gain = {px_gain}
 # Largest shift the head-rotation correction may apply, fraction of the screen per axis
-# (0.0 - 2.0). Turning towards a screen corner legitimately needs about 0.5.
+# (0.0 - 2.0). Turning towards a screen corner legitimately needs about 0.5. Classical engine
+# only.
 # max_parallax_shift = {px_shift}
 # Set to false to ignore head rotation entirely: calibrations are fitted without it and the
-# correction of a saved one is switched off. Calibrate again after changing this.
+# correction of a saved one is switched off (both trackers). Calibrate again after changing
+# this.
 # use_parallax = {use_px}
 
 [simulate]

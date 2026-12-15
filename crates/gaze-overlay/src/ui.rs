@@ -511,6 +511,10 @@ pub fn result_text(result: &Result<CalibrationSummary, String>, screen: [f32; 2]
             if s.points_used < s.points_total {
                 body.push_str(&format!("\n{} of {} dots usable.", s.points_used, s.points_total));
             }
+            for note in &s.notes {
+                body.push('\n');
+                body.push_str(note);
+            }
             if matches!(s.grade, CalibrationGrade::Fair | CalibrationGrade::Poor) {
                 body.push_str("\nTo improve: ");
                 body.push_str(crate::messages::ADVICE);
@@ -627,6 +631,37 @@ fn build_preview(state: &UiState<'_>, p: &PreviewUi<'_>, text: &mut dyn TextMeas
                     PreviewMarker::Point { pos, color } => {
                         let c = map_to_preview(rect, img, *pos);
                         out.push(DrawItem::Shape(Shape::disc(c, state.px(2.5), color.rgba())));
+                    }
+                    PreviewMarker::Circle { center, radius, color } => {
+                        let c = map_to_preview(rect, img, *center);
+                        let r = (rect[2] - rect[0]) / img.0.max(1) as f32 * radius;
+                        if r.is_finite() && r > 0.5 {
+                            out.push(DrawItem::Shape(Shape::ring(c, r, thick, color.rgba(), 1.0, 0.0)));
+                        }
+                    }
+                    PreviewMarker::Polyline { points, closed, color } => {
+                        let pts: Vec<[f32; 2]> = points.iter().map(|p| map_to_preview(rect, img, *p)).collect();
+                        let n = pts.len();
+                        let segments = if *closed && n > 2 { n } else { n.saturating_sub(1) };
+                        let step = state.px(3.0).max(1.5);
+                        for k in 0..segments {
+                            let (a, b) = (pts[k], pts[(k + 1) % n]);
+                            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+                            if !len.is_finite() {
+                                continue;
+                            }
+                            // Dots along the segment (no line primitive); capped so a bad
+                            // coordinate cannot flood the draw list.
+                            let dots = ((len / step).ceil() as usize).clamp(1, 400);
+                            for i in 0..dots {
+                                let f = i as f32 / dots as f32;
+                                let p = [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])];
+                                out.push(DrawItem::Shape(Shape::disc(p, 0.5 * thick, color.rgba())));
+                            }
+                        }
+                        if !*closed && let Some(&last) = pts.last() {
+                            out.push(DrawItem::Shape(Shape::disc(last, 0.5 * thick, color.rgba())));
+                        }
                     }
                 }
             }
@@ -828,13 +863,15 @@ pub(crate) mod tests {
 
     #[test]
     fn result_card_text() {
-        let ok = Ok(CalibrationSummary { mean_error: 0.025, grade: CalibrationGrade::Excellent, points_used: 12, points_total: 13 });
+        let notes = vec!["Added to 1 earlier run (2 in total).".to_string(), "Second note.".to_string()];
+        let ok = Ok(CalibrationSummary { mean_error: 0.025, grade: CalibrationGrade::Excellent, points_used: 12, points_total: 13, notes });
         let (title, body) = result_text(&ok, [1920.0, 1080.0]);
         assert_eq!(title, "Calibration: Excellent");
         assert!(body.contains("2.5%") && body.contains("about 1/40 of the screen") && body.contains("12 of 13"), "{body}");
         assert!(body.contains("about 38 px"), "{body}");
         assert!(!body.contains("To improve"), "{body}");
-        let poor = Ok(CalibrationSummary { mean_error: 0.1, grade: CalibrationGrade::Poor, points_used: 13, points_total: 13 });
+        assert!(body.ends_with("usable.\nAdded to 1 earlier run (2 in total).\nSecond note."), "notes last, one per line: {body}");
+        let poor = Ok(CalibrationSummary { mean_error: 0.1, grade: CalibrationGrade::Poor, points_used: 13, points_total: 13, notes: Vec::new() });
         let (title, body) = result_text(&poor, [1920.0, 1080.0]);
         assert_eq!(title, "Calibration: Poor");
         assert!(body.contains("1/10") && body.contains("To improve") && body.contains("eye level") && !body.contains("dots usable"), "{body}");
@@ -888,6 +925,23 @@ pub(crate) mod tests {
         assert!(items.iter().any(|i| matches!(i, DrawItem::Preview { .. })));
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(sh) if sh.kind == ShapeKind::Disc)));
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(sh) if sh.kind == ShapeKind::RoundRect && sh.thickness > 0.0)));
+        // Circles become rings; polylines dotted traces, closed ones back to the start.
+        let discs = |items: &[DrawItem]| items.iter().filter(|i| matches!(i, DrawItem::Shape(sh) if sh.kind == ShapeKind::Disc)).count();
+        let base = discs(&items);
+        let line = |closed| PreviewMarker::Polyline { points: vec![[10.0, 10.0], [70.0, 10.0], [70.0, 50.0]], closed, color: MarkerColor::Yellow };
+        let more = [markers.clone(), vec![PreviewMarker::Circle { center: [80.0, 60.0], radius: 8.0, color: MarkerColor::Cyan }, line(false)]].concat();
+        s.preview = Some(PreviewUi { image_size: Some((160, 120)), markers: &more, status: "Tracking" });
+        let items = build(&s, &mut FakeText);
+        assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(sh) if sh.kind == ShapeKind::Ring)));
+        let open = discs(&items) - base;
+        assert!(open > 10, "{open} dots");
+        let closed = [markers.clone(), vec![line(true)]].concat();
+        s.preview = Some(PreviewUi { image_size: Some((160, 120)), markers: &closed, status: "Tracking" });
+        assert!(discs(&build(&s, &mut FakeText)) - base > open, "the closing segment adds dots");
+        // Garbage coordinates draw a bounded number of dots and nothing non-finite.
+        let bad = vec![PreviewMarker::Polyline { points: vec![[0.0, 0.0], [1e9, 1e9], [f32::NAN, 0.0]], closed: true, color: MarkerColor::Red }];
+        s.preview = Some(PreviewUi { image_size: Some((160, 120)), markers: &bad, status: "Tracking" });
+        assert!(discs(&build(&s, &mut FakeText)) < 1000);
         s.preview = Some(PreviewUi { image_size: None, markers: &[], status: "Starting" });
         let items = build(&s, &mut FakeText);
         assert!(!items.iter().any(|i| matches!(i, DrawItem::Preview { .. })));

@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use gaze_core::{Quality, TrackingState};
 use gaze_types::{FaceBox, GazeEstimate, GrayImage};
 
+use crate::engine::EngineKind;
+
 /// Feature values recorded per frame (subset of [`gaze_core::Features`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FeatureRow {
@@ -36,9 +38,31 @@ pub struct FeatureRow {
     pub parallax: [f32; 2],
 }
 
+/// The landmark tracker's measurement recorded per frame. Eye index 0 is the image-left eye
+/// (the subject's right), as in the classical `_l` / `_r` columns.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LandmarkRow {
+    /// Model face-presence score.
+    pub presence: f32,
+    /// Iris offset per eye `[along, across]` in the eye's corner frame, eye widths.
+    pub iris: [[f32; 2]; 2],
+    /// Per-eye confidence (iris fit × openness ramp; 0 when the eye is dropped).
+    pub iris_confidence: [f32; 2],
+    /// Lid gap / eye width per eye (absolute, not relative to the open-eye baseline).
+    pub openness: [f32; 2],
+    /// Head yaw, pitch, roll, radians.
+    pub pose: [f32; 3],
+    /// Outer eye-corner distance, pixels.
+    pub eye_span: f32,
+    /// Eye-corner centroid, frame widths / heights.
+    pub head_position: [f32; 2],
+}
+
 /// Everything recorded about one frame.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FrameRecord {
+    /// The tracker that produced it (its classical-only columns are empty for the landmark one).
+    pub engine: EngineKind,
     /// Capture time, shell clock (s).
     pub t: f64,
     /// Camera frame sequence number.
@@ -53,8 +77,10 @@ pub struct FrameRecord {
     pub face: Option<FaceBox>,
     /// Tracker quality numbers.
     pub quality: Quality,
-    /// Features, when the frame produced an observation.
+    /// Classical features, when the frame produced an observation.
     pub features: Option<FeatureRow>,
+    /// Landmark measurement, when the landmark tracker produced one.
+    pub landmarks: Option<LandmarkRow>,
     /// Calibrated, unfiltered gaze.
     pub raw_gaze: Option<[f32; 2]>,
     /// The estimate sent to the heatmap (after the confidence gate and covariance scale).
@@ -104,6 +130,23 @@ pub const CSV_COLUMNS: &[&str] = &[
     "est_cov_yy",
     "est_confidence",
     "frame_file",
+    // Added with the landmark tracker (after frame_file, so earlier columns keep their place).
+    "engine",
+    "lm_presence",
+    "lm_iris_h_l",
+    "lm_iris_v_l",
+    "lm_iris_h_r",
+    "lm_iris_v_r",
+    "lm_iris_conf_l",
+    "lm_iris_conf_r",
+    "lm_open_l",
+    "lm_open_r",
+    "lm_yaw",
+    "lm_pitch",
+    "lm_roll",
+    "lm_eye_span",
+    "lm_head_x",
+    "lm_head_y",
 ];
 
 /// The header line (with newline).
@@ -147,7 +190,12 @@ pub fn csv_row(r: &FrameRecord, frame_file: &str) -> String {
     for v in [r.face.map(|b| b.x), r.face.map(|b| b.y), r.face.map(|b| b.w), r.face.map(|b| b.h)] {
         f(opt(v));
     }
-    for v in [q.anchor_ncc, q.nose_ncc, q.eye_quality[0], q.eye_quality[1], q.eye_openness[0], q.eye_openness[1]] {
+    // Classical-only quality numbers: empty for the landmark tracker.
+    let classical = r.engine == EngineKind::Classical;
+    for v in [q.anchor_ncc, q.nose_ncc, q.eye_quality[0], q.eye_quality[1]] {
+        f(opt(classical.then_some(v)));
+    }
+    for v in [q.eye_openness[0], q.eye_openness[1]] {
         f(opt(Some(v)));
     }
     f(Some(f64::from(u8::from(q.eye_valid[0]))));
@@ -184,6 +232,31 @@ pub fn csv_row(r: &FrameRecord, frame_file: &str) -> String {
         f(opt(v));
     }
     s.push_str(frame_file);
+    s.push(',');
+    s.push_str(r.engine.label());
+    s.push(',');
+    let l = r.landmarks.as_ref();
+    for v in [
+        l.map(|l| l.presence),
+        l.map(|l| l.iris[0][0]),
+        l.map(|l| l.iris[0][1]),
+        l.map(|l| l.iris[1][0]),
+        l.map(|l| l.iris[1][1]),
+        l.map(|l| l.iris_confidence[0]),
+        l.map(|l| l.iris_confidence[1]),
+        l.map(|l| l.openness[0]),
+        l.map(|l| l.openness[1]),
+        l.map(|l| l.pose[0]),
+        l.map(|l| l.pose[1]),
+        l.map(|l| l.pose[2]),
+        l.map(|l| l.eye_span),
+        l.map(|l| l.head_position[0]),
+        l.map(|l| l.head_position[1]),
+    ] {
+        num(&mut s, opt(v));
+    }
+    // `num` ends every field with a comma; the line ends without one.
+    s.pop();
     s.push('\n');
     s
 }
@@ -390,6 +463,7 @@ mod tests {
             features: Some(FeatureRow { eye_offset: [0.01, -0.02], gaze_offset: [0.011, -0.021], ..FeatureRow::default() }),
             raw_gaze: Some([0.2, 0.8]),
             estimate: None,
+            ..FrameRecord::default()
         }
     }
 
@@ -397,7 +471,7 @@ mod tests {
     fn csv_rows_match_the_header() {
         let header = csv_header();
         assert!(header.starts_with("t,sequence,calibrating,target_index"));
-        assert!(header.ends_with(",frame_file\n"));
+        assert!(header.contains(",frame_file,engine,lm_presence,") && header.ends_with(",lm_head_y\n"));
         let cols = header.trim_end().split(',').count();
         assert_eq!(cols, CSV_COLUMNS.len());
         let row = csv_row(&record(), "frame-000042.pgm");
@@ -416,10 +490,53 @@ mod tests {
         assert_eq!(get("raw_gaze_x"), "0.20000");
         assert_eq!(get("est_x"), "");
         assert_eq!(get("frame_file"), "frame-000042.pgm");
+        assert_eq!((get("engine"), get("anchor_ncc"), get("lm_presence"), get("lm_head_y")), ("classical", "0.90000", "", ""));
         // A frame with nothing: same column count, empty optional fields.
         let empty = csv_row(&FrameRecord::default(), "");
         assert_eq!(empty.trim_end_matches('\n').split(',').count(), cols);
         assert!(empty.contains(",no_face,"));
+    }
+
+    /// The landmark tracker's rows: its own columns filled, the classical-only ones empty, the
+    /// engine-neutral ones (openness, validity, blink, confidence, gaze) as before.
+    #[test]
+    fn landmark_rows_fill_their_own_columns() {
+        let r = FrameRecord {
+            engine: EngineKind::Landmarks,
+            features: None,
+            landmarks: Some(LandmarkRow {
+                presence: 0.97,
+                iris: [[0.01, -0.02], [0.03, -0.04]],
+                iris_confidence: [0.8, 0.7],
+                openness: [0.3, 0.29],
+                pose: [0.1, -0.2, 0.05],
+                eye_span: 180.0,
+                head_position: [0.48, 0.41],
+            }),
+            ..record()
+        };
+        let row = csv_row(&r, "");
+        let fields: Vec<&str> = row.trim_end().split(',').collect();
+        assert_eq!(fields.len(), CSV_COLUMNS.len(), "{row}");
+        let get = |name: &str| fields[CSV_COLUMNS.iter().position(|c| *c == name).unwrap()];
+        assert_eq!(get("engine"), "landmarks");
+        for (col, want) in [
+            ("lm_presence", "0.97000"),
+            ("lm_iris_h_l", "0.01000"),
+            ("lm_iris_v_r", "-0.04000"),
+            ("lm_iris_conf_r", "0.70000"),
+            ("lm_open_l", "0.30000"),
+            ("lm_yaw", "0.10000"),
+            ("lm_roll", "0.05000"),
+            ("lm_eye_span", "180.00000"),
+            ("lm_head_y", "0.41000"),
+        ] {
+            assert!(get(col).starts_with(&want[..6]), "{col}: {} vs {want}", get(col));
+        }
+        for col in ["anchor_ncc", "nose_ncc", "eye_quality_l", "eye_quality_r", "eye_offset_x", "parallax_y"] {
+            assert_eq!(get(col), "", "{col} is classical-only");
+        }
+        assert_eq!((get("eye_valid_l"), get("confidence"), get("raw_gaze_x")), ("1.00000", "0.75000", "0.20000"));
     }
 
     #[test]
@@ -454,7 +571,8 @@ mod tests {
         let csv = std::fs::read_to_string(session.join("frames.csv")).unwrap();
         let lines: Vec<&str> = csv.lines().collect();
         assert!(lines.len() >= 2 && lines.len() <= 17, "{} lines", lines.len());
-        assert!(lines[1].ends_with("frame-000000.pgm"));
+        let file_col = CSV_COLUMNS.iter().position(|c| *c == "frame_file").unwrap();
+        assert_eq!(lines[1].split(',').nth(file_col), Some("frame-000000.pgm"));
         assert!(session.join("frame-000000.pgm").exists());
         assert!(!session.join("frame-000001.pgm").exists());
         assert!(folder_size(&dir) <= 4000, "{}", folder_size(&dir));

@@ -552,6 +552,7 @@ impl App {
         };
         match crate::platform::tray::show_menu(self.control.hwnd(), &s) {
             Some(MenuCommand::Calibrate) => self.toggle_calibration(),
+            Some(MenuCommand::ResetCalibration) => self.reset_calibration(),
             Some(MenuCommand::ToggleHeatmap) => self.toggle_heatmap(),
             Some(MenuCommand::TogglePreview) => self.toggle_preview(),
             Some(MenuCommand::OpenConfigFolder) => {
@@ -700,6 +701,26 @@ impl App {
             self.sync_active();
             self.dirty = true;
         }
+    }
+
+    /// Tray "Reset calibration": a run in progress is cancelled, then the backend forgets the
+    /// calibration and every saved calibration run; the not-calibrated banner follows with the
+    /// status.
+    fn reset_calibration(&mut self) {
+        if self.calibration.is_some() {
+            self.cancel_calibration();
+        }
+        self.pending_calibration = None;
+        self.backend.reset_calibration();
+        tracing::info!("calibration reset from the tray menu");
+        let now = self.now();
+        let text = crate::messages::calibration_reset(&self.cfg.hotkeys.calibrate.to_string());
+        self.banners.push(text, BannerKind::Info, now, BANNER_INFO, Some("calibration"));
+        // The next "not calibrated" banner is the full first-time one.
+        self.calibration_hint_shown = false;
+        self.sync_active();
+        self.update_tooltip();
+        self.dirty = true;
     }
 
     fn cancel_calibration(&mut self) {

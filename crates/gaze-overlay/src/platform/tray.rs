@@ -225,6 +225,8 @@ pub struct MenuState {
 pub enum MenuCommand {
     /// Start (or cancel) calibration.
     Calibrate,
+    /// Forget the calibration and every calibration run (e.g. after moving the camera).
+    ResetCalibration,
     /// Toggle the heatmap.
     ToggleHeatmap,
     /// Toggle the camera preview.
@@ -236,7 +238,7 @@ pub enum MenuCommand {
 }
 
 impl MenuCommand {
-    const ALL: [Self; 5] = [Self::Calibrate, Self::ToggleHeatmap, Self::TogglePreview, Self::OpenConfigFolder, Self::Quit];
+    const ALL: [Self; 6] = [Self::Calibrate, Self::ResetCalibration, Self::ToggleHeatmap, Self::TogglePreview, Self::OpenConfigFolder, Self::Quit];
 
     fn id(self) -> usize {
         self as usize + 1
@@ -258,6 +260,7 @@ pub fn show_menu(hwnd: HWND, s: &MenuState) -> Option<MenuCommand> {
         };
         let cal = if s.calibrating { "Cancel calibration" } else { "Calibrate" };
         item(MenuCommand::Calibrate, format!("{cal}\t{}", s.calibrate_key), false);
+        item(MenuCommand::ResetCalibration, "Reset calibration".to_string(), false);
         item(MenuCommand::ToggleHeatmap, format!("Show heatmap\t{}", s.heatmap_key), s.heatmap);
         item(MenuCommand::TogglePreview, format!("Camera preview\t{}", s.preview_key), s.preview);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());

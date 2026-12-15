@@ -32,6 +32,13 @@ wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12"
 # Must stay exactly the version wgpu-hal uses (check: lowprio.ps1 tree -i windows).
 # Crates add the API features they need in their own Cargo.toml.
 windows = { version = "=0.62.2", default-features = false }
+# The app's global allocator (authorised by the owner). Statically linked: its C source is
+# compiled by the `cc` crate with the MSVC toolchain Rust already uses; no DLL, no extra step.
+# No features (not `override`, `secure` or the debug variants).
+mimalloc = { version = "0.1.52", default-features = false }
+# Command-line parsing (authorised by the owner). No `color`: the exe attaches to its parent's
+# console, where colour detection is unreliable (and it would add anstream/anstyle-wincon).
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 
 # Shipping build: fast, small, and still unwinding on panic (`panic = "abort"` would skip the
 # panic hook's cleanup and the Drop impls that remove the tray icon and release the camera).

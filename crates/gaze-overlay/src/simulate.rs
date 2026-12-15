@@ -182,6 +182,7 @@ impl SimCore {
             grade: CalibrationGrade::from_mean_error(err),
             points_used: self.targets_done,
             points_total: self.targets_done,
+            notes: Vec::new(),
         })
     }
 
@@ -446,6 +447,13 @@ impl GazeBackend for SimulatedBackend {
     fn cancel_calibration(&mut self) {
         let mut s = self.lock();
         s.core.cancel_calibration();
+        s.out.result = None;
+    }
+
+    fn reset_calibration(&mut self) {
+        let mut s = self.lock();
+        s.core.cancel_calibration();
+        s.core.calibrated = false;
         s.out.result = None;
     }
 

@@ -20,6 +20,10 @@ path = "src/main.rs"
 gaze-types.workspace = true
 gaze-core.workspace = true
 gaze-capture.workspace = true
+gaze-landmarks = { path = "../gaze-landmarks" }
+# Global allocator of the binary only (`src/main.rs`).
+mimalloc.workspace = true
+clap.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

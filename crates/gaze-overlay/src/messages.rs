@@ -5,7 +5,7 @@ use gaze_capture::CaptureError;
 use gaze_core::CalibrationError;
 
 use crate::backend::{BackendStatus, CalibrationGrade};
-use crate::engine::FitFailure;
+use crate::engine::{FitFailure, PoolOutcome};
 
 /// Seconds between camera open attempts for problems that usually clear up by themselves
 /// (camera busy, unplugged, slow to start).
@@ -47,6 +47,34 @@ pub const FACE_DETECTION_MISSING: &str =
 
 /// Shown when the camera opened but stopped delivering frames.
 pub const CAMERA_STALLED: &str = "Camera stopped sending video. Retrying…";
+
+/// The result card's lines about pooled calibration runs: what this calibration integrated,
+/// and what to do next. `calibrate_key` is the configured hotkey text.
+pub fn pool_notes(p: &PoolOutcome, calibrate_key: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    if p.fresh_start {
+        v.push("Camera or seating looks different from earlier calibrations, so this one started fresh (1 run). The earlier runs are kept in a backup file.".to_string());
+    } else if p.earlier == 0 {
+        v.push("Started fresh (1 run).".to_string());
+    } else {
+        let s = if p.earlier == 1 { "" } else { "s" };
+        v.push(format!("Added to {} earlier run{s} ({} in total).", p.earlier, p.total));
+        v.push(format!("Moved the camera since? Use Reset calibration in the tray menu, then press {calibrate_key}."));
+    }
+    if p.total < 2 {
+        v.push(format!("Calibrate once more ({calibrate_key}) to roughly halve the vertical error."));
+    }
+    v
+}
+
+/// Shown after "Reset calibration".
+pub fn calibration_reset(calibrate_key: &str) -> String {
+    format!("Calibration reset: earlier calibrations forgotten. Press {calibrate_key} to calibrate.")
+}
+
+/// Shown while the landmark tracker's model keeps failing on every frame.
+pub const LANDMARK_MODEL_FAILING: &str =
+    "The eye tracker's face model keeps failing (see the log). Restart the app, or set engine = \"classical\" in the config.";
 
 /// Shown when the tracking thread died.
 pub const TRACKING_CRASHED: &str = "Tracking stopped after an internal error (see the log). Restart the app.";
@@ -120,6 +148,22 @@ pub fn grade_meaning(grade: CalibrationGrade) -> &'static str {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn pool_notes_say_what_was_integrated() {
+        let key = "Ctrl+Shift+F9";
+        let first = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: false }, key);
+        assert_eq!(first, ["Started fresh (1 run).", "Calibrate once more (Ctrl+Shift+F9) to roughly halve the vertical error."]);
+        let second = pool_notes(&PoolOutcome { earlier: 1, total: 2, fresh_start: false }, key);
+        assert_eq!(second[0], "Added to 1 earlier run (2 in total).");
+        assert!(second[1].contains("Reset calibration") && second[1].contains(key));
+        assert_eq!(second.len(), 2, "no 'calibrate once more' with two runs");
+        assert_eq!(pool_notes(&PoolOutcome { earlier: 3, total: 4, fresh_start: false }, key)[0], "Added to 3 earlier runs (4 in total).");
+        let moved = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: true }, key);
+        assert!(moved[0].starts_with("Camera or seating looks different") && moved[0].contains("started fresh (1 run)"), "{moved:?}");
+        assert!(moved[1].starts_with("Calibrate once more"));
+        assert!(calibration_reset(key).contains(key));
+    }
 
     #[test]
     fn camera_errors_map_to_actionable_statuses() {

@@ -83,11 +83,11 @@ pub fn guess_face_box(width: u32, height: u32) -> FaceBox {
 }
 
 /// The head of a raw recording's `metadata.txt`.
-fn raw_header(camera: &str, frame_size: Option<[u32; 2]>, monitor: [u32; 2], chroma: bool) -> String {
+fn raw_header(tracker: &str, camera: &str, frame_size: Option<[u32; 2]>, monitor: [u32; 2], chroma: bool) -> String {
     let size = frame_size.map_or_else(|| "unknown".to_string(), |[w, h]| format!("{w}x{h}"));
     let chroma_size = frame_size.map_or_else(|| "unknown".to_string(), |[w, h]| format!("{}x{}", w.div_ceil(2), h.div_ceil(2)));
     format!(
-        "gaze-overlay {} raw calibration recording\ncamera: {camera}\nframe size: {size} (luma), {chroma_size} (each chroma plane, when present)\nchroma requested: {}\nmonitor: {}x{} physical pixels (dot positions are fractions of it)\n",
+        "gaze-overlay {} raw calibration recording\ntracker: {tracker}\ncamera: {camera}\nframe size: {size} (luma), {chroma_size} (each chroma plane, when present)\nchroma requested: {}\nmonitor: {}x{} physical pixels (dot positions are fractions of it)\n",
         env!("CARGO_PKG_VERSION"),
         if chroma { "yes" } else { "no" },
         monitor[0],
@@ -169,6 +169,8 @@ enum Cmd {
     /// The shell took run `g`'s successful result: activate and save it.
     Commit(u64),
     Cancel(u64),
+    /// "Reset calibration" (tray menu).
+    ResetCalibration,
     Shutdown,
 }
 
@@ -367,6 +369,13 @@ impl GazeBackend for CameraBackend {
         self.send(Cmd::Preview(enabled));
     }
 
+    fn reset_calibration(&mut self) {
+        // A result still on its way belongs to a run the reset cancels.
+        self.current = None;
+        lock(&self.outbox).result = None;
+        self.send(Cmd::ResetCalibration);
+    }
+
     fn shutdown(&mut self) {
         if self.shut_down {
             return;
@@ -559,6 +568,53 @@ impl Worker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => tracing::info!("no saved calibration yet"),
             Err(e) => tracing::warn!("cannot read the saved calibration {}: {e}", path.display()),
         }
+        if !self.pipeline.engine_keeps_runs() {
+            return;
+        }
+        let path = saved::samples_path(&self.settings.calibration_path);
+        match std::fs::read(&path) {
+            Ok(bytes) => match self.pipeline.load_pool(&bytes) {
+                Ok(ctx) => tracing::info!("loaded the saved calibration runs ({ctx})"),
+                Err(e) => tracing::info!("not using the saved calibration runs {}: {e}; the next calibration starts a new set", path.display()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => tracing::info!("no saved calibration runs yet"),
+            Err(e) => tracing::warn!("cannot read the saved calibration runs {}: {e}; the next calibration starts a new set", path.display()),
+        }
+    }
+
+    /// After a commit: the pooled runs beside the calibration. A new set (`new_set`: an
+    /// automatic fresh start, or a first run for another camera or screen) keeps the set it
+    /// replaces as a single backup file; after "Reset calibration" there is none to keep.
+    fn save_pool(&self, new_set: bool) {
+        let Some(bytes) = self.pipeline.pool_file() else { return };
+        let path = saved::samples_path(&self.settings.calibration_path);
+        if new_set && path.exists() {
+            let backup = saved::samples_backup_path(&self.settings.calibration_path);
+            match std::fs::rename(&path, &backup) {
+                Ok(()) => tracing::info!("the replaced calibration runs are kept in {}", backup.display()),
+                Err(e) => tracing::warn!("could not keep the replaced calibration runs as {}: {e}", backup.display()),
+            }
+        }
+        match saved::save_atomic(&path, &bytes) {
+            Ok(()) => tracing::info!("calibration runs saved to {} ({} KB)", path.display(), bytes.len() / 1024),
+            Err(e) => tracing::warn!("could not save the calibration runs to {}: {e}", path.display()),
+        }
+    }
+
+    /// "Reset calibration": the pipeline forgets, then the files of the tracker in use go.
+    fn reset_calibration(&mut self) {
+        self.run = None;
+        self.unconfirmed = None;
+        self.pipeline.reset_calibration();
+        match saved::reset_files(&self.settings.calibration_path, self.pipeline.engine_kind()) {
+            Ok(removed) if removed.is_empty() => tracing::info!("calibration reset: no saved files to remove"),
+            Ok(removed) => {
+                for p in removed {
+                    tracing::info!("calibration reset: removed {}", p.display());
+                }
+            }
+            Err(e) => tracing::warn!("calibration reset: could not remove the saved files: {e}"),
+        }
     }
 
     /// Handles queued commands, first waiting up to `wait` for one. False = stop the thread.
@@ -627,8 +683,9 @@ impl Worker {
                 tracing::info!("calibration run {g} started");
                 if let Some(r) = &mut self.recorder {
                     r.start(&format!(
-                        "gaze-overlay {} calibration recording\ncamera: {}\nmonitor: {}x{}\nsettings: {:#?}\n",
+                        "gaze-overlay {} calibration recording\ntracker: {}\ncamera: {}\nmonitor: {}x{}\nsettings: {:#?}\n",
                         env!("CARGO_PKG_VERSION"),
+                        self.pipeline.engine_label(),
                         self.camera_desc,
                         self.monitor[0],
                         self.monitor[1],
@@ -637,7 +694,7 @@ impl Worker {
                 }
                 if let Some(r) = &mut self.raw {
                     let chroma = self.settings.request.capture_chroma || self.pipeline.wants_color();
-                    let header = raw_header(&self.camera_desc, self.frame_size, self.monitor, chroma);
+                    let header = raw_header(self.pipeline.engine_label(), &self.camera_desc, self.frame_size, self.monitor, chroma);
                     r.start(&header);
                 }
             }
@@ -681,6 +738,7 @@ impl Worker {
                         Ok(()) => tracing::info!("calibration run {g} accepted and saved to {} ({})", path.display(), f.context),
                         Err(e) => tracing::warn!("could not save the calibration to {}: {e}", path.display()),
                     }
+                    self.save_pool(f.pool.is_some_and(|p| p.earlier == 0));
                 }
             }
             Cmd::Cancel(g) if self.run == Some(g) => {
@@ -698,6 +756,13 @@ impl Worker {
                 self.unconfirmed = None;
                 self.pipeline.cancel_calibration();
                 tracing::warn!("calibration run {g} finished after the overlay stopped waiting for it; discarded, previous calibration kept");
+            }
+            Cmd::ResetCalibration => {
+                // A run still open ends as a cancelled one (recordings closed too).
+                if let Some(g) = self.run {
+                    self.handle(Cmd::Cancel(g));
+                }
+                self.reset_calibration();
             }
             Cmd::Reference(..) | Cmd::BeginTarget(..) | Cmd::EndTarget(..) | Cmd::Finish(_) | Cmd::Commit(_) | Cmd::Cancel(_) => {}
         }
@@ -983,7 +1048,7 @@ mod tests {
     #[test]
     fn only_results_the_shell_takes_are_committed() {
         use crate::backend::CalibrationGrade;
-        let ok = || Ok(CalibrationSummary { mean_error: 0.05, grade: CalibrationGrade::Fair, points_used: 13, points_total: 13 });
+        let ok = || Ok(CalibrationSummary { mean_error: 0.05, grade: CalibrationGrade::Fair, points_used: 13, points_total: 13, notes: Vec::new() });
         let mut b = CameraBackend::new(CameraSettings::from_config(&Config::default()));
         let (tx, rx) = mpsc::channel();
         b.tx = Some(tx);
@@ -1062,8 +1127,9 @@ mod tests {
         cfg.debug.record_raw_dir = None;
         let s = CameraSettings::from_config(&cfg);
         assert!(s.recorder.is_some() && !s.request.capture_chroma);
-        let h = raw_header("Cam (1280x720 @ 30.00 fps)", Some([1279, 719]), [3840, 2160], true);
+        let h = raw_header("landmarks", "Cam (1280x720 @ 30.00 fps)", Some([1279, 719]), [3840, 2160], true);
         assert!(h.contains("frame size: 1279x719 (luma), 640x360 (each chroma plane") && h.contains("monitor: 3840x2160"), "{h}");
+        assert!(h.contains("\ntracker: landmarks\ncamera: Cam"), "{h}");
     }
 
     /// The worker measures the delivered rate on the camera clock and shows it, with the
@@ -1224,6 +1290,15 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), first, "the saved file is untouched");
         let (_, blob) = saved::decode(&first).unwrap();
         assert_eq!(w.pipeline.installed_calibration_bytes(), Some(blob.to_vec()));
+        assert!(!saved::samples_path(&path).exists(), "the classical tracker keeps no runs");
+
+        // 3. Reset (tray menu), here in the middle of a run: the run ends, the calibration and
+        // its file are gone.
+        assert!(w.handle(Cmd::Begin(3)));
+        assert!(w.handle(Cmd::ResetCalibration));
+        assert!(w.run.is_none() && !w.pipeline.is_calibrating());
+        sim.feed(&mut w.pipeline, [0.5, 0.5]);
+        assert!(!w.pipeline.is_calibrated() && !path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1247,15 +1322,15 @@ mod tests {
             let notice = lock(&outbox).notice.take();
             (w, notice)
         };
-        // Auto in a build without the landmark tracker: classical, quietly.
-        let (w, notice) = worker(EngineSetting::Auto);
-        assert_eq!((w.pipeline.engine_kind(), w.pipeline.engine_label(), notice), (EngineKind::Classical, "classical", None));
         let (w, notice) = worker(EngineSetting::Classical);
         assert_eq!((w.pipeline.engine_label(), notice), ("classical", None));
-        // Landmarks asked for but unavailable: the fallback, labelled, with a banner.
-        let (w, notice) = worker(EngineSetting::Landmarks);
-        assert_eq!((w.pipeline.engine_kind(), w.pipeline.engine_label()), (EngineKind::Classical, "classical (fallback)"));
-        assert!(notice.expect("a banner").starts_with("Using the classical eye tracker"));
+        // Landmarks (asked for, or auto) with the model missing: the fallback, labelled, with a
+        // banner.
+        for setting in [EngineSetting::Auto, EngineSetting::Landmarks] {
+            let (w, notice) = worker(setting);
+            assert_eq!((w.pipeline.engine_kind(), w.pipeline.engine_label()), (EngineKind::Classical, "classical (fallback)"));
+            assert!(notice.expect("a banner").starts_with("Using the classical eye tracker"));
+        }
         // The notice reaches the shell once.
         let mut b = CameraBackend::new(CameraSettings::from_config(&Config::default()));
         lock(&b.outbox).notice = Some("x".into());
