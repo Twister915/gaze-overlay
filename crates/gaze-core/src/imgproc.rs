@@ -368,6 +368,56 @@ pub fn normalize_unit(data: &mut [f32]) -> f32 {
     std
 }
 
+/// Centred coordinates of a `w x h` grid for plane removal: `(hx, hy, sxx, syy)` with
+/// `hx, hy` the grid centre and `sxx = Σ (x-hx)²`, `syy = Σ (y-hy)²` over all samples.
+/// On a full grid `1`, `x-hx` and `y-hy` are mutually orthogonal.
+pub(crate) fn plane_moments(w: usize, h: usize) -> (f64, f64, f64, f64) {
+    let hx = (w as f64 - 1.0) * 0.5;
+    let hy = (h as f64 - 1.0) * 0.5;
+    let sxx = (0..w).map(|i| (i as f64 - hx).powi(2)).sum::<f64>() * h as f64;
+    let syy = (0..h).map(|j| (j as f64 - hy).powi(2)).sum::<f64>() * w as f64;
+    (hx, hy, sxx, syy)
+}
+
+/// Subtracts the least-squares plane `a + b·x + c·y` of a row-major `w x h` patch
+/// (a smooth illumination ramp) and scales the residual to unit Euclidean norm, in
+/// place. Returns the residual's standard deviation before scaling (0 for a planar
+/// or inconsistent patch, which is left all-zero).
+pub fn normalize_plane(data: &mut [f32], w: usize, h: usize) -> f32 {
+    let n = w * h;
+    if n == 0 || data.len() != n {
+        data.iter_mut().for_each(|v| *v = 0.0);
+        return 0.0;
+    }
+    let (hx, hy, sxx, syy) = plane_moments(w, h);
+    let (mut s1, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+    for (i, &v) in data.iter().enumerate() {
+        let v = f64::from(v);
+        s1 += v;
+        sx += ((i % w) as f64 - hx) * v;
+        sy += ((i / w) as f64 - hy) * v;
+    }
+    let a = s1 / n as f64;
+    let b = if sxx > 0.0 { sx / sxx } else { 0.0 };
+    let c = if syy > 0.0 { sy / syy } else { 0.0 };
+    let mut ss = 0.0f64;
+    let mut res = vec![0.0f64; n];
+    for (i, (r, &v)) in res.iter_mut().zip(data.iter()).enumerate() {
+        *r = f64::from(v) - a - b * ((i % w) as f64 - hx) - c * ((i / w) as f64 - hy);
+        ss += *r * *r;
+    }
+    let norm = ss.sqrt();
+    // Also catches NaN.
+    if norm.is_nan() || norm < 1e-6 {
+        data.iter_mut().for_each(|v| *v = 0.0);
+        return 0.0;
+    }
+    for (d, r) in data.iter_mut().zip(&res) {
+        *d = (r / norm) as f32;
+    }
+    (ss / n as f64).sqrt() as f32
+}
+
 /// Rank-based histogram equalisation to 0..=255 (ties share the mean rank).
 /// Intended for small patches.
 pub fn equalize(img: &FloatImage) -> FloatImage {
@@ -399,6 +449,9 @@ pub(crate) struct Integral {
     w: usize,
     sum: Vec<f64>,
     sq: Vec<f64>,
+    /// Sums of `x·v` and `y·v` (global sample coordinates), for plane moments.
+    xs: Vec<f64>,
+    ys: Vec<f64>,
 }
 
 impl Integral {
@@ -407,34 +460,35 @@ impl Integral {
         let h = img.height + 1;
         let mut sum = vec![0.0; w * h];
         let mut sq = vec![0.0; w * h];
+        let mut xs = vec![0.0; w * h];
+        let mut ys = vec![0.0; w * h];
         for y in 0..img.height {
             let mut rs = 0.0;
             let mut rq = 0.0;
+            let mut rx = 0.0;
             for x in 0..img.width {
                 let v = f64::from(img.at(x, y));
                 rs += v;
                 rq += v * v;
-                sum[(y + 1) * w + x + 1] = sum[y * w + x + 1] + rs;
-                sq[(y + 1) * w + x + 1] = sq[y * w + x + 1] + rq;
+                rx += x as f64 * v;
+                let (i, up) = ((y + 1) * w + x + 1, y * w + x + 1);
+                sum[i] = sum[up] + rs;
+                sq[i] = sq[up] + rq;
+                xs[i] = xs[up] + rx;
+                ys[i] = ys[up] + y as f64 * rs;
             }
         }
-        Self { w, sum, sq }
+        Self { w, sum, sq, xs, ys }
     }
 
-    /// (sum, sum of squares) over the `rw x rh` rectangle at `(x, y)`.
+    /// (sum, sum of squares, Σ x·v, Σ y·v) over the `rw x rh` rectangle at `(x, y)`,
+    /// with `x`, `y` the global sample coordinates.
     #[inline]
-    pub(crate) fn rect(&self, x: usize, y: usize, rw: usize, rh: usize) -> (f64, f64) {
+    pub(crate) fn rect_moments(&self, x: usize, y: usize, rw: usize, rh: usize) -> (f64, f64, f64, f64) {
         let w = self.w;
-        let (a, b, c, d) = (
-            y * w + x,
-            y * w + x + rw,
-            (y + rh) * w + x,
-            (y + rh) * w + x + rw,
-        );
-        (
-            self.sum[d] - self.sum[b] - self.sum[c] + self.sum[a],
-            self.sq[d] - self.sq[b] - self.sq[c] + self.sq[a],
-        )
+        let (a, b, c, d) = (y * w + x, y * w + x + rw, (y + rh) * w + x, (y + rh) * w + x + rw);
+        let f = |t: &[f64]| t[d] - t[b] - t[c] + t[a];
+        (f(&self.sum), f(&self.sq), f(&self.xs), f(&self.ys))
     }
 }
 

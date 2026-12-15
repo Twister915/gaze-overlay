@@ -1,4 +1,4 @@
-//! The per-frame façade: [`GazeTracker`].
+//! The per-frame faÃ§ade: [`GazeTracker`].
 
 use crate::anchor::{refine, search_wide, track_local, Pose, Template, TemplateAccumulator, TrackResult};
 use crate::calibration::Calibration;
@@ -66,6 +66,19 @@ pub struct TrackerConfig {
     /// Compute appearance (eye patch) features. Cheap; disable only to save a little
     /// time if calibrations never select appearance models.
     pub appearance: bool,
+    /// Scale of the head-rotation (nose-parallax) term of the calibrated mapping at
+    /// run time: 1 = as fitted, 0 = off (the parallax inputs are treated as being at
+    /// their calibration mean). That term's coefficient is ≈10-20 screen widths per
+    /// face unit, so nose-anchor error is amplified accordingly: 0.5 px of nose
+    /// jitter at a 63 px face unit (640x480, 55 cm) moves the gaze by ≈0.1-0.15 of the
+    /// screen. Lower it during live tuning if the gaze jitters while the eyes are
+    /// still. (Turning it off leaves head rotation uncompensated; recalibrating with
+    /// [`crate::CalibrationConfig::use_parallax`] off refits the rest without it.)
+    pub parallax_gain: f32,
+    /// Largest shift, normalized screen units per axis, the head-rotation term may
+    /// apply to the gaze (after `parallax_gain`). Bounds the damage of a mis-tracked
+    /// nose; legitimate head turns towards a screen corner need up to ≈0.5.
+    pub max_parallax_shift: f32,
 }
 
 impl Default for TrackerConfig {
@@ -82,6 +95,8 @@ impl Default for TrackerConfig {
             blink_ratio: 0.55,
             min_eye_quality: 0.25,
             appearance: true,
+            parallax_gain: 1.0,
+            max_parallax_shift: 1.0,
         }
     }
 }
@@ -281,6 +296,12 @@ fn footprint(t: &Template, pose: &Pose) -> RotRect {
     }
 }
 
+/// Whether a face box's relation to the anchor (`off` = anchor minus box centre in
+/// box widths, `ratio` = face unit / box width) is plausible given the expected ratio.
+fn box_relation_plausible(off: [f32; 2], ratio: f32, expected_ratio: f32) -> bool {
+    ratio > 0.5 * expected_ratio && ratio < 2.0 * expected_ratio && off[0].abs() < 0.75 && off[1].abs() < 0.75
+}
+
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -347,6 +368,14 @@ impl GazeTracker {
     pub fn set_temporal(&mut self, temporal: TemporalConfig) {
         self.config.temporal = temporal;
         self.filter.set_config(temporal);
+    }
+
+    /// Changes the run-time head-rotation (parallax) term controls, see
+    /// [`TrackerConfig::parallax_gain`] and [`TrackerConfig::max_parallax_shift`]
+    /// (takes effect on the next frame).
+    pub fn set_parallax(&mut self, gain: f32, max_shift: f32) {
+        self.config.parallax_gain = gain;
+        self.config.max_parallax_shift = max_shift;
     }
 
     /// The head reference in use, if any.
@@ -422,12 +451,25 @@ impl GazeTracker {
             timestamp,
             ..FrameOutput::default()
         };
+        // A box with non-finite or degenerate geometry is no box (dividing by its
+        // width would otherwise poison the face-box relation used for re-acquisition).
+        let face = face.filter(|b| [b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite()) && b.w >= 1.0 && b.h >= 1.0);
         out.debug.face_box = face;
+        // Time: a non-finite timestamp produces no gaze; one that goes backwards (clock
+        // reset, camera reopened) starts the temporal state afresh — otherwise the
+        // coasting confidence `exp(-age / 0.2)` grows without bound for negative ages.
+        let t_ok = timestamp.is_finite();
+        if !t_ok || self.last_t.is_some_and(|t0| timestamp < t0) {
+            self.filter.reset();
+            self.last_meas = None;
+        }
         let dt = match self.last_t {
-            Some(t0) if timestamp > t0 => ((timestamp - t0) as f32).min(1.0),
+            Some(t0) if t_ok && timestamp > t0 => ((timestamp - t0) as f32).clamp(1e-3, 1.0),
             _ => 1.0 / 30.0,
         };
-        self.last_t = Some(timestamp);
+        if t_ok {
+            self.last_t = Some(timestamp);
+        }
         let valid_frame = !frame.is_empty() && frame.data.len() == frame.width as usize * frame.height as usize;
 
         let anchor = if valid_frame { self.locate_anchor(frame, face, dt) } else { None };
@@ -445,7 +487,9 @@ impl GazeTracker {
         if let Some(a) = anchor {
             self.measure(frame, face, a, &mut out);
         }
-        self.update_gaze(timestamp, &mut out);
+        if t_ok {
+            self.update_gaze(timestamp, &mut out);
+        }
         out
     }
 
@@ -762,7 +806,9 @@ impl GazeTracker {
             (false, false) => 0.0,
         };
         let anchor_factor = smoothstep(cfg.lost_ncc, cfg.good_ncc, anchor.ncc);
-        let confidence = if blink { 0.0 } else { (anchor_factor * eye_factor * agree).clamp(0.0, 1.0) };
+        let raw_conf = anchor_factor * eye_factor * agree;
+        // NaN when e.g. `lost_ncc == good_ncc` is configured.
+        let confidence = if blink || !raw_conf.is_finite() { 0.0 } else { raw_conf.clamp(0.0, 1.0) };
         out.quality.blink = blink;
         out.quality.confidence = confidence;
 
@@ -773,13 +819,16 @@ impl GazeTracker {
             let bc = b.center();
             let off = [(c[0] - bc[0]) / b.w, (c[1] - bc[1]) / b.w];
             let ratio = track.pose.unit / b.w;
-            self.box_rel = Some(match self.box_rel {
-                Some((o, r)) => (
-                    [o[0] + 0.2 * (off[0] - o[0]), o[1] + 0.2 * (off[1] - o[1])],
-                    r + 0.2 * (ratio - r),
-                ),
-                None => (off, ratio),
-            });
+            // A box for another face or an absurd size would drag the relation away.
+            if box_relation_plausible(off, ratio, reference.box_unit_ratio) {
+                self.box_rel = Some(match self.box_rel {
+                    Some((o, r)) => (
+                        [o[0] + 0.2 * (off[0] - o[0]), o[1] + 0.2 * (off[1] - o[1])],
+                        r + 0.2 * (ratio - r),
+                    ),
+                    None => (off, ratio),
+                });
+            }
         }
 
         let usable = !blink && (valid[0] || valid[1]);
@@ -810,12 +859,22 @@ impl GazeTracker {
                 parallax,
                 appearance,
             };
-            out.observation = Some(Observation {
-                timestamp: out.timestamp,
-                reference_id: reference.id,
-                features,
-                quality: out.quality,
-            });
+            let finite = features
+                .gaze_offset
+                .iter()
+                .chain(&features.head_position)
+                .chain(&features.parallax)
+                .chain(&[features.log_scale, features.roll])
+                .chain(&features.appearance)
+                .all(|v| v.is_finite());
+            if finite {
+                out.observation = Some(Observation {
+                    timestamp: out.timestamp,
+                    reference_id: reference.id,
+                    features,
+                    quality: out.quality,
+                });
+            }
         }
 
         // Reference capture.
@@ -879,10 +938,14 @@ impl GazeTracker {
         cap.roll_sum += f64::from(roll);
         if let Some(b) = face {
             let bc = b.center();
-            cap.box_off_sum[0] += f64::from((anchor[0] - bc[0]) / b.w);
-            cap.box_off_sum[1] += f64::from((anchor[1] - bc[1]) / b.w);
-            cap.box_ratio_sum += f64::from(unit / b.w);
-            cap.box_n += 1;
+            let off = [(anchor[0] - bc[0]) / b.w, (anchor[1] - bc[1]) / b.w];
+            let ratio = unit / b.w;
+            if box_relation_plausible(off, ratio, self.config.face_box.ipd_ratio) {
+                cap.box_off_sum[0] += f64::from(off[0]);
+                cap.box_off_sum[1] += f64::from(off[1]);
+                cap.box_ratio_sum += f64::from(ratio);
+                cap.box_n += 1;
+            }
         }
         cap.n += 1;
         cap.last_pose = apose;
@@ -935,37 +998,51 @@ impl GazeTracker {
             && obs.reference_id == cal.reference.id
             && obs.quality.confidence > 0.05
         {
-            let pred = cal.predict(&obs.features);
-            let single = !(obs.quality.eye_valid[0] && obs.quality.eye_valid[1]);
-            let k = 1.0 / f64::from(obs.quality.confidence.max(0.05)) * if single { 2.0 } else { 1.0 };
-            let r = pred.cov_noise.map(|row| row.map(|v| v * k));
-            self.filter.update(t, pred.pos, r);
-            out.debug.raw_gaze = Some([pred.pos[0] as f32, pred.pos[1] as f32]);
-            let conf = (obs.quality.confidence / (1.0 + 0.5 * (pred.extrapolation as f32 - 1.0))).clamp(0.0, 1.0);
-            self.last_meas = Some((t, conf, pred.cov_bias));
-            if let Some((x, p)) = self.filter.estimate() {
-                out.gaze = Some(estimate(x, p, pred.cov_bias, conf, t));
+            let pred = cal.predict_adjusted(&obs.features, self.config.parallax_gain, self.config.max_parallax_shift);
+            let finite = pred.pos.iter().chain(pred.cov_noise.iter().flatten()).chain(pred.cov_bias.iter().flatten()).all(|v| v.is_finite());
+            if finite {
+                let single = !(obs.quality.eye_valid[0] && obs.quality.eye_valid[1]);
+                let k = 1.0 / f64::from(obs.quality.confidence.max(0.05)) * if single { 2.0 } else { 1.0 };
+                let r = pred.cov_noise.map(|row| row.map(|v| v * k));
+                self.filter.update(t, pred.pos, r);
+                out.debug.raw_gaze = Some([pred.pos[0] as f32, pred.pos[1] as f32]);
+                let conf = (obs.quality.confidence / (1.0 + 0.5 * (pred.extrapolation as f32 - 1.0))).clamp(0.0, 1.0);
+                self.last_meas = Some((t, conf, pred.cov_bias));
+                if let Some((x, p)) = self.filter.estimate() {
+                    out.gaze = estimate(x, p, pred.cov_bias, conf, t);
+                }
+                return;
             }
-            return;
         }
         if let Some((t0, c0, bias)) = self.last_meas
             && t - t0 <= f64::from(self.config.max_coast_seconds)
             && let Some((x, p)) = self.filter.predict(t)
         {
-            let conf = c0 * (-((t - t0) as f32) / 0.2).exp();
-            out.gaze = Some(estimate(x, p, bias, conf, t));
+            let age = (t - t0).max(0.0) as f32;
+            let conf = (c0 * (-age / 0.2).exp()).clamp(0.0, 1.0);
+            out.gaze = estimate(x, p, bias, conf, t);
         }
     }
 }
 
-fn estimate(x: [f64; 2], p: [[f64; 2]; 2], bias: [[f64; 2]; 2], confidence: f32, t: f64) -> GazeEstimate {
+/// Final gaze estimate; `None` unless every number is finite and the covariance is
+/// positive definite (nothing non-finite may reach the renderer).
+fn estimate(x: [f64; 2], p: [[f64; 2]; 2], bias: [[f64; 2]; 2], confidence: f32, t: f64) -> Option<GazeEstimate> {
     let c = |i: usize, j: usize| (p[i][j] + bias[i][j]) as f32;
-    GazeEstimate {
+    let cov = [[c(0, 0), 0.5 * (c(0, 1) + c(1, 0))], [0.5 * (c(0, 1) + c(1, 0)), c(1, 1)]];
+    let ok = x.iter().all(|v| v.is_finite())
+        && cov.iter().flatten().all(|v| v.is_finite())
+        && cov[0][0] > 0.0
+        && cov[1][1] > 0.0
+        && cov[0][0] * cov[1][1] - cov[0][1] * cov[1][0] > 0.0
+        && confidence.is_finite()
+        && t.is_finite();
+    ok.then(|| GazeEstimate {
         pos: [x[0].clamp(-0.5, 1.5) as f32, x[1].clamp(-0.5, 1.5) as f32],
-        cov: [[c(0, 0), c(0, 1)], [c(1, 0), c(1, 1)]],
-        confidence,
+        cov,
+        confidence: confidence.clamp(0.0, 1.0),
         timestamp: t,
-    }
+    })
 }
 
 /// WebGazer-style appearance: each eye patch around its reference position, resampled

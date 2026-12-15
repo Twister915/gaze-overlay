@@ -25,6 +25,20 @@ struct Sim {
     /// Multipliers for: translation sway, distance sway, head-turn coordination,
     /// rotation sway, roll.
     motion: [f32; 5],
+    /// Amplitude of a time-varying side light (multiplicative, smooth step across the
+    /// face, like a game screen lighting one side) applied to the rendered frames.
+    side_light: f32,
+}
+
+/// Multiplies `img` by `1 + s·tanh(2u)`, `u` = horizontal distance from `cx` in face
+/// units: smooth, non-linear and multiplicative (it scales the texture too), so not
+/// something a plane-compensated match cancels exactly.
+fn side_light(img: &mut GrayImage, s: f32, cx: f32, unit: f32) {
+    let w = img.width as usize;
+    for (i, v) in img.data.iter_mut().enumerate() {
+        let u = ((i % w) as f32 - cx) / unit;
+        *v = (f32::from(*v) * (1.0 + s * (2.0 * u).tanh())).round().clamp(0.0, 255.0) as u8;
+    }
 }
 
 impl Sim {
@@ -43,6 +57,7 @@ impl Sim {
             blink_left: 0,
             blink_prob: 0.0,
             motion: [1.0; 5],
+            side_light: 0.0,
         }
     }
 
@@ -79,7 +94,12 @@ impl Sim {
             params.eye_open = if self.blink_left == 2 { 0.0 } else { 0.3 };
             self.blink_left -= 1;
         }
-        let (img, truth) = render_face(&params, &self.opts, &mut self.rng);
+        let (mut img, truth) = render_face(&params, &self.opts, &mut self.rng);
+        if self.side_light != 0.0 {
+            // Slowly changing scene light: swings from one side to the other.
+            let s = self.side_light * (0.9 * self.t as f32).sin();
+            side_light(&mut img, s, params.center[0], params.ipd_px);
+        }
         let face = (self.frame % 3 == 0).then(|| {
             let b = truth.face_box;
             let s = 1.0 + 0.03 * self.rng.normal();
@@ -234,13 +254,28 @@ fn run_end_to_end(scene: Scene, seed: u64, moving: bool) -> (gaze_core::Calibrat
 ///
 /// The coverage band is wide because 16 targets give only ~16 independent
 /// systematic errors (the per-frame noise is averaged by the filter).
+///
+/// These single-seed thresholds are not evidence on their own (see the seed sweeps
+/// below); they are regression tripwires for the seeds they run.
 fn check(report: &gaze_core::CalibrationReport, ev: &Eval, max_loto: f32, max_mean: f64, max_median: f64) {
     assert!(report.mean_error < max_loto, "calibration (LOTO) error {}", report.mean_error);
     assert!(ev.with_gaze as f64 >= 0.9 * ev.frames as f64, "gaze missing too often");
     assert!(ev.mean_err < max_mean, "held-out mean error {}", ev.mean_err);
     assert!(ev.median_err < max_median, "held-out median error {}", ev.median_err);
-    // Probability mass inside the 2-sigma ellipse of a 2-D Gaussian is 86.5%.
-    assert!((0.72..=0.97).contains(&ev.coverage_2sigma), "2-sigma coverage {}", ev.coverage_2sigma);
+    check_uncertainty(ev);
+}
+
+/// Probability mass inside the 2-sigma ellipse of a 2-D Gaussian is 86.5%; the
+/// lower bound catches over-confidence. There is no upper coverage bound any more:
+/// the covariance is deliberately conservative (bias covariance from leave-one-target-
+/// out residuals, which include extrapolating every edge target, while the held-out
+/// targets are interior), and 16 targets often all fall inside (coverage 1.0 on 13 of
+/// 30 seeds measured). Instead an upper bound on the reported spread catches gross
+/// over-inflation: for a well-calibrated isotropic Gaussian the mean per-axis sigma is
+/// 0.8x the mean 2-D error; measured 0.76-2.43x over the 20 seeds of the sweeps below.
+fn check_uncertainty(ev: &Eval) {
+    assert!(ev.coverage_2sigma >= 0.72, "2-sigma coverage {}", ev.coverage_2sigma);
+    assert!(ev.mean_sigma < 3.0 * ev.mean_err, "sigma {} vs error {}: over-inflated", ev.mean_sigma, ev.mean_err);
 }
 
 #[test]
@@ -263,6 +298,76 @@ fn end_to_end_720p_moving_head() {
 fn end_to_end_720p_still_head() {
     let (report, ev) = run_end_to_end(Scene::webcam_720p(), 3, false);
     check(&report, &ev, 0.05, 0.06, 0.05);
+}
+
+/// The single-seed tests above can be passed by a lucky seed. Before the
+/// raw-coefficient priors, 7 of these 10 seeds had 480p held-out mean errors of
+/// 0.11-0.73 (the single-seed bound is 0.09), five of them with 2-sigma coverage of
+/// 0-0.18 (spurious head-pose coefficients extrapolating once the head moved), while
+/// their LOTO errors all looked fine (0.046-0.056).
+///
+/// Bounds: every seed below 0.1 (the worst measured: 0.087 at 480p, 0.077 at 720p),
+/// the average below 0.07 (measured 0.056 and 0.059); before the priors the 480p
+/// average was 0.27 and the 720p one 0.084 with a worst seed of 0.139.
+fn seed_sweep(scene: Scene) {
+    let mut rows = Vec::new();
+    for seed in 1..=10 {
+        let (report, ev) = run_end_to_end(scene, seed, true);
+        rows.push((seed, report.mean_error, ev));
+    }
+    for (seed, loto, ev) in &rows {
+        eprintln!(
+            "seed {seed:2}: LOTO {loto:.4} held-out {:.4} coverage {:.3} sigma/err {:.2} gaze {}/{}",
+            ev.mean_err,
+            ev.coverage_2sigma,
+            ev.mean_sigma / ev.mean_err,
+            ev.with_gaze,
+            ev.frames
+        );
+    }
+    let avg = rows.iter().map(|r| r.2.mean_err).sum::<f64>() / rows.len() as f64;
+    eprintln!("average held-out mean error {avg:.4}");
+    for (seed, _, ev) in &rows {
+        assert!(ev.mean_err < 0.1, "seed {seed}: held-out mean error {}", ev.mean_err);
+        assert!(ev.with_gaze as f64 >= 0.9 * ev.frames as f64, "seed {seed}: gaze missing too often");
+        check_uncertainty(ev);
+    }
+    assert!(avg < 0.07, "average held-out error {avg}");
+}
+
+#[test]
+#[ignore]
+fn end_to_end_480p_seed_sweep() {
+    seed_sweep(Scene::webcam_480p());
+}
+
+#[test]
+#[ignore]
+fn end_to_end_720p_seed_sweep() {
+    seed_sweep(Scene::webcam_720p());
+}
+
+/// Calibrated under steady light, used under a strong side light that swings across
+/// the face (a game screen lighting one side; multiplicative and non-linear, ±50%).
+/// With plain zero-mean NCC the anchor was lost on half the frames (gaze on 133/267,
+/// mean error 0.13); with the plane-compensated match: 267/267, 0.069 (0.054 without
+/// the light). The error bound is the unlit test's. Coverage is not asserted: it
+/// falls to 0.56, because nothing in the covariance models lighting (pupil and nose
+/// positions shift under the light).
+#[test]
+#[ignore]
+fn end_to_end_480p_changing_side_light() {
+    let mut sim = Sim::new(Scene::webcam_480p(), 1, 4.0);
+    let (mut tracker, report) = calibrate(&mut sim, 30, 12);
+    eprintln!("calibration LOTO {:.4}", report.mean_error);
+    sim.side_light = 0.5;
+    let ev = evaluate(&mut sim, &mut tracker, 16, 30, 12);
+    eprintln!(
+        "side light ±50%: held-out mean err {:.4} median {:.4}, coverage {:.3}, gaze on {}/{} frames",
+        ev.mean_err, ev.median_err, ev.coverage_2sigma, ev.with_gaze, ev.frames
+    );
+    assert!(ev.with_gaze as f64 >= 0.9 * ev.frames as f64, "gaze on {}/{}", ev.with_gaze, ev.frames);
+    assert!(ev.mean_err < 0.09, "held-out mean error {}", ev.mean_err);
 }
 
 /// Tracking continues without face boxes, follows head motion, and the pupils land
@@ -299,7 +404,7 @@ fn tracks_without_face_boxes_and_detects_blinks() {
     }
     assert!(last.unwrap().observation.unwrap().features.eye_offset[0].abs() < 0.02);
 
-    // Blink: closed eyes â†’ blink flag, zero confidence, no observation; tracking holds.
+    // Blink: closed eyes → blink flag, zero confidence, no observation; tracking holds.
     let head = HeadPose {
         position_cm: [2.0, 4.0, 55.0],
         ..HeadPose::default()
@@ -361,7 +466,36 @@ fn timing_per_frame_720p() {
     let p95 = times[(times.len() as f64 * 0.95) as usize];
     let max = times[times.len() - 1];
     eprintln!("per-frame time at 1280x720: mean {mean:.3} ms, p95 {p95:.3} ms, max {max:.3} ms ({gaze}/{} with gaze)", frames.len());
+
+    // The expensive states: the anchor lost while the face detector keeps reporting a
+    // box (wide re-search of the stored reference on every box), and no face at all.
+    // The face leaves the picture: textured junk with a face box on every 3rd frame.
+    let mut rng = Rng::new(5);
+    let (w, h) = (1280usize, 720usize);
+    let junk = GrayImage {
+        width: w as u32,
+        height: h as u32,
+        data: (0..w * h).map(|_| (128.0 + 40.0 * rng.normal()).clamp(0.0, 255.0) as u8).collect(),
+    };
+    let fb = frames.iter().find_map(|f| f.1).expect("a face box");
+    let mut lost = Vec::new();
+    let mut t = frames.last().unwrap().2;
+    let mut states = std::collections::BTreeMap::new();
+    for k in 0..120 {
+        t += 1.0 / 30.0;
+        let b = (k % 3 == 0).then_some(fb);
+        let start = std::time::Instant::now();
+        let out = tracker.process(&junk, b, t);
+        lost.push(start.elapsed().as_secs_f64() * 1000.0);
+        *states.entry(format!("{:?}", out.state)).or_insert(0) += 1;
+    }
+    lost.sort_by(f64::total_cmp);
+    let lmean = lost.iter().sum::<f64>() / lost.len() as f64;
+    let lp95 = lost[(lost.len() as f64 * 0.95) as usize];
+    let lmax = lost[lost.len() - 1];
+    eprintln!("lost/re-search frames at 1280x720: mean {lmean:.3} ms, p95 {lp95:.3} ms, max {lmax:.3} ms, states {states:?}");
     if !cfg!(debug_assertions) {
         assert!(p95 < 4.0, "p95 {p95} ms");
+        assert!(lp95 < 4.0, "lost-state p95 {lp95} ms");
     }
 }

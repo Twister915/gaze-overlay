@@ -129,7 +129,9 @@ impl GazeFilter {
 
     fn grow(&mut self, t: f64) {
         let q = f64::from(self.cfg.process_noise).powi(2);
-        if let Some(s) = self.state.as_mut() {
+        if let Some(s) = self.state.as_mut()
+            && t.is_finite()
+        {
             let dt = (t - s.t).clamp(0.0, 2.0);
             s.p[0][0] += q * dt;
             s.p[1][1] += q * dt;
@@ -145,7 +147,12 @@ impl GazeFilter {
     }
 
     /// Feeds measurement `z` with covariance `r` taken at time `t`.
+    /// A non-finite `t`, `z` or `r` is ignored (reported as [`FilterEvent::Held`]) so
+    /// that it cannot poison the state.
     pub fn update(&mut self, t: f64, z: [f64; 2], r: [[f64; 2]; 2]) -> FilterEvent {
+        if !(t.is_finite() && z.iter().chain(r.iter().flatten()).all(|v| v.is_finite())) {
+            return FilterEvent::Held;
+        }
         let fresh = State {
             x: z,
             p: r,

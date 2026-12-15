@@ -4,14 +4,14 @@
 //! the held-out residuals.
 //!
 //! The covariance is split in two parts, because they behave differently over time:
-//! * `cov_bias` â€” the covariance of each target's *mean* held-out residual: the
+//! * `cov_bias` — the covariance of each target's *mean* held-out residual: the
 //!   systematic error of the mapping at a screen location, which no temporal
 //!   averaging removes;
-//! * `cov_noise` â€” the pooled within-target scatter of single-frame residuals: the
+//! * `cov_noise` — the pooled within-target scatter of single-frame residuals: the
 //!   frame-to-frame noise the temporal filter averages down.
 //!
 //! The systematic part is modelled as `CÂ·(1 + h)`, where `h` is the leverage of the
-//! (eye + head) feature vector under the calibration's design (â‰ˆ squared Mahalanobis
+//! (eye + head) feature vector under the calibration's design (≈ squared Mahalanobis
 //! distance from the calibrated poses / gaze range divided by the number of targets).
 //! `C` is estimated from the LOTO residuals, each divided by `1 + h` of its held-out
 //! target, so corner targets (which are extrapolated when left out) do not inflate the
@@ -45,6 +45,11 @@ pub struct CalibrationConfig {
     /// `fit` fails with [`CalibrationError::TooInaccurate`] if the held-out mean
     /// error (normalized screen units) exceeds this.
     pub max_mean_error: f32,
+    /// Use the nose-parallax (head yaw/pitch) inputs. `false` fits the head models
+    /// with those coefficients pinned to zero, for users whose nose anchor is
+    /// unreliable (the term amplifies nose-anchor jitter ≈10-20x; see
+    /// [`crate::TrackerConfig::parallax_gain`] for the run-time switch).
+    pub use_parallax: bool,
 }
 
 impl Default for CalibrationConfig {
@@ -58,6 +63,7 @@ impl Default for CalibrationConfig {
             feature_sets: FeatureSet::ALL.to_vec(),
             simplicity_tolerance: 0.05,
             max_mean_error: 0.2,
+            use_parallax: true,
         }
     }
 }
@@ -120,7 +126,7 @@ pub enum CalibrationError {
 /// Overall verdict for the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalibrationQuality {
-    /// Held-out mean error < 0.04 (â‰ˆ 2.4 cm on a 60 cm wide screen).
+    /// Held-out mean error < 0.04 (≈ 2.4 cm on a 60 cm wide screen).
     Good,
     /// < 0.08.
     Fair,
@@ -141,7 +147,7 @@ pub struct TargetReport {
     pub used: bool,
     /// Mean held-out (LOTO) error of its frames, normalized units (NaN if unused).
     pub mean_error: f32,
-    /// Mean held-out residual (prediction âˆ’ target), normalized units.
+    /// Mean held-out residual (prediction − target), normalized units.
     pub bias: [f32; 2],
 }
 
@@ -198,7 +204,7 @@ pub(crate) struct Domain {
     /// `(Z^T W Z + Î» T I)^-1`, row-major.
     pub minv: Vec<f64>,
     /// Expected leverage contributed by single-frame feature noise (subtracted at run
-    /// time so that a typical frame at a calibrated pose has `h â‰ˆ 0`-ish leverage).
+    /// time so that a typical frame at a calibrated pose has `h ≈ 0`-ish leverage).
     pub noise_leverage: f64,
 }
 
@@ -211,6 +217,8 @@ impl Domain {
     /// With Î» = 0.5 a feature `k` standard deviations outside the calibrated mean adds
     /// roughly `kÂ² / (1.5 T)` to the leverage.
     const LAMBDA: f64 = 0.5;
+    /// Upper bound of the extrapolation inflation (standard deviation × 100).
+    const MAX_INFLATION: f64 = 1e4;
 
     fn leverage(&self, x: &[f64]) -> f64 {
         let z: Vec<f64> = x
@@ -227,9 +235,16 @@ impl Domain {
         quad_form(&self.minv, &z)
     }
 
-    /// Variance inflation `1 + h` (noise-corrected) for a feature vector.
+    /// Variance inflation `1 + h` (noise-corrected) for a feature vector, capped at
+    /// [`Domain::MAX_INFLATION`] (beyond which the systematic part is anyway far wider
+    /// than the screen) so that absurd feature values cannot overflow the `f32`
+    /// covariance handed to the renderer. Non-finite input gives the cap.
     fn inflation(&self, x: &[f64]) -> f64 {
-        1.0 + (self.leverage(x) - self.noise_leverage).max(0.0)
+        let h = self.leverage(x) - self.noise_leverage;
+        if h.is_nan() {
+            return Self::MAX_INFLATION;
+        }
+        (1.0 + h.max(0.0)).min(Self::MAX_INFLATION)
     }
 }
 
@@ -313,9 +328,30 @@ impl Calibration {
 
     /// Maps features to a screen position with its uncertainty.
     pub fn predict(&self, f: &Features) -> Prediction {
+        self.predict_adjusted(f, 1.0, f32::INFINITY)
+    }
+
+    /// [`Calibration::predict`] with the nose-parallax (head rotation) term of the
+    /// mapping scaled by `parallax_gain` (0 = off: the parallax inputs are treated as
+    /// being at their calibration mean) and then clamped to ±`max_parallax_shift`
+    /// normalized screen units per axis.
+    pub(crate) fn predict_adjusted(&self, f: &Features, parallax_gain: f32, max_parallax_shift: f32) -> Prediction {
         let mut x = Vec::with_capacity(self.feature_set.dim());
         self.feature_set.build(f, &mut x);
-        let pos = self.model.predict(&x);
+        let mut pos = self.model.predict(&x);
+        if let Some(idx) = self.feature_set.parallax_inputs()
+            && (parallax_gain != 1.0 || max_parallax_shift.is_finite())
+        {
+            let gain = if parallax_gain.is_finite() { f64::from(parallax_gain.max(0.0)) } else { 1.0 };
+            let cap = if max_parallax_shift.is_nan() { f64::INFINITY } else { f64::from(max_parallax_shift.max(0.0)) };
+            for o in 0..2 {
+                let c: f64 = idx
+                    .iter()
+                    .map(|&j| self.model.coef[j][o] * (x[j] - self.model.mean[j]) / self.model.scale[j])
+                    .sum();
+                pos[o] += (gain * c).clamp(-cap, cap) - c;
+            }
+        }
         let mut g = Vec::with_capacity(Domain::SET.dim());
         Domain::SET.build(f, &mut g);
         let infl = self.domain.inflation(&g);
@@ -347,6 +383,11 @@ pub struct CalibrationBuilder {
     config: CalibrationConfig,
     groups: Vec<Group>,
 }
+
+/// Reference residual standard deviation (normalized screen units) that converts the
+/// raw-coefficient priors of [`FeatureSet::prior_sd`] into ridge precisions. Roughly
+/// the per-frame residual of a good calibration.
+const PRIOR_RESIDUAL_SD: f64 = 0.05;
 
 /// Prepared (standardised) normal equations for one training subset.
 struct Normal {
@@ -419,24 +460,45 @@ fn prepare(x: &[f64], p: usize, y: &[[f64; 2]], w: &[f64], rows: &[usize], floor
 }
 
 impl Normal {
-    /// Cholesky factor of `A + lambda * wsum * diag(pen)` (`pen = None`: identity).
-    fn factor(&self, lambda: f64, pen: Option<&[f64]>) -> Option<Vec<f64>> {
+    /// Cholesky factor of `A + lambda * wsum * diag(pen) + diag(extra)` (`pen = None`:
+    /// identity, `extra = None`: zero).
+    fn factor(&self, lambda: f64, pen: Option<&[f64]>, extra: Option<&[f64]>) -> Option<Vec<f64>> {
         let p = self.p;
         let mut m = self.a.clone();
         for j in 0..p {
             let k = pen.map_or(1.0, |v| v[j]);
-            m[j * p + j] += lambda * self.wsum * k + 1e-12;
+            let e = extra.map_or(0.0, |v| v[j]);
+            m[j * p + j] += lambda * self.wsum * k + e + 1e-12;
         }
         cholesky(&mut m, p).then_some(m)
     }
 
+    /// Absolute (lambda-independent) prior precision on each standardised coefficient
+    /// from a prior standard deviation on the *raw* coefficient (screen units per
+    /// feature unit; infinite = no prior): `(PRIOR_RESIDUAL_SD / (sd_j * scale_j))^2`.
+    fn prior_precision(&self, prior_sd: &[f64]) -> Vec<f64> {
+        prior_sd
+            .iter()
+            .zip(&self.scale)
+            .map(|(&sd, &s)| {
+                if sd.is_finite() && sd > 0.0 {
+                    (PRIOR_RESIDUAL_SD / (sd * s)).powi(2)
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
     /// Ridge solution with per-output penalty multipliers (`pen[0]` for screen x,
-    /// `pen[1]` for screen y).
-    fn solve(&self, lambda: f64, pen: &[Vec<f64>; 2]) -> Option<LinearModel> {
+    /// `pen[1]` for screen y) and per-output absolute priors on the raw coefficients
+    /// (see [`FeatureSet::prior_sd`]).
+    fn solve(&self, lambda: f64, pen: &[Vec<f64>; 2], prior_sd: &[Vec<f64>; 2]) -> Option<LinearModel> {
         let p = self.p;
         let mut cols = [Vec::new(), Vec::new()];
         for (o, col) in cols.iter_mut().enumerate() {
-            let l = self.factor(lambda, Some(&pen[o]))?;
+            let extra = self.prior_precision(&prior_sd[o]);
+            let l = self.factor(lambda, Some(&pen[o]), Some(&extra))?;
             let mut c: Vec<f64> = self.b.iter().map(|v| v[o]).collect();
             chol_solve(&l, p, &mut c);
             *col = c;
@@ -458,6 +520,46 @@ impl Normal {
 struct Design {
     p: usize,
     x: Vec<f64>,
+}
+
+/// Per-target cleaning (median/MAD of the eye offset): kept samples and the total
+/// number rejected (including those rejected on entry).
+fn clean_group<'a>(g: &'a Group, cfg: &CalibrationConfig) -> (Vec<&'a Features>, usize) {
+    let mut kept: Vec<&Features> = Vec::new();
+    let mut rejected = g.rejected;
+    if !g.samples.is_empty() {
+        let mut xs: Vec<f32> = g.samples.iter().map(|f| f.gaze_offset[0]).collect();
+        let mut ys: Vec<f32> = g.samples.iter().map(|f| f.gaze_offset[1]).collect();
+        let (mx, sx) = robust_center_scale(&mut xs);
+        let (my, sy) = robust_center_scale(&mut ys);
+        let (sx, sy) = (sx.max(0.002), sy.max(0.002));
+        for f in &g.samples {
+            let zx = (f.gaze_offset[0] - mx).abs() / sx;
+            let zy = (f.gaze_offset[1] - my).abs() / sy;
+            if zx <= cfg.outlier_z && zy <= cfg.outlier_z {
+                kept.push(f);
+            } else {
+                rejected += 1;
+            }
+        }
+    }
+    (kept, rejected)
+}
+
+/// Raw-coefficient priors for `set` under `cfg` (parallax pinned to zero when
+/// [`CalibrationConfig::use_parallax`] is off).
+fn priors(cfg: &CalibrationConfig, set: FeatureSet) -> [Vec<f64>; 2] {
+    let mut p = set.prior_sd();
+    if !cfg.use_parallax
+        && let Some(idx) = set.parallax_inputs()
+    {
+        for axis in &mut p {
+            for &j in &idx {
+                axis[j] = 1e-6;
+            }
+        }
+    }
+    p
 }
 
 fn robust_center_scale(v: &mut [f32]) -> (f32, f32) {
@@ -495,6 +597,10 @@ impl CalibrationBuilder {
                 got: obs.reference_id,
             });
         }
+        if !target.iter().all(|v| v.is_finite()) {
+            // Cannot form a group (NaN never matches); ignore.
+            return Ok(());
+        }
         let idx = match self
             .groups
             .iter()
@@ -511,9 +617,19 @@ impl CalibrationBuilder {
             }
         };
         let g = &mut self.groups[idx];
+        // Every input of every feature set must be finite: one NaN head feature would
+        // otherwise make every candidate model non-finite and the whole fit
+        // `Degenerate`.
+        let f = &obs.features;
         let ok = !obs.quality.blink
             && obs.quality.confidence >= self.config.min_confidence
-            && obs.features.gaze_offset.iter().all(|v| v.is_finite());
+            && f.gaze_offset
+                .iter()
+                .chain(&f.head_position)
+                .chain(&f.parallax)
+                .chain(&[f.log_scale, f.roll])
+                .chain(&f.appearance)
+                .all(|v| v.is_finite());
         if ok {
             g.samples.push(obs.features.clone());
         } else {
@@ -540,6 +656,52 @@ impl CalibrationBuilder {
         self.groups.retain(|g| g.target != target);
     }
 
+    /// Nested leave-one-target-out error (normalized screen units): for each usable
+    /// target the *whole* fit — feature-set and ridge-strength selection included — is
+    /// repeated without it, and its cleaned frames are predicted. Unlike
+    /// [`CalibrationReport::mean_error`], whose held-out residuals are also the ones
+    /// the model was selected on (on synthetic data ≈6-20% optimistic), this is an
+    /// honest estimate for the fitting procedure. Costs about one [`Self::fit`] per
+    /// target; `None` when no fold can be fitted.
+    pub fn nested_loto_error(&self) -> Option<f32> {
+        let cfg = CalibrationConfig {
+            max_mean_error: f32::INFINITY,
+            ..self.config.clone()
+        };
+        let mut errs = Vec::new();
+        for (gi, g) in self.groups.iter().enumerate() {
+            let (kept, _) = clean_group(g, &cfg);
+            if kept.len() < cfg.min_samples_per_target {
+                continue;
+            }
+            let sub = CalibrationBuilder {
+                reference: self.reference.clone(),
+                config: cfg.clone(),
+                groups: self
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != gi)
+                    .map(|(_, g)| g.clone())
+                    .collect(),
+            };
+            let Ok((cal, _)) = sub.fit() else {
+                continue;
+            };
+            let t = [f64::from(g.target[0]), f64::from(g.target[1])];
+            let e = kept
+                .iter()
+                .map(|f| {
+                    let p = cal.predict(f).pos;
+                    (p[0] - t[0]).hypot(p[1] - t[1])
+                })
+                .sum::<f64>()
+                / kept.len() as f64;
+            errs.push(e);
+        }
+        (!errs.is_empty()).then(|| (errs.iter().sum::<f64>() / errs.len() as f64) as f32)
+    }
+
     /// Fits the calibration. See the module docs for the method.
     pub fn fit(&self) -> Result<(Calibration, CalibrationReport), CalibrationError> {
         let cfg = &self.config;
@@ -547,24 +709,7 @@ impl CalibrationBuilder {
         let mut reports: Vec<TargetReport> = Vec::new();
         let mut clean: Vec<(usize, Vec<&Features>)> = Vec::new();
         for (gi, g) in self.groups.iter().enumerate() {
-            let mut kept: Vec<&Features> = Vec::new();
-            let mut rejected = g.rejected;
-            if !g.samples.is_empty() {
-                let mut xs: Vec<f32> = g.samples.iter().map(|f| f.gaze_offset[0]).collect();
-                let mut ys: Vec<f32> = g.samples.iter().map(|f| f.gaze_offset[1]).collect();
-                let (mx, sx) = robust_center_scale(&mut xs);
-                let (my, sy) = robust_center_scale(&mut ys);
-                let (sx, sy) = (sx.max(0.002), sy.max(0.002));
-                for f in &g.samples {
-                    let zx = (f.gaze_offset[0] - mx).abs() / sx;
-                    let zy = (f.gaze_offset[1] - my).abs() / sy;
-                    if zx <= cfg.outlier_z && zy <= cfg.outlier_z {
-                        kept.push(f);
-                    } else {
-                        rejected += 1;
-                    }
-                }
-            }
+            let (kept, rejected) = clean_group(g, cfg);
             let used = kept.len() >= cfg.min_samples_per_target;
             reports.push(TargetReport {
                 target: g.target,
@@ -621,12 +766,13 @@ impl CalibrationBuilder {
             let d = build(set);
             let floors = set.std_floors();
             let pen = set.penalties();
+            let prior = priors(cfg, set);
             let mut resid = vec![vec![[f64::NAN; 2]; n]; cfg.lambdas.len()];
             for t in 0..t_count {
                 let train: Vec<usize> = (0..n).filter(|&i| group_of[i] != t).collect();
                 let ne = prepare(&d.x, d.p, &y, &w, &train, &floors);
                 for (li, &lam) in cfg.lambdas.iter().enumerate() {
-                    if let Some(m) = ne.solve(lam, &pen) {
+                    if let Some(m) = ne.solve(lam, &pen, &prior) {
                         for &i in &rows_of[t] {
                             let pr = m.predict(&d.x[i * d.p..(i + 1) * d.p]);
                             resid[li][i] = [pr[0] - y[i][0], pr[1] - y[i][1]];
@@ -683,7 +829,7 @@ impl CalibrationBuilder {
         let dfloors = Domain::SET.std_floors();
         let domain_from = |rows: &[usize]| -> Option<Domain> {
             let ne = prepare(&dd.x, dd.p, &y, &w, rows, &dfloors);
-            let l = ne.factor(Domain::LAMBDA, None)?;
+            let l = ne.factor(Domain::LAMBDA, None, None)?;
             Some(Domain {
                 mean: ne.mean.clone(),
                 scale: ne.scale.clone(),
@@ -809,7 +955,9 @@ impl CalibrationBuilder {
         // 6. Final model on all targets.
         let d = build(set);
         let ne = prepare(&d.x, d.p, &y, &w, &all, &set.std_floors());
-        let model = ne.solve(lambda, &set.penalties()).ok_or(CalibrationError::Degenerate)?;
+        let model = ne
+            .solve(lambda, &set.penalties(), &priors(cfg, set))
+            .ok_or(CalibrationError::Degenerate)?;
 
         tracing::info!(
             feature_set = set.name(),
@@ -937,7 +1085,7 @@ pub(crate) mod tests {
             let err = (p.pos[0] - f64::from(t[0])).hypot(p.pos[1] - f64::from(t[1]));
             assert!(err < 0.03, "err {err}");
         }
-        // Far outside the calibrated head range â†’ inflated covariance.
+        // Far outside the calibrated head range → inflated covariance.
         let far = Features {
             gaze_offset: [0.0, 0.0],
             head_position: [3.0, 0.0],
@@ -952,6 +1100,175 @@ pub(crate) mod tests {
             b.clone().add_sample([0.5, 0.5], &obs(&other, Features::default(), 1.0)),
             Err(CalibrationError::ReferenceMismatch { .. })
         ));
+    }
+
+    /// Samples whose screen position is a fixed function of the eye offset plus,
+    /// optionally, extra structure; returns the fitted calibration and report.
+    fn fit_with(
+        cfg: CalibrationConfig,
+        seed: u64,
+        mut make: impl FnMut(&mut Rng, [f32; 2]) -> Features,
+    ) -> (CalibrationBuilder, Result<(Calibration, CalibrationReport), CalibrationError>) {
+        let reference = dummy_reference();
+        let mut b = CalibrationBuilder::new(reference.clone(), cfg);
+        let mut rng = Rng::new(seed);
+        for t in default_targets() {
+            for _ in 0..15 {
+                let f = make(&mut rng, t);
+                b.add_sample(t, &obs(&reference, f, 1.0)).unwrap();
+            }
+        }
+        let r = b.fit();
+        (b, r)
+    }
+
+    /// Regression: head features drifting in step with the target order (slow sway
+    /// during the calibration) used to be fitted as large gaze predictors when cross-
+    /// validation chose a tiny lambda; with the raw-coefficient priors they stay small.
+    #[test]
+    fn confounded_head_drift_is_not_fitted_as_gaze() {
+        let mut k = 0usize;
+        let (_, r) = fit_with(CalibrationConfig::default(), 21, |rng, t| {
+            k += 1;
+            // Slow sway: depends on time (sample index), and the targets are shown in
+            // a fixed order, so it correlates with the target sequence.
+            let phase = k as f32 / 15.0;
+            Features {
+                gaze_offset: [
+                    (t[0] - 0.5) / 6.0 + 0.003 * rng.normal(),
+                    // A systematic, target-order-correlated vertical error that the
+                    // sway could "explain" within the calibration.
+                    (t[1] - 0.5) / 9.0 + 0.004 * (0.45 * phase).sin() + 0.003 * rng.normal(),
+                ],
+                log_scale: 0.02 * (0.45 * phase).sin(),
+                roll: 0.02 * (0.37 * phase + 1.0).sin(),
+                head_position: [0.1 * (0.31 * phase).sin(), 0.1 * (0.45 * phase).sin()],
+                ..Features::default()
+            }
+        });
+        let (cal, _) = r.unwrap();
+        let names = cal.feature_set().input_names();
+        for (name, c) in names.iter().zip(cal.coefficients()) {
+            let limit = match name.as_str() {
+                "log_scale" => [1.0, 3.0],
+                "roll" => [1.5, 1.0],
+                "head_x" | "head_y" => [1.0, 1.0],
+                _ => [f64::INFINITY; 2],
+            };
+            assert!(c[0].abs() <= limit[0] && c[1].abs() <= limit[1], "{name}: {c:?}");
+        }
+    }
+
+    /// The appearance feature set is selectable: when only the eye patches carry the
+    /// gaze (the eye offsets are noise) cross-validation picks it and it predicts.
+    #[test]
+    fn appearance_model_is_selected_when_it_carries_the_signal() {
+        let basis: Vec<[f32; 2]> = {
+            let mut rng = Rng::new(5);
+            (0..crate::features::APPEARANCE_LEN).map(|_| [rng.normal(), rng.normal()]).collect()
+        };
+        let app = |rng: &mut Rng, t: [f32; 2]| -> Vec<f32> {
+            basis
+                .iter()
+                .map(|b| b[0] * (t[0] - 0.5) * 2.0 + b[1] * (t[1] - 0.5) * 2.0 + 0.05 * rng.normal())
+                .collect()
+        };
+        let (_, r) = fit_with(CalibrationConfig::default(), 6, |rng, t| Features {
+            gaze_offset: [0.02 * rng.normal(), 0.02 * rng.normal()],
+            appearance: app(rng, t),
+            ..Features::default()
+        });
+        let (cal, rep) = r.unwrap();
+        assert_eq!(cal.feature_set(), FeatureSet::EyesHeadAppearance, "{:?}", rep.candidates);
+        assert!(rep.mean_error < 0.05, "{}", rep.mean_error);
+        let mut rng = Rng::new(77);
+        for _ in 0..10 {
+            let t = [rng.range(0.1, 0.9), rng.range(0.1, 0.9)];
+            let f = Features {
+                appearance: app(&mut rng, t),
+                ..Features::default()
+            };
+            let p = cal.predict(&f).pos;
+            assert!((p[0] - f64::from(t[0])).hypot(p[1] - f64::from(t[1])) < 0.08, "{p:?} vs {t:?}");
+        }
+    }
+
+    /// `use_parallax: false` pins the parallax coefficients to zero; the run-time gain
+    /// and cap act on exactly that term.
+    #[test]
+    fn parallax_can_be_disabled_and_capped() {
+        let make = |rng: &mut Rng, t: [f32; 2]| {
+            let yaw = 0.01 * (t[0] - 0.5) + 0.004 * rng.normal();
+            Features {
+                // The eyes see target + head rotation; parallax sees the rotation.
+                gaze_offset: [(t[0] - 0.5) / 6.0 - 0.6 * yaw + 0.002 * rng.normal(), (t[1] - 0.5) / 9.0],
+                parallax: [0.2 * yaw, 0.0],
+                ..Features::default()
+            }
+        };
+        let (_, on) = fit_with(CalibrationConfig::default(), 8, make);
+        let (on, _) = on.unwrap();
+        let px_on = on.coefficients()[6][0];
+        assert!(px_on.abs() > 1.0, "parallax used: {px_on}");
+        let (_, off) = fit_with(
+            CalibrationConfig {
+                use_parallax: false,
+                feature_sets: vec![FeatureSet::EyesHead],
+                ..CalibrationConfig::default()
+            },
+            8,
+            make,
+        );
+        let (off, _) = off.unwrap();
+        assert!(off.coefficients()[6][0].abs() < 1e-3 && off.coefficients()[7][1].abs() < 1e-3);
+
+        let f = Features {
+            parallax: [0.05, 0.0],
+            ..Features::default()
+        };
+        let full = on.predict(&f).pos;
+        let none = on.predict_adjusted(&f, 0.0, f32::INFINITY).pos;
+        let half = on.predict_adjusted(&f, 0.5, f32::INFINITY).pos;
+        let capped = on.predict_adjusted(&f, 1.0, 0.01).pos;
+        let term = full[0] - none[0];
+        assert!(term.abs() > 0.05, "term {term}");
+        assert!((half[0] - none[0] - 0.5 * term).abs() < 1e-9);
+        assert!((capped[0] - none[0] - 0.01 * term.signum()).abs() < 1e-9);
+        assert_eq!(on.predict_adjusted(&f, 1.0, f32::INFINITY), on.predict(&f));
+    }
+
+    /// Regression: one non-finite head feature used to make every candidate model
+    /// non-finite and the fit `Degenerate`. Also: anisotropic (vertical-heavy) errors
+    /// give an anisotropic covariance, and the nested estimate is available.
+    #[test]
+    fn non_finite_samples_are_rejected_and_covariance_is_anisotropic() {
+        let mut k = 0;
+        let (b, r) = fit_with(CalibrationConfig::default(), 9, |rng, t| {
+            k += 1;
+            let mut f = Features {
+                gaze_offset: [
+                    (t[0] - 0.5) / 6.0 + 0.002 * rng.normal(),
+                    // Lid-like, non-linear vertical distortion the linear map cannot
+                    // absorb, plus more vertical noise.
+                    (t[1] - 0.5) / 9.0 + 0.012 * ((t[1] - 0.5) * 9.0).sin() + 0.006 * rng.normal(),
+                ],
+                ..Features::default()
+            };
+            if k % 50 == 0 {
+                f.head_position[1] = f32::NAN;
+            }
+            if k % 77 == 0 {
+                f.appearance = vec![f32::INFINITY; 3];
+            }
+            f
+        });
+        let (cal, rep) = r.expect("non-finite samples are rejected, not fatal");
+        assert!(rep.targets.iter().map(|t| t.samples_rejected).sum::<usize>() >= 4);
+        let (cb, cn) = (cal.cov_bias(), cal.cov_noise());
+        assert!(cb[1][1] > 2.0 * cb[0][0], "bias covariance {cb:?}");
+        assert!(cn[1][1] > 2.0 * cn[0][0], "noise covariance {cn:?}");
+        let nested = b.nested_loto_error().unwrap();
+        assert!(nested.is_finite() && nested >= 0.8 * rep.mean_error, "nested {nested} vs {}", rep.mean_error);
     }
 
     #[test]
@@ -969,7 +1286,7 @@ pub(crate) mod tests {
             }
         }
         assert!(matches!(b.fit(), Err(CalibrationError::TooFewTargets { usable: 4, .. })));
-        // Features unrelated to the targets â†’ too inaccurate.
+        // Features unrelated to the targets → too inaccurate.
         for t in default_targets().iter().skip(4) {
             for _ in 0..10 {
                 let f = Features {

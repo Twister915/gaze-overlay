@@ -272,6 +272,42 @@ impl FeatureSet {
         [px, py]
     }
 
+    /// Prior standard deviations of the *raw* regression coefficients (normalized
+    /// screen units per feature unit) for the screen-x and screen-y regressions;
+    /// infinite = no prior. Unlike [`FeatureSet::penalties`] these do not scale with
+    /// the cross-validated ridge strength, so they still hold when cross-validation
+    /// picks a tiny lambda.
+    ///
+    /// Why: during a ~15 s calibration the head's position, distance and roll drift
+    /// slowly and in step with the (fixed) target order, so leave-one-target-out
+    /// cross-validation cannot tell a coincidental head/target correlation from a real
+    /// effect; it then picks a tiny lambda and fits coefficients of 5-30 screen units
+    /// per unit of `log_scale`/`roll`/`head_y`, which turn a 3 cm lean into an error of
+    /// half the screen. Physically these inputs matter little once translation and
+    /// distance are compensated in [`Features::gaze_offset`] (moving 3 cm closer
+    /// shifts the screen-centre gaze by ≈0.03 in y; head roll ≈0.3 per radian in x).
+    /// The priors below allow several times those magnitudes. The parallax inputs
+    /// carry yaw/pitch with a genuinely large coefficient (≈ eye-to-anchor depth /
+    /// nose-to-bridge depth ≈ 10-20) and get no prior (but see
+    /// [`crate::CalibrationConfig::use_parallax`]).
+    pub(crate) fn prior_sd(self) -> [Vec<f64>; 2] {
+        let n = self.dim();
+        let mut px = vec![f64::INFINITY; n];
+        let mut py = vec![f64::INFINITY; n];
+        if self != FeatureSet::Eyes {
+            let inf = f64::INFINITY;
+            // head_x, head_y, log_scale, roll, parallax_x, parallax_y at 2..8.
+            px[2..8].copy_from_slice(&[0.3, 0.1, 0.3, 0.5, inf, inf]);
+            py[2..8].copy_from_slice(&[0.1, 0.3, 1.0, 0.3, inf, inf]);
+        }
+        [px, py]
+    }
+
+    /// Indices of the parallax inputs (absent in [`FeatureSet::Eyes`]).
+    pub(crate) fn parallax_inputs(self) -> Option<[usize; 2]> {
+        (self != FeatureSet::Eyes).then_some([6, 7])
+    }
+
     /// Lower bounds for the per-feature standardisation scale (raw units). A feature
     /// that barely varied during calibration is not blown up by a tiny standard
     /// deviation; the ridge penalty then effectively ignores it.
