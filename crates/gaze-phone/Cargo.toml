@@ -1,0 +1,17 @@
+[package]
+name = "gaze-phone"
+description = "Wire format, pairing and cryptography of the optional iPhone face-tracking input (docs/phone-protocol.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+windows = { workspace = true, features = [
+    # NTSTATUS.
+    "Win32_Foundation",
+    # CNG (bcrypt.dll): BCryptGenRandom, BCryptHash, BCryptCreateHash (HMAC-SHA-256),
+    # BCryptGenerateSymmetricKey / BCryptEncrypt / BCryptDecrypt (AES-256-GCM).
+    "Win32_Security_Cryptography",
+] }

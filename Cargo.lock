@@ -264,6 +264,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gaze-phone"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "windows",
+]
+
+[[package]]
 name = "gaze-types"
 version = "0.1.0"
 
