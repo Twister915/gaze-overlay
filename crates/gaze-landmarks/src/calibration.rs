@@ -112,7 +112,14 @@ pub struct LandmarkCalibrationConfig {
     /// Pooled fits estimate a shrunk offset per run (a sitting's systematic shift) and fit the
     /// shared mapping to the offset-corrected targets; a new sitting is predicted with the
     /// average. Default `false`: on held-out runs it changed little (tonight's four runs 0.101 →
-    /// 0.099, group A 0.123 → 0.120, two-run groups unchanged, one run of four worse).
+    /// 0.099, group A 0.123 → 0.120, two-run groups unchanged, one run of four worse), and with
+    /// it on the nested leave-one-dot-out error ([`LandmarkCalibrationReport::nested_mean_error`]) is
+    /// optimistic: the offsets are estimated once from all dots, before the nested folds, so
+    /// each held-out dot's own residual has shifted the targets the fold trains on (that is
+    /// also why it is off by default). [`LandmarkCalibrationBuilder::nested_loto_error`] does
+    /// not apply the offsets, so with this on it differs from the fit's number. The
+    /// leave-one-run-out error also trains on the shifted targets (it scores against the
+    /// unshifted ones); see [`LandmarkCalibrationReport::run_out_error`].
     pub run_offsets: bool,
     /// Total weight of one head-movement group ([`LandmarkCalibrationBuilder::add_posture_sample`],
     /// all frames of one target in one run), in units of one calibration dot. Default 3.
@@ -259,9 +266,16 @@ pub struct LandmarkCalibrationReport {
     pub baseline_error: f32,
     /// The nested error was requested but skipped or abandoned for `nested_budget_seconds`.
     pub nested_skipped: bool,
-    /// With several runs: leave-one-run-out error of the selected model (set, strength and patch
-    /// basis kept; refitted without each run in turn and that run predicted), mean over (run,
-    /// dot) of the per-frame Euclidean error. The best estimate of the error in a new sitting.
+    /// With several runs: leave-one-run-out error of the selected model (refitted without each
+    /// run in turn and that run predicted), mean over (run, dot) of the per-frame Euclidean
+    /// error. The best estimate of the error in a new sitting, though slightly optimistic:
+    /// these come from the all-run fit, so they have seen the held-out run - the feature set
+    /// and ridge strength (selected on all runs' dots), the between-eye difference used by the
+    /// eye-difference inputs, the appearance (patch) basis, and the pitch-free appearance
+    /// slopes; with [`LandmarkCalibrationConfig::run_offsets`] also the run-offset-shifted
+    /// training targets (scored against each run's own targets). Refitted per fold: the
+    /// standardisation, the ridge solution and its centring. Per-group quantities (outlier
+    /// rejection, (run, dot) weights, posture compensation) involve no other run.
     pub run_out_error: Option<f32>,
     /// Per-frame leave-one-run-out RMS error along x and y.
     pub run_out_rms_xy: Option<[f32; 2]>,
@@ -289,6 +303,23 @@ pub struct LandmarkPrediction {
     pub cov_noise: [[f64; 2]; 2],
     /// Inflation `1 + h` applied to the systematic part (>= 1).
     pub extrapolation: f64,
+}
+
+/// Floor of the systematic-error SD per axis (normalized screen units): `fit` adds its square
+/// to the diagonal, and a touch-up correction never takes the diagonal below it.
+pub(crate) const COV_BIAS_FLOOR: f64 = 0.005;
+/// Floor of the single-frame noise SD per axis, likewise.
+pub(crate) const COV_NOISE_FLOOR: f64 = 0.003;
+
+/// Raises the diagonal of `c` to at least `floor²` (adds a non-negative diagonal: a positive
+/// definite `c` stays positive definite; a NaN stays NaN, for the caller's finiteness check).
+fn floor_diagonal(mut c: [[f64; 2]; 2], floor: f64) -> [[f64; 2]; 2] {
+    for (i, row) in c.iter_mut().enumerate() {
+        if row[i] < floor * floor {
+            row[i] = floor * floor;
+        }
+    }
+    c
 }
 
 /// Extrapolation detector: leverage of the standardised [`FeatureSet::DOMAIN`] vector.
@@ -553,9 +584,11 @@ impl LandmarkCalibration {
             extrapolation: infl,
         };
         if let Some(c) = &self.correction {
+            // A gain below 1 shrinks the transformed covariance; it never goes below the floors
+            // `fit` gives every calibration (raising the diagonal keeps it positive definite).
             p.pos = c.apply(p.pos);
-            p.cov_bias = c.transform_cov(p.cov_bias);
-            p.cov_noise = c.transform_cov(p.cov_noise);
+            p.cov_bias = floor_diagonal(c.transform_cov(p.cov_bias), COV_BIAS_FLOOR);
+            p.cov_noise = floor_diagonal(c.transform_cov(p.cov_noise), COV_NOISE_FLOOR);
         }
         let finite = p.pos.iter().chain(p.cov_bias.iter().flatten()).chain(p.cov_noise.iter().flatten()).all(|v| v.is_finite());
         finite.then_some(p)
@@ -569,7 +602,7 @@ struct Group {
     run: u32,
     samples: Vec<LandmarkFeatures>,
     /// Eye patch of each sample, when the observation had one.
-    patches: Vec<Option<EyePatch>>,
+    patches: Vec<Option<Box<EyePatch>>>,
     rejected: usize,
     /// Head-movement samples (constant target, varying posture): always in training, never a
     /// cross-validation target.
@@ -706,7 +739,7 @@ fn push_row<'a>(data: &mut Data<'a>, g: &'a Group, i: usize, w: f64, posture: Op
         None => (*f, t, 1.0),
     };
     data.feats.push(feat);
-    data.patches.push(g.patches.get(i).and_then(Option::as_ref));
+    data.patches.push(g.patches.get(i).and_then(|p| p.as_deref()));
     data.run_of.push(g.run);
     data.y.push(y);
     data.y0.push(y);
@@ -981,7 +1014,7 @@ impl LandmarkCalibrationBuilder {
         let q = &obs.quality;
         if !q.blink && q.confidence >= self.config.min_confidence && usable(&obs.features) {
             g.samples.push(obs.features);
-            g.patches.push(obs.patch);
+            g.patches.push(obs.patch.map(Box::new));
         } else {
             g.rejected += 1;
         }
@@ -1284,7 +1317,10 @@ impl LandmarkCalibrationBuilder {
     }
 
     /// Leave-one-run-out of the selected model: (mean error over (run, dot), per-frame RMS x/y,
-    /// second moment of the (run, dot) mean residuals). `None` with one run.
+    /// second moment of the (run, dot) mean residuals). `None` with one run. Reuses from the
+    /// all-run `sel`: `set`, `lambda`, `eye_diff`, `basis` and `pitch_slopes`, and trains on
+    /// `data.y` (offset-shifted under `run_offsets`); only `prepare` + `solve_centred` run per
+    /// fold. See [`LandmarkCalibrationReport::run_out_error`].
     fn run_out(&self, data: &Data<'_>, sel: &Selection) -> Option<(f32, [f32; 2], [[f64; 2]; 2])> {
         let mut runs: Vec<u32> = data.run_of.clone();
         runs.sort_unstable();
@@ -1376,7 +1412,8 @@ impl LandmarkCalibrationBuilder {
     /// Nested leave-one-dot-out error (normalized screen units): for each usable dot the whole
     /// selection and fit is repeated without it and its frames are predicted. `None` when no
     /// fold could be fitted. [`Self::fit`] computes the same number (when `nested` is on) and
-    /// reports it as [`LandmarkCalibrationReport::nested_mean_error`].
+    /// reports it as [`LandmarkCalibrationReport::nested_mean_error`], except with
+    /// [`LandmarkCalibrationConfig::run_offsets`], which `fit` applies first and this does not.
     pub fn nested_loto_error(&self) -> Option<f32> {
         let (_, data) = self.clean();
         let errs: Vec<f64> = self.nested(&data, None)?.into_iter().flatten().map(|(r, _, _)| r.iter().map(|v| v[0].hypot(v[1])).sum::<f64>() / r.len().max(1) as f64).collect();
@@ -1511,10 +1548,10 @@ impl LandmarkCalibrationBuilder {
             cov_bias = *c;
         }
         // Floors: never claim better than 0.5 % of the screen systematically or 0.3 % per frame.
-        cov_bias[0][0] += 0.005f64.powi(2);
-        cov_bias[1][1] += 0.005f64.powi(2);
-        cov_noise[0][0] += 0.003f64.powi(2);
-        cov_noise[1][1] += 0.003f64.powi(2);
+        cov_bias[0][0] += COV_BIAS_FLOOR.powi(2);
+        cov_bias[1][1] += COV_BIAS_FLOOR.powi(2);
+        cov_noise[0][0] += COV_NOISE_FLOOR.powi(2);
+        cov_noise[1][1] += COV_NOISE_FLOOR.powi(2);
         if !cov_bias.iter().chain(&cov_noise).flatten().all(|v| v.is_finite()) {
             return Err(LandmarkCalibrationError::Degenerate);
         }
@@ -1967,6 +2004,49 @@ fn read_reference(r: &mut Reader<'_>) -> Result<LandmarkReference, CalibrationDe
     Ok(LandmarkReference { id, frame_size, openness: [fv[0], fv[1]], eye_span: fv[2], pose: [fv[3], fv[4], fv[5]], head_position: [fv[6], fv[7]] })
 }
 
+/// Fewest bytes one encoded sample takes: two eyes of nine `f32` and a flag, six head `f32`,
+/// and the patch flag (see [`put_features`], [`put_patch`]).
+const MIN_SAMPLE_BYTES: usize = 2 * (9 * 4 + 1) + 6 * 4 + 1;
+
+/// The (run, kind, dot) groups decoded so far, for the duplicate check of
+/// [`LandmarkCalibrationBuilder::from_bytes`] in constant time per group. Coordinates go into
+/// cells of 2e-6, so two within 1e-6 of each other ([`same_target`]) share a cell or are
+/// neighbours; each cell holds a bounded number of mutually distinct dots. From 1e12 on, an
+/// f32's spacing is far above 1e-6, so such a coordinate only matches itself and is keyed by
+/// its bits (no neighbours), and no cell can collect many of them.
+#[derive(Default)]
+struct DotIndex(std::collections::HashMap<DotKey, Vec<[f32; 2]>>);
+
+/// (run, head-movement kind, x cell, y cell); a cell is (index, keyed by exact bits).
+type DotKey = (u32, bool, (i64, bool), (i64, bool));
+
+impl DotIndex {
+    const CELL: f64 = 2e-6;
+
+    fn key(v: f32) -> (i64, bool) {
+        if v.abs() < 1e12 { ((f64::from(v) / Self::CELL).floor() as i64, false) } else { (i64::from(v.to_bits()), true) }
+    }
+
+    fn neighbours(v: f32) -> impl Iterator<Item = (i64, bool)> {
+        let (k, exact) = Self::key(v);
+        let span = if exact { 0 } else { 1 };
+        (k - span..=k + span).map(move |c| (c, exact))
+    }
+
+    /// Records the dot; false if the same dot (within 1e-6) is already recorded.
+    fn insert(&mut self, run: u32, posture: bool, t: [f32; 2]) -> bool {
+        for kx in Self::neighbours(t[0]) {
+            for ky in Self::neighbours(t[1]) {
+                if self.0.get(&(run, posture, kx, ky)).is_some_and(|v| v.iter().any(|&u| same_target(u, t))) {
+                    return false;
+                }
+            }
+        }
+        self.0.entry((run, posture, Self::key(t[0]), Self::key(t[1]))).or_default().push(t);
+        true
+    }
+}
+
 /// Patch values are stored as `i16` in units of 1/1024 (patches have unit RMS).
 const PATCH_QUANT: f32 = 1024.0;
 
@@ -2080,7 +2160,7 @@ impl LandmarkCalibrationBuilder {
             o.extend_from_slice(&(g.samples.len() as u32).to_le_bytes());
             for (i, f) in g.samples.iter().enumerate() {
                 put_features(&mut o, f);
-                put_patch(&mut o, g.patches.get(i).and_then(Option::as_ref));
+                put_patch(&mut o, g.patches.get(i).and_then(|p| p.as_deref()));
             }
         }
         let crc = crc32(&o);
@@ -2115,6 +2195,7 @@ impl LandmarkCalibrationBuilder {
         let setups = if version >= 2 { (0..nr).map(|_| read_setup(&mut r)).collect::<Result<Vec<_>, _>>()? } else { vec![None; nr] };
         let ng = r.u32()? as usize;
         let mut groups = Vec::new();
+        let mut seen = DotIndex::default();
         let mut total = 0usize;
         for _ in 0..ng {
             let target = [r.f32()?, r.f32()?];
@@ -2134,14 +2215,18 @@ impl LandmarkCalibrationBuilder {
             if !target.iter().all(|v| v.is_finite()) || run as usize >= nr || total > MAX_SAMPLES {
                 return Err(Invalid("dot"));
             }
-            if groups.iter().any(|g: &Group| g.run == run && g.posture == posture && same_target(g.target, target)) {
+            // The samples must be present before anything is allocated for them.
+            if n > (r.b.len() - r.pos) / MIN_SAMPLE_BYTES {
+                return Err(Truncated);
+            }
+            if !seen.insert(run, posture, target) {
                 return Err(Invalid("duplicate dot"));
             }
-            let mut samples = Vec::with_capacity(n.min(4096));
-            let mut patches = Vec::with_capacity(n.min(4096));
+            let mut samples = Vec::with_capacity(n);
+            let mut patches = Vec::with_capacity(n);
             for _ in 0..n {
                 samples.push(read_features(&mut r)?);
-                patches.push(read_patch(&mut r)?);
+                patches.push(read_patch(&mut r)?.map(Box::new));
             }
             groups.push(Group { target, run, samples, patches, rejected, posture });
         }
@@ -2591,7 +2676,70 @@ pub(crate) mod tests {
         let (p0, p1) = (cal.predict(f).expect("predict"), corrected.predict(f).expect("predict"));
         let q = c.apply(p0.pos);
         assert!((p1.pos[0] - q[0]).abs() < 1e-12 && (p1.pos[1] - q[1]).abs() < 1e-12);
-        assert_eq!(p1.cov_noise, c.transform_cov(p0.cov_noise));
+        assert_eq!(p1.cov_noise, floor_diagonal(c.transform_cov(p0.cov_noise), COV_NOISE_FLOOR));
+        assert_eq!(p1.cov_bias, floor_diagonal(c.transform_cov(p0.cov_bias), COV_BIAS_FLOOR));
+    }
+
+    #[test]
+    fn a_correction_never_takes_the_covariance_below_the_floors() {
+        let (cal, _) = builder(5, 0.004, 4).fit().unwrap();
+        let f = &observation(&reference(), [0.3, 0.6], &mut Rng(9), 0.0, 0.25).features;
+        let p0 = cal.predict(f).unwrap();
+        // A stored correction with gain 0.2 (the loader accepts it; a fit would refuse it).
+        let mut shrunk = cal.clone();
+        shrunk.set_correction(Some(crate::GazeCorrection { matrix: [[0.4, 0.2, 0.0], [0.4, 0.0, 0.2]], kind: crate::CorrectionKind::Scale, dots: 3 }));
+        let shrunk = LandmarkCalibration::from_bytes(&shrunk.to_bytes()).unwrap();
+        let p1 = shrunk.predict(f).unwrap();
+        for (c, floor) in [(p1.cov_bias, COV_BIAS_FLOOR), (p1.cov_noise, COV_NOISE_FLOOR)] {
+            assert!(c[0][0] >= floor * floor && c[1][1] >= floor * floor, "{c:?} under {floor}");
+            assert!(c[0][0] * c[1][1] - c[0][1] * c[1][0] > 0.0, "{c:?} not positive definite");
+        }
+        // The uncorrected noise sits near its floor, so an unfloored transform (0.04 x) would
+        // be far below it.
+        assert!(0.04 * p0.cov_noise[0][0] < COV_NOISE_FLOOR * COV_NOISE_FLOOR, "{:?}", p0.cov_noise);
+    }
+
+    /// A samples file of one run (`reference()`) with `groups` as (target, run, posture,
+    /// sample count) and no sample bytes, with a valid checksum.
+    fn samples_file(groups: &[([f32; 2], u32, bool, u32)]) -> Vec<u8> {
+        let empty = LandmarkCalibrationBuilder::new(reference(), LandmarkCalibrationConfig::default()).to_bytes();
+        let mut o = empty[..empty.len() - 8].to_vec();
+        o.extend_from_slice(&(groups.len() as u32).to_le_bytes());
+        for &(t, run, posture, n) in groups {
+            for v in [t[0].to_bits(), t[1].to_bits(), run, 0] {
+                o.extend_from_slice(&v.to_le_bytes());
+            }
+            o.push(u8::from(posture));
+            o.extend_from_slice(&n.to_le_bytes());
+        }
+        let crc = crc32(&o);
+        o.extend_from_slice(&crc.to_le_bytes());
+        o
+    }
+
+    #[test]
+    fn samples_file_decoding_is_linear_and_bounded_by_its_bytes() {
+        let cfg = LandmarkCalibrationConfig::default;
+        // Many distinct dots: the duplicate check is linear (pairwise it took minutes in debug).
+        let many: Vec<([f32; 2], u32, bool, u32)> = (0..200_000).map(|i| ([i as f32 * 1e-5, 0.5], 0, i % 2 == 0, 0)).collect();
+        let t = Instant::now();
+        let b = LandmarkCalibrationBuilder::from_bytes(&samples_file(&many), cfg()).unwrap();
+        assert_eq!(b.groups.len(), many.len());
+        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+        // Duplicates within 1e-6 are still found, whatever cell boundary lies between them, and
+        // only for the same run and kind.
+        for (a, d) in [([0.5f32, 0.5], [0.500_000_8f32, 0.499_999_3]), ([2e-6, 4e-6], [2.1e-6, 3.9e-6]), ([-1e-7, 0.0], [5e-7, -6e-7]), ([1e20, -3e30], [1e20, -3e30])] {
+            let dup = LandmarkCalibrationBuilder::from_bytes(&samples_file(&[(a, 0, false, 0), (d, 0, false, 0)]), cfg());
+            assert_eq!(dup.err(), Some(CalibrationDecodeError::Invalid("duplicate dot")), "{a:?} {d:?}");
+            assert!(LandmarkCalibrationBuilder::from_bytes(&samples_file(&[(a, 0, false, 0), (d, 0, true, 0)]), cfg()).is_ok());
+        }
+        // Just outside the tolerance: distinct.
+        assert!(LandmarkCalibrationBuilder::from_bytes(&samples_file(&[([0.5, 0.5], 0, false, 0), ([0.500_002, 0.5], 0, false, 0)]), cfg()).is_ok());
+        // A sample count the bytes cannot hold is refused before anything is allocated for it.
+        let huge = samples_file(&[([0.5, 0.5], 0, false, 3_900_000)]);
+        assert_eq!(LandmarkCalibrationBuilder::from_bytes(&huge, cfg()).err(), Some(CalibrationDecodeError::Truncated));
+        // A sample without a patch costs a pointer, not a patch.
+        assert_eq!(size_of::<Option<Box<EyePatch>>>(), size_of::<usize>());
     }
 
     #[test]
@@ -2798,7 +2946,7 @@ pub(crate) mod tests {
         assert_eq!(back, cal);
         // Samples with patches persist (quantised to 1/1024).
         let bb = LandmarkCalibrationBuilder::from_bytes(&b.to_bytes(), LandmarkCalibrationConfig::default()).unwrap();
-        let (p0, p1) = (b.groups[0].patches[0].unwrap(), bb.groups[0].patches[0].unwrap());
+        let (p0, p1) = (b.groups[0].patches[0].as_deref().unwrap(), bb.groups[0].patches[0].as_deref().unwrap());
         assert!(p0.0.iter().zip(&p1.0).all(|(a, c)| (a - c).abs() <= 0.5 / 1024.0 + 1e-6));
         // Observations without patches fall back to the sets without appearance.
         let mut nb = LandmarkCalibrationBuilder::new(r, LandmarkCalibrationConfig::default());

@@ -24,6 +24,7 @@ use gaze_types::{FaceBox, GazeEstimate};
 
 use crate::appearance::EyePatch;
 use crate::calibration::LandmarkCalibration;
+use crate::correction::TouchUpBuilder;
 use crate::detector::{DetectorOptions, EyeLandmarks, FaceLandmarks, LandmarkDetector};
 use crate::error::LandmarkError;
 use crate::features::LandmarkFeatures;
@@ -344,7 +345,16 @@ impl GazeEstimator {
         self.calibration.as_ref()
     }
 
-    /// Installs a calibration (its reference becomes the current one).
+    /// A touch-up builder for the loaded calibration that predicts exactly as this estimator
+    /// does (same head-terms setting); `None` without a calibration.
+    pub fn touch_up_builder(&self) -> Option<TouchUpBuilder> {
+        self.calibration.as_ref().map(|c| TouchUpBuilder::new(c).with_head_terms(self.config.head_terms))
+    }
+
+    /// Installs a calibration (its reference becomes the current one). During a reference
+    /// capture the capture keeps running: when it completes it replaces the reference and the
+    /// open-eye baseline under the installed calibration (cancel or complete a capture before
+    /// installing).
     pub fn set_calibration(&mut self, calibration: LandmarkCalibration) {
         if self.reference.is_none_or(|r| r.id != calibration.reference.id) {
             self.reference = Some(calibration.reference);
@@ -655,9 +665,18 @@ impl LandmarkGazeTracker {
         self.estimator.calibration()
     }
 
+    /// A touch-up builder for the loaded calibration that predicts exactly as the tracker does,
+    /// including [`LandmarkTrackerConfig::head_terms`] (see [`GazeEstimator::touch_up_builder`]).
+    /// Use it instead of `TouchUpBuilder::new(tracker.calibration())`, which assumes head terms
+    /// on. `None` without a calibration.
+    pub fn touch_up_builder(&self) -> Option<TouchUpBuilder> {
+        self.estimator.touch_up_builder()
+    }
+
     /// Installs a calibration. One without a set-up signature that was fitted on this session's
     /// reference gets the session's run signature ([`Self::run_setup_signature`]); the run
-    /// signature stops growing.
+    /// signature stops growing. A reference capture in progress is not stopped (see
+    /// [`GazeEstimator::set_calibration`]).
     pub fn set_calibration(&mut self, mut calibration: LandmarkCalibration) {
         if calibration.setup_signature().is_none() && self.estimator.reference().is_some_and(|r| r.id == calibration.reference().id) {
             calibration.set_setup_signature(self.setup.run_signature());
@@ -800,6 +819,34 @@ mod tests {
         let (cal, _) = b.fit().unwrap();
         g.set_calibration(cal);
         g
+    }
+
+    #[test]
+    fn touch_up_predicts_with_the_trackers_head_terms() {
+        let mut g = calibrated();
+        let mut rng = Rng(12);
+        let mut obs = g.step(Some(&face([0.3, 0.6], 1.0, &mut rng)), [1280, 720], None, 50.0).observation.unwrap();
+        // A head turned away from the calibration pose: the head terms matter.
+        obs.features.yaw += 0.25;
+        obs.features.pitch -= 0.15;
+        obs.features.head_position[0] += 0.08;
+        let cal = g.calibration().cloned().unwrap();
+        let with = |on: bool| cal.predict_with_patch(&obs.features, obs.patch.as_ref(), on).unwrap().pos;
+        assert!((with(true)[0] - with(false)[0]).abs() + (with(true)[1] - with(false)[1]).abs() > 1e-3, "{:?} {:?}", with(true), with(false));
+        for on in [false, true] {
+            g.set_head_terms(on);
+            let mut b = g.touch_up_builder().expect("calibrated");
+            assert_eq!(b.head_terms(), on);
+            for _ in 0..5 {
+                assert!(b.add_sample([0.3, 0.6], &obs));
+            }
+            assert_eq!(b.pairs(), vec![(with(on), [0.3f32.into(), 0.6f32.into()])], "head terms {on}");
+        }
+        // Switching the setting drops frames predicted under the other one.
+        let mut b = TouchUpBuilder::new(&cal);
+        assert!(b.head_terms());
+        b.add_sample([0.3, 0.6], &obs);
+        assert_eq!(b.with_head_terms(false).samples_for([0.3, 0.6]), 0);
     }
 
     #[test]

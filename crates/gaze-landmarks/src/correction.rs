@@ -88,9 +88,42 @@ pub const CORRECTION_FORMAT_VERSION: u32 = 1;
 pub(crate) const CORRECTION_PAYLOAD_LEN: usize = 1 + 4 + 6 * 8;
 
 /// Every entry finite and below 10 in magnitude: gains far from 1 or offsets beyond the screen
-/// are not a touch-up. The decoder refuses anything else, so the fit never produces it.
+/// are not a touch-up. The decoder refuses anything else, so the fit never produces it (the
+/// decoder stays this lenient so that existing files keep loading).
 fn plausible_matrix(m: &[[f64; 3]; 2]) -> bool {
     m.iter().flatten().all(|v| v.is_finite() && v.abs() < 10.0)
+}
+
+/// Band of a fitted touch-up's per-axis gains (diagonal of the linear part).
+const GAIN_BAND: [f64; 2] = [0.5, 2.0];
+/// Largest cross gain (x on y, y on x) of a fitted touch-up.
+const MAX_CROSS_GAIN: f64 = 0.5;
+/// Largest shift of the screen centre by a fitted touch-up, per axis (normalized units).
+const MAX_CENTRE_SHIFT: f64 = 0.5;
+
+/// What [`GazeCorrection::fit`] accepts: a map the decoder accepts, orientation kept, per-axis
+/// gains within [`GAIN_BAND`] - also along any other direction (the singular values of the
+/// linear part: dots along a diagonal give an affine map with ordinary-looking entries that
+/// shrinks that diagonal) - cross gains within [`MAX_CROSS_GAIN`], and the screen centre moved
+/// by at most [`MAX_CENTRE_SHIFT`] per axis. Beyond that the few dots say the calibration
+/// itself is broken (or the dots were not looked at), and a touch-up would hide it while
+/// making the estimate, or its error ellipse, wrong by a large factor.
+fn plausible_touch_up(c: &GazeCorrection) -> bool {
+    let a = c.linear();
+    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    // Singular values of a 2 x 2: s1² + s2² = sum of squares, s1 s2 = |det|.
+    let sq = a.iter().flatten().map(|v| v * v).sum::<f64>();
+    let gap = (sq * sq - 4.0 * det * det).max(0.0).sqrt();
+    let singular = [((sq + gap) / 2.0).sqrt(), ((sq - gap) / 2.0).max(0.0).sqrt()];
+    let in_band = |g: &f64| (GAIN_BAND[0]..=GAIN_BAND[1]).contains(g);
+    let centre = c.apply([0.5, 0.5]);
+    plausible_matrix(&c.matrix)
+        && det > 0.0
+        && [a[0][0], a[1][1]].iter().all(in_band)
+        && singular.iter().all(in_band)
+        && a[0][1].abs() <= MAX_CROSS_GAIN
+        && a[1][0].abs() <= MAX_CROSS_GAIN
+        && centre.iter().all(|v| (v - 0.5).abs() <= MAX_CENTRE_SHIFT)
 }
 
 impl GazeCorrection {
@@ -136,8 +169,12 @@ impl GazeCorrection {
 
     /// Fits a correction from `(predicted, target)` pairs, one per dot (e.g. the median
     /// prediction of each touch-up dot). `None` without pairs, with non-finite numbers, or when
-    /// the map is not a plausible touch-up (it would flip or collapse an axis, or an entry would
-    /// reach 10, which [`LandmarkCalibration::from_bytes`] refuses).
+    /// the map is not a plausible touch-up: a per-axis gain (or the gain along any direction,
+    /// i.e. a singular value of the linear part) outside 0.5..=2, a cross gain beyond
+    /// 0.5, the screen centre moved by more than half the screen on an axis, a flipped axis, or
+    /// an entry of 10 or more (which [`LandmarkCalibration::from_bytes`] refuses). Such fits
+    /// are refused, not clamped; [`TouchUpBuilder::fit`] reports them as
+    /// [`TouchUpError::Degenerate`].
     /// Gains are shrunk towards the identity (prior SD 0.15 against a per-dot residual of 0.03),
     /// so [`CorrectionKind::Scale`] / [`CorrectionKind::Affine`] degrade gracefully to an offset
     /// when the dots do not span the screen.
@@ -179,11 +216,10 @@ impl GazeCorrection {
             matrix[o] = [tm[o] - b[0] * pm[0] - b[1] * pm[1], b[0], b[1]];
         }
         let c = Self { matrix, kind, dots: pairs.len() as u32 };
-        // A linear part that flips or collapses an axis is not a touch-up (and makes the
-        // transformed covariance singular); entries the format refuses could not be loaded back.
-        let a = c.linear();
-        let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
-        (plausible_matrix(&c.matrix) && det > 0.0).then_some(c)
+        // Refused rather than clamped: a clamped gain no longer fits the dots (its offset was
+        // fitted for the other gain), so it would be a silent half-correction; a refusal tells
+        // the app to recalibrate instead.
+        plausible_touch_up(&c).then_some(c)
     }
 
     pub(crate) fn put(&self, o: &mut Vec<u8>) {
@@ -227,12 +263,14 @@ impl GazeCorrection {
         if &bytes[..8] != CORRECTION_MAGIC {
             return Err(BadMagic);
         }
-        if bytes.len() < 16 + CORRECTION_PAYLOAD_LEN {
-            return Err(Truncated);
-        }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+        // The version before any length: another version may have another payload length.
+        let Some(version) = bytes.get(8..12) else { return Err(Truncated) };
+        let version = u32::from_le_bytes(version.try_into().expect("4 bytes"));
         if version != CORRECTION_FORMAT_VERSION {
             return Err(UnsupportedVersion { found: version, supported: CORRECTION_FORMAT_VERSION });
+        }
+        if bytes.len() < 16 + CORRECTION_PAYLOAD_LEN {
+            return Err(Truncated);
         }
         if bytes.len() > 16 + CORRECTION_PAYLOAD_LEN {
             return Err(TrailingBytes(bytes.len() - 16 - CORRECTION_PAYLOAD_LEN));
@@ -281,7 +319,8 @@ pub enum TouchUpError {
         /// Required frames per dot.
         required: usize,
     },
-    /// The fitted correction was not finite.
+    /// The fitted correction was not finite or not a plausible touch-up (see
+    /// [`GazeCorrection::fit`]): the calibration needs redoing, not a touch-up.
     #[error("touch-up correction is degenerate")]
     Degenerate,
 }
@@ -293,21 +332,46 @@ pub enum TouchUpError {
 /// are ignored. Predictions use the calibration without any correction it already carries, so
 /// the result *replaces* that correction (install it with
 /// [`LandmarkCalibration::set_correction`]).
+///
+/// The predictions must be the ones the tracker makes, so the builder has to use the tracker's
+/// head-terms setting ([`crate::LandmarkTrackerConfig::head_terms`]), which the calibration
+/// does not carry. Create it with [`crate::LandmarkGazeTracker::touch_up_builder`] (or
+/// [`crate::GazeEstimator::touch_up_builder`]), which copies the setting; [`Self::new`]
+/// assumes head terms on, and [`Self::with_head_terms`] sets it explicitly.
 #[derive(Debug, Clone)]
 pub struct TouchUpBuilder {
     calibration: LandmarkCalibration,
     dots: Vec<([f32; 2], Vec<[f64; 2]>)>,
     min_confidence: f32,
     min_samples: usize,
+    head_terms: bool,
 }
 
 impl TouchUpBuilder {
-    /// Builder for `calibration` (its correction is ignored); frames below confidence 0.3 are
-    /// ignored and a dot needs 5 usable frames.
+    /// Builder for `calibration` (its correction is ignored), predicting with head terms on;
+    /// frames below confidence 0.3 are ignored and a dot needs 5 usable frames. If the tracker
+    /// runs with head terms off, use [`Self::with_head_terms`] or the tracker's
+    /// `touch_up_builder`.
     pub fn new(calibration: &LandmarkCalibration) -> Self {
         let mut c = calibration.clone();
         c.set_correction(None);
-        Self { calibration: c, dots: Vec::new(), min_confidence: 0.3, min_samples: 5 }
+        Self { calibration: c, dots: Vec::new(), min_confidence: 0.3, min_samples: 5, head_terms: true }
+    }
+
+    /// Predicts with the calibration's head-pose terms on or off, as the tracker does
+    /// ([`crate::LandmarkTrackerConfig::head_terms`]). Call before adding samples (it clears
+    /// any collected so far, which were predicted under the other setting).
+    pub fn with_head_terms(mut self, on: bool) -> Self {
+        if on != self.head_terms {
+            self.dots.clear();
+        }
+        self.head_terms = on;
+        self
+    }
+
+    /// Whether predictions use the head-pose terms.
+    pub fn head_terms(&self) -> bool {
+        self.head_terms
     }
 
     /// Adds one frame taken while the user looked at `target`. Returns whether it was used.
@@ -316,7 +380,7 @@ impl TouchUpBuilder {
         if obs.quality.blink || obs.quality.confidence < self.min_confidence || !target.iter().all(|v| v.is_finite()) {
             return false;
         }
-        let Some(p) = self.calibration.predict_observation(obs) else { return false };
+        let Some(p) = self.calibration.predict_with_patch(&obs.features, obs.patch.as_ref(), self.head_terms) else { return false };
         let i = match self.dots.iter().position(|d| (d.0[0] - target[0]).abs() < 1e-6 && (d.0[1] - target[1]).abs() < 1e-6) {
             Some(i) => i,
             None => {
@@ -423,6 +487,25 @@ mod tests {
     }
 
     #[test]
+    fn a_future_version_is_reported_before_its_length() {
+        let c = GazeCorrection::fit(CorrectionKind::Offset, &[([0.52, 0.47], [0.5, 0.5])]).unwrap();
+        let mut b = c.to_bytes();
+        // Version 2 with a longer payload, and one with a shorter payload.
+        b[8] = 2;
+        for len in [b.len() - 4 + 20, 20] {
+            let mut v = b[..12].to_vec();
+            v.resize(len, 0);
+            let crc = crc32(&v);
+            v.extend_from_slice(&crc.to_le_bytes());
+            assert_eq!(GazeCorrection::from_bytes(&v), Err(CalibrationDecodeError::UnsupportedVersion { found: 2, supported: 1 }), "length {}", v.len());
+        }
+        // Too short to hold a version: truncated; wrong magic first.
+        assert_eq!(GazeCorrection::from_bytes(&b[..10]), Err(CalibrationDecodeError::Truncated));
+        assert_eq!(GazeCorrection::from_bytes(b"GZLMKCAL\x01\0\0\0"), Err(CalibrationDecodeError::BadMagic));
+        assert_eq!(GazeCorrection::from_bytes(&c.to_bytes()[..30]), Err(CalibrationDecodeError::Truncated));
+    }
+
+    #[test]
     fn implausible_maps_are_refused_by_the_fit_not_by_the_loader() {
         // Predictions running the wrong way along x: the scale fit would flip the axis (a
         // non-invertible or mirrored linear part makes the covariance singular or meaningless).
@@ -431,6 +514,29 @@ mod tests {
         assert!(GazeCorrection::fit(CorrectionKind::Affine, &flipped).is_none());
         // Predictions far off screen: an offset the calibration format refuses to load.
         assert!(GazeCorrection::fit(CorrectionKind::Offset, &[([15.0, 0.5], [0.5, 0.5])]).is_none());
+        // Per-axis gains outside 0.5..=2: predictions spread three times too wide, or squeezed
+        // to a quarter along x on a 3 x 3 grid (the shrinkage towards 1 cannot pull that gain
+        // under 2 with nine dots).
+        let wide: Vec<([f64; 2], [f64; 2])> = [0.1, 0.5, 0.9].iter().map(|&v| ([0.5 + 3.0 * (v - 0.5), 0.5 + 3.0 * (v - 0.5)], [v, v])).collect();
+        let narrow: Vec<([f64; 2], [f64; 2])> =
+            [0.1, 0.5, 0.9].iter().flat_map(|&x| [0.1, 0.5, 0.9].map(|y| ([0.5 + (x - 0.5) / 4.0, y], [x, y]))).collect();
+        for pairs in [&wide, &narrow] {
+            assert!(GazeCorrection::fit(CorrectionKind::Scale, pairs).is_none());
+            assert!(GazeCorrection::fit(CorrectionKind::Affine, pairs).is_none());
+            // An offset alone is still a fine touch-up for the same dots' centre.
+            assert!(GazeCorrection::fit(CorrectionKind::Offset, &pairs[1..2]).is_some());
+        }
+        // A strong cross term (x predicted from y) is not a touch-up.
+        let sheared: Vec<([f64; 2], [f64; 2])> =
+            [[0.1, 0.1], [0.9, 0.1], [0.1, 0.9], [0.9, 0.9], [0.5, 0.5]].iter().map(|&t| ([t[0] - 0.8 * (t[1] - 0.5), t[1]], t)).collect();
+        assert!(GazeCorrection::fit(CorrectionKind::Affine, &sheared).is_none());
+        // Offsets beyond half the screen: refused; just under: accepted.
+        assert!(GazeCorrection::fit(CorrectionKind::Offset, &[([1.05, 0.5], [0.5, 0.5])]).is_none());
+        assert!(GazeCorrection::fit(CorrectionKind::Offset, &[([0.5, -0.05], [0.5, 0.5])]).is_none());
+        assert!(GazeCorrection::fit(CorrectionKind::Offset, &[([0.95, 0.1], [0.5, 0.5])]).is_some());
+        // The decoder stays lenient: a stored gain of 3 still loads.
+        let old = GazeCorrection { matrix: [[-1.0, 3.0, 0.0], [0.0, 0.0, 1.0]], kind: CorrectionKind::Scale, dots: 3 };
+        assert_eq!(GazeCorrection::from_bytes(&old.to_bytes()), Ok(old));
         // Whatever the fit accepts, the loader accepts.
         for pairs in [vec![([0.52, 0.47], [0.5, 0.5])], vec![([0.3, 0.2], [0.1, 0.1]), ([0.6, 0.6], [0.5, 0.5]), ([0.95, 0.9], [0.9, 0.9])]] {
             for kind in [CorrectionKind::Offset, CorrectionKind::Scale, CorrectionKind::Affine] {
