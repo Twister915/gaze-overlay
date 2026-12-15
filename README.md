@@ -9,7 +9,8 @@ whole screen. Even after a good calibration the estimate is coarse:
 
 - At best it is off by a few degrees, which is roughly 1/20 to 1/10 of the screen.
 - It is worst at the bottom of the screen, where your eyelids cover the iris.
-- It gets worse when you move your head a lot after calibrating.
+- It gets worse when you move your head a lot after calibrating, and much worse if your
+  head was perfectly still during the calibration (see below).
 
 That is why the overlay draws a soft probability blob, not a crosshair. It shows the
 area you are looking at, not the exact pixel.
@@ -38,12 +39,18 @@ at low priority while something else is running, use
    - A first run creates `%APPDATA%\gaze-overlay\config.toml`.
    - The camera turns on and the banner says **Not calibrated yet**.
 2. Sit as you normally play, about an arm's length from the screen. Press **Ctrl+Alt+C**.
-3. Read the short intro card. Then follow the dot with your eyes. Keep your head roughly
-   still.
+3. Read the short intro card. Then follow the dot with your eyes, and let your head turn
+   toward each dot a little, the way it naturally does while you play. Stay at your normal
+   distance.
+   - Don't hold your head perfectly still. The calibration learns how head movement shifts
+     the gaze from the small head turns you make while following the dots. Without them,
+     the gaze drifts as soon as you move your head later.
    - There are 13 dots and each one shrinks while it is measured.
    - The first dot is in the centre. The app learns your head position there, so look
      straight at it.
 4. A result card shows a grade and the typical error, for example "about 1/25 of the screen".
+   The error is measured on dots left out of the fit, so it is a realistic estimate rather
+   than a best case.
    - For a Fair or Poor grade, the card says what to improve. Fix it and press Ctrl+Alt+C
      again.
    - Press Esc or Ctrl+Alt+C at any time to cancel. Your previous calibration is kept.
@@ -98,6 +105,8 @@ the file. Invalid values fall back to the default with a warning. The most usefu
   - `min_confidence`: hide low-confidence estimates.
   - `covariance_scale`: makes the blobs wider or narrower.
   - `face_detect_hz`: how often Windows face detection runs.
+  - `parallax_gain`, `max_parallax_shift` and `use_parallax`: the head-rotation correction
+    (see "Gaze jitters or swims when you move your head" below).
   - Plus low-level tracker thresholds, explained in the file.
 - **`[debug]`**
   - `record_dir`: record calibrations for diagnosis (see Troubleshooting).
@@ -143,9 +152,27 @@ Go to Settings > Privacy & security > Camera and allow **desktop apps** to use t
 - Sit closer, and put the camera at eye level, centred above the screen.
 - Avoid glare on glasses.
 - Calibrate again whenever you change position.
+- During calibration, let your head turn toward the dots a little instead of holding it
+  still.
 - Open the preview (Ctrl+Alt+P) and check that the green face box and both yellow eye boxes
   sit on your face. If the eye boxes are off, adjust `face_box_eye_y` and `face_box_eye_dx`
   in `[tracking]`.
+
+### Gaze jitters or swims when you move your head
+
+The tracker corrects for head rotation by watching your nose. That correction is strong: a
+small error in where it sees the nose moves the gaze point a lot. On a real webcam the nose
+is expected to be much noisier than on the synthetic faces it was tuned on, so this is the
+first thing to adjust. All three keys are in `[tracking]`:
+
+- Lower `parallax_gain`, for example to `0.5`. `1.0` is the full correction and `0.0` turns it
+  off. This takes effect on restart, without recalibrating.
+- If that is not enough, set `use_parallax = false`, restart and calibrate again. This
+  ignores head rotation completely. The gaze then stays steadier, but it shifts when you turn
+  your head.
+- `max_parallax_shift` (default `1.0`, a fraction of the screen) caps how far the correction
+  may move the gaze. Turning toward a screen corner needs about `0.5`, so lowering it to that
+  limits the damage of a badly tracked nose without changing normal use.
 
 ### Recording a session for diagnosis
 
@@ -192,12 +219,17 @@ Dependencies are kept minimal:
 The whole tracking and calibration chain has only been validated on **synthetic** faces
 (`gaze_core::synth`), not on a real person. Here is the coverage:
 
-- A headless end-to-end test runs the real calibration flow (intro, 13 dots, fit) through
-  the pipeline. It checks:
+- **Accuracy on synthetic faces:** across 20 seeds (10 at 480p, 10 at 720p) with a head
+  that sways and turns toward what it looks at, the error on held-out gaze points averages
+  about 6% of the screen, and the worst seed stays under 9%. These are numbers for rendered
+  faces, not a prediction for a real webcam. Real video is noisier, so expect worse.
+- Headless end-to-end tests run the real calibration flow (intro, 13 dots, fit) through
+  the pipeline and the camera thread's command handling. They check:
   - accuracy on held-out gaze points;
   - reloading the saved file;
   - rejection of a mismatched file;
-  - that a cancelled or failed calibration keeps the previous one.
+  - that a cancelled or failed calibration keeps the previous one;
+  - that a fit finishing after the result card gave up waiting is thrown away.
 - Camera capture, face detection and the GPU overlay have unit tests where possible.
 - Real hardware (camera, GPU, window) is only covered by `#[ignore]`d tests that must be run
   by hand.
@@ -226,6 +258,9 @@ Close the game first, and run each step from a terminal in the repo:
 7. A real calibration, recorded:
    1. `target\release\gaze-overlay.exe --record C:\gaze-rec`.
    2. Open the preview with Ctrl+Alt+P and check the face and eye boxes.
-   3. Calibrate with Ctrl+Alt+C.
+   3. Calibrate with Ctrl+Alt+C, letting your head turn a little toward each dot.
    4. Look at the screen corners and check the blob follows.
-   5. Keep the recording folder if anything looks wrong.
+   5. Keep your eyes on one point and turn your head slowly. If the blob jitters or wanders,
+      lower `parallax_gain` (see "Gaze jitters or swims when you move your head").
+   6. Keep the recording folder and `gaze-overlay.log` if anything looks wrong. The log has
+      the calibration's error both ways ("held-out (LOTO)" and "nested").

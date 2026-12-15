@@ -22,7 +22,7 @@ use gaze_types::{FaceBox, GazeEstimate};
 use crate::backend::{BackendStatus, BackendUpdate, CalibrationSummary, GazeBackend, PreviewFrame, ShellClock, TargetMonitor, UiWaker};
 use crate::config::{CameraConfig, Config};
 use crate::messages::{self, RETRY_FAST, camera_error_status};
-use crate::pipeline::{Pipeline, PipelineConfig};
+use crate::pipeline::{Fitted, Pipeline, PipelineConfig};
 use crate::recorder::{Recorder, RecorderConfig};
 use crate::saved;
 use crate::status::{DebounceTimes, StatusDebouncer};
@@ -121,6 +121,8 @@ enum Cmd {
     BeginTarget(u64, usize, [f32; 2]),
     EndTarget(u64, usize),
     Finish(u64),
+    /// The shell took run `g`'s successful result: activate and save it.
+    Commit(u64),
     Cancel(u64),
     Shutdown,
 }
@@ -218,18 +220,31 @@ impl GazeBackend for CameraBackend {
 
     fn poll(&mut self) -> BackendUpdate {
         let mut o = lock(&self.outbox);
+        let mut commit = None;
         let result = match o.result.take() {
             Some((g, r)) if Some(g) == self.current => {
                 self.current = None;
+                // The shell is still waiting for this run (it clears `current` through
+                // `cancel_calibration` whenever it stops waiting), so the fit is accepted.
+                if r.is_ok() {
+                    commit = Some(g);
+                }
                 Some(r)
             }
             Some((g, _)) => {
+                // Arrived after the shell gave up or cancelled; the worker discards the fit
+                // when the `Cancel` the shell sent reaches it.
                 tracing::debug!("dropping a stale calibration result (run {g})");
                 None
             }
             None => None,
         };
-        BackendUpdate { estimates: o.estimates.drain(..).collect(), status: o.status.clone(), preview: o.preview.take(), calibration_result: result }
+        let update = BackendUpdate { estimates: o.estimates.drain(..).collect(), status: o.status.clone(), preview: o.preview.take(), calibration_result: result };
+        drop(o);
+        if let Some(g) = commit {
+            self.send(Cmd::Commit(g));
+        }
+        update
     }
 
     fn begin_calibration(&mut self) {
@@ -346,6 +361,8 @@ struct Worker {
     last_t: f64,
     last_error: Option<String>,
     run: Option<u64>,
+    /// A successful fit delivered to the shell but not yet accepted: its run and file.
+    unconfirmed: Option<(u64, Fitted)>,
     monitor: [u32; 2],
 }
 
@@ -369,6 +386,7 @@ impl Worker {
             last_t: f64::NEG_INFINITY,
             last_error: None,
             run: None,
+            unconfirmed: None,
             monitor,
         }
     }
@@ -476,6 +494,8 @@ impl Worker {
             }
             Cmd::Begin(g) => {
                 self.run = Some(g);
+                // An uncommitted fit of an earlier run is dropped by `begin_calibration` too.
+                self.unconfirmed = None;
                 self.pipeline.begin_calibration();
                 tracing::info!("calibration run {g} started");
                 if let Some(r) = &mut self.recorder {
@@ -497,17 +517,27 @@ impl Worker {
             }
             Cmd::Finish(g) if self.run == Some(g) => {
                 self.run = None;
+                // Activated and saved only on `Commit`: the shell may have given up waiting
+                // (compute timeout) by the time the fit is done.
                 let result = self.pipeline.finish_calibration().map(|f| {
-                    match saved::save_atomic(&self.settings.calibration_path, &f.file) {
-                        Ok(()) => tracing::info!("calibration saved to {} ({})", self.settings.calibration_path.display(), f.context),
-                        Err(e) => tracing::warn!("could not save the calibration to {}: {e}", self.settings.calibration_path.display()),
-                    }
-                    f.summary
+                    let summary = f.summary.clone();
+                    self.unconfirmed = Some((g, f));
+                    summary
                 });
                 if let Some(r) = &mut self.recorder {
                     r.calibration_ended(now);
                 }
                 self.deliver(g, result);
+            }
+            Cmd::Commit(g) if self.unconfirmed.as_ref().is_some_and(|(r, _)| *r == g) => {
+                let Some((_, f)) = self.unconfirmed.take() else { return true };
+                if self.pipeline.commit_calibration() {
+                    let path = &self.settings.calibration_path;
+                    match saved::save_atomic(path, &f.file) {
+                        Ok(()) => tracing::info!("calibration run {g} accepted and saved to {} ({})", path.display(), f.context),
+                        Err(e) => tracing::warn!("could not save the calibration to {}: {e}", path.display()),
+                    }
+                }
             }
             Cmd::Cancel(g) if self.run == Some(g) => {
                 self.run = None;
@@ -517,7 +547,12 @@ impl Worker {
                     r.calibration_ended(now);
                 }
             }
-            Cmd::BeginTarget(..) | Cmd::EndTarget(..) | Cmd::Finish(_) | Cmd::Cancel(_) => {}
+            Cmd::Cancel(g) if self.unconfirmed.as_ref().is_some_and(|(r, _)| *r == g) => {
+                self.unconfirmed = None;
+                self.pipeline.cancel_calibration();
+                tracing::warn!("calibration run {g} finished after the overlay stopped waiting for it; discarded, previous calibration kept");
+            }
+            Cmd::BeginTarget(..) | Cmd::EndTarget(..) | Cmd::Finish(_) | Cmd::Commit(_) | Cmd::Cancel(_) => {}
         }
         true
     }
@@ -715,5 +750,83 @@ mod tests {
         assert!(b.poll().calibration_result.is_none(), "delivered at most once per run");
         b.shutdown();
         b.shutdown();
+    }
+
+    /// The UI side tells the worker to activate a fit only when the shell takes the result.
+    #[test]
+    fn only_results_the_shell_takes_are_committed() {
+        use crate::backend::CalibrationGrade;
+        let ok = || Ok(CalibrationSummary { mean_error: 0.05, grade: CalibrationGrade::Fair, points_used: 13, points_total: 13 });
+        let mut b = CameraBackend::new(CameraSettings::from_config(&Config::default()));
+        let (tx, rx) = mpsc::channel();
+        b.tx = Some(tx);
+        let sent = |rx: &Receiver<Cmd>| rx.try_iter().map(|c| format!("{c:?}")).collect::<Vec<_>>();
+        // Run 1 arrives while the shell waits: committed.
+        b.begin_calibration();
+        b.finish_calibration();
+        lock(&b.outbox).result = Some((1, ok()));
+        assert!(b.poll().calibration_result.is_some());
+        assert_eq!(sent(&rx), ["Begin(1)", "Finish(1)", "Commit(1)"]);
+        // Run 2: the shell's compute timeout fires first (it cancels), then the fit arrives.
+        b.begin_calibration();
+        b.finish_calibration();
+        b.cancel_calibration();
+        lock(&b.outbox).result = Some((2, ok()));
+        assert!(b.poll().calibration_result.is_none());
+        assert_eq!(sent(&rx), ["Begin(2)", "Finish(2)", "Cancel(2)"], "no commit for a run the shell gave up on");
+        // Run 3: a failure is delivered but there is nothing to commit.
+        b.begin_calibration();
+        b.finish_calibration();
+        lock(&b.outbox).result = Some((3, Err("no".into())));
+        assert!(b.poll().calibration_result.is_some());
+        assert_eq!(sent(&rx), ["Begin(3)", "Finish(3)"]);
+        b.tx = None;
+    }
+
+    /// The worker side of the same protocol, on synthetic video: a fit is activated and saved
+    /// only on `Commit`; one that completes after the shell gave up (its compute timeout sends
+    /// `Cancel`) is discarded and the previous calibration stays, in memory and on disk.
+    #[test]
+    fn late_calibration_results_are_discarded() {
+        use crate::pipeline_tests::{CAMERA, MONITOR, Sim, run_dots};
+        let dir = std::env::temp_dir().join(format!("gaze-overlay-worker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = CameraSettings::from_config(&Config::default());
+        settings.calibration_path = dir.join("calibration.bin");
+        let path = settings.calibration_path.clone();
+        let (_tx, rx) = mpsc::channel();
+        let outbox = Arc::new(Mutex::new(Outbox { estimates: VecDeque::new(), status: BackendStatus::Starting, preview: None, result: None }));
+        let mut w = Worker::new(settings, rx, Arc::clone(&outbox), UiWaker::noop(), ShellClock::new(), MONITOR);
+        w.pipeline.set_camera(CAMERA);
+        let mut sim = Sim::new(11);
+        for _ in 0..30 {
+            sim.feed(&mut w.pipeline, [0.5, 0.5]);
+        }
+        let run = |w: &mut Worker, sim: &mut Sim, g: u64| {
+            assert!(w.handle(Cmd::Begin(g)));
+            assert_eq!(run_dots(&mut w.pipeline, sim, g, |_| false), Some(Ok(())));
+            assert!(w.handle(Cmd::Finish(g)));
+            let (rg, r) = lock(&outbox).result.take().expect("result delivered");
+            assert_eq!(rg, g);
+            r.expect("the fit succeeds")
+        };
+
+        // 1. Taken by the shell in time.
+        run(&mut w, &mut sim, 1);
+        assert!(!w.pipeline.is_calibrated() && !path.exists(), "nothing changes before the shell takes it");
+        w.handle(Cmd::Commit(1));
+        assert!(w.pipeline.is_calibrated());
+        let first = std::fs::read(&path).expect("saved on commit");
+
+        // 2. Finished after the shell gave up.
+        run(&mut w, &mut sim, 2);
+        w.handle(Cmd::Cancel(2));
+        w.handle(Cmd::Commit(2)); // can't happen (the shell sends none), and would be ignored
+        assert!(w.unconfirmed.is_none() && !w.pipeline.has_uncommitted_calibration());
+        assert!(w.pipeline.is_calibrated(), "the previous calibration is back in use");
+        assert_eq!(std::fs::read(&path).unwrap(), first, "the saved file is untouched");
+        let (_, blob) = saved::decode(&first).unwrap();
+        assert_eq!(w.pipeline.installed_calibration().map(|c| c.to_bytes()), Some(blob.to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

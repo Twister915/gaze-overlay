@@ -32,7 +32,7 @@ pub struct CalibrationTimings {
 
 impl Default for CalibrationTimings {
     fn default() -> Self {
-        Self { intro: 2.5, travel: 0.8, collect: 1.0, result: 3.0, compute_timeout: 20.0 }
+        Self { intro: 4.0, travel: 0.8, collect: 1.0, result: 3.0, compute_timeout: 20.0 }
     }
 }
 

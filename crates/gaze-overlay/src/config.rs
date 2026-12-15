@@ -176,6 +176,13 @@ pub struct TrackingConfig {
     pub calibration_max_error: f32,
     /// Calibration dots that must yield usable data.
     pub calibration_min_points: u32,
+    /// Scale of the head-rotation (nose parallax) correction at run time: 1 = as fitted, 0 = off.
+    pub parallax_gain: f32,
+    /// Largest gaze shift the head-rotation correction may apply, fraction of the screen per axis.
+    pub max_parallax_shift: f32,
+    /// Use head rotation at all: `false` fits new calibrations without it and switches the
+    /// correction of a saved one off (as if `parallax_gain` were 0).
+    pub use_parallax: bool,
 }
 
 /// `[debug]` — offline-diagnosis recording.
@@ -254,7 +261,7 @@ impl Default for Config {
             calibration: CalibrationConfig {
                 points: 13,
                 margin: 0.08,
-                intro_seconds: 2.5,
+                intro_seconds: 4.0,
                 travel_seconds: 0.8,
                 collect_seconds: 1.0,
                 result_seconds: 3.0,
@@ -292,6 +299,9 @@ impl Default for Config {
                 calibration_min_confidence: cc.min_confidence,
                 calibration_max_error: cc.max_mean_error,
                 calibration_min_points: cc.min_targets as u32,
+                parallax_gain: tc.parallax_gain,
+                max_parallax_shift: tc.max_parallax_shift,
+                use_parallax: cc.use_parallax,
             },
             simulate: SimulateConfig {
                 noise: 0.012,
@@ -512,6 +522,9 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
         calibration_min_confidence: s.f32("calibration_min_confidence", t.calibration_min_confidence, 0.0, 1.0),
         calibration_max_error: s.f32("calibration_max_error", t.calibration_max_error, 0.02, 1.0),
         calibration_min_points: s.u32("calibration_min_points", t.calibration_min_points, 3, 13),
+        parallax_gain: s.f32("parallax_gain", t.parallax_gain, 0.0, 2.0),
+        max_parallax_shift: s.f32("max_parallax_shift", t.max_parallax_shift, 0.0, 2.0),
+        use_parallax: s.bool("use_parallax", t.use_parallax),
     };
     if tracking.anchor_good_ncc <= tracking.anchor_lost_ncc {
         s.warn(format!(
@@ -789,8 +802,9 @@ covariance_scale = {cov_scale}
 # Run tracking below normal thread priority so the game always gets the CPU first.
 lower_priority = {lower_prio}
 # Head anchor (skin between the eyes) match quality, 0 - 1: below anchor_lost_ncc tracking is
-# lost; at anchor_good_ncc it is fully trusted. Lower both a little if tracking keeps dropping
-# in poor light.
+# lost; at anchor_good_ncc it is fully trusted. The match already allows for light that is
+# brighter on one side of the face; lower both a little only if tracking keeps dropping and
+# the preview's "anchor" number stays low.
 anchor_lost_ncc = {lost_ncc}
 anchor_good_ncc = {good_ncc}
 # Minimum iris-detection quality (0 - 1) for an eye to be used. Lower it if eyes are rarely
@@ -813,6 +827,17 @@ calibration_min_confidence = {cal_conf}
 calibration_max_error = {cal_err_max}
 # ...and at least this many dots must give usable data.
 calibration_min_points = {cal_points}
+# Head-rotation correction, measured from the nose. It is strong (a small nose movement moves
+# the gaze a lot), so camera noise on the nose shows up as gaze jitter. If the gaze point
+# jitters or swims when you move your head, lower parallax_gain (1.0 = full correction,
+# 0.0 = none; 0.0 - 2.0).
+parallax_gain = {px_gain}
+# Largest shift the head-rotation correction may apply, fraction of the screen per axis
+# (0.0 - 2.0). Turning towards a screen corner legitimately needs about 0.5.
+max_parallax_shift = {px_shift}
+# false = ignore head rotation entirely: calibrations are fitted without it and the correction
+# of a saved one is switched off. Calibrate again after changing this.
+use_parallax = {use_px}
 
 [simulate]
 # Settings for `gaze-overlay --simulate` (gaze follows the mouse cursor).
@@ -883,6 +908,9 @@ record_seconds_after = {rec_after}
         cal_conf = fmt_f32(t.calibration_min_confidence),
         cal_err_max = fmt_f32(t.calibration_max_error),
         cal_points = t.calibration_min_points,
+        px_gain = fmt_f32(t.parallax_gain),
+        px_shift = fmt_f32(t.max_parallax_shift),
+        use_px = t.use_parallax,
         noise = fmt_f32(sim.noise),
         sigma = fmt_f32(sim.sigma),
         rate = fmt_f32(sim.rate_hz),
@@ -918,7 +946,7 @@ mod tests {
             ("calibration", 8),
             ("hotkeys", 4),
             ("camera", 4),
-            ("tracking", 16),
+            ("tracking", 19),
             ("simulate", 4),
             ("debug", 4),
         ];
@@ -938,6 +966,8 @@ mod tests {
         assert_eq!(d.tracking.face_box_eye_y, tc.face_box.eye_y);
         assert_eq!(d.tracking.calibration_max_error, cc.max_mean_error);
         assert_eq!(d.tracking.calibration_min_points as usize, cc.min_targets);
+        assert_eq!((d.tracking.parallax_gain, d.tracking.max_parallax_shift), (tc.parallax_gain, tc.max_parallax_shift));
+        assert_eq!(d.tracking.use_parallax, cc.use_parallax);
         assert!(d.overlay.click_through);
         assert_eq!(d.debug.record_dir, None);
     }
@@ -965,6 +995,9 @@ mod tests {
             calibration_min_confidence = 0.25
             calibration_max_error = 0.15
             calibration_min_points = 5
+            parallax_gain = 0.4
+            max_parallax_shift = 0.3
+            use_parallax = false
             [debug]
             record_dir = 'C:\gaze rec'
             record_frame_every = 5
@@ -982,6 +1015,7 @@ mod tests {
         assert_eq!((t.reference_frames, t.max_coast_seconds), (20, 0.3));
         assert_eq!((t.face_box_eye_y, t.face_box_eye_dx), (0.4, 0.22));
         assert_eq!((t.calibration_min_confidence, t.calibration_max_error, t.calibration_min_points), (0.25, 0.15, 5));
+        assert_eq!((t.parallax_gain, t.max_parallax_shift, t.use_parallax), (0.4, 0.3, false));
         assert_eq!(cfg.debug.record_dir, Some(PathBuf::from("C:\\gaze rec")));
         assert_eq!((cfg.debug.record_frame_every, cfg.debug.record_max_mb, cfg.debug.record_seconds_after), (5, 50, 10.0));
         // Empty record_dir means off.
@@ -1004,6 +1038,26 @@ mod tests {
         assert_eq!(w.len(), 4, "{w:#?}");
         for key in ["tracking.anchor_good_ncc", "tracking.covariance_scale", "tracking.reference_frames", "debug.record_dir"] {
             assert!(w.iter().any(|m| m.starts_with(key)), "missing warning for {key}: {w:#?}");
+        }
+    }
+
+    #[test]
+    fn parallax_keys_are_validated() {
+        let d = Config::default();
+        let (cfg, w) = parse_config("[tracking]\nparallax_gain = -1\nmax_parallax_shift = 5\nuse_parallax = \"no\"").unwrap();
+        assert_eq!(cfg.tracking.parallax_gain, 0.0);
+        assert_eq!(cfg.tracking.max_parallax_shift, 2.0);
+        assert_eq!(cfg.tracking.use_parallax, d.tracking.use_parallax);
+        assert_eq!(w.len(), 3, "{w:#?}");
+        for key in ["tracking.parallax_gain", "tracking.max_parallax_shift", "tracking.use_parallax"] {
+            assert!(w.iter().any(|m| m.starts_with(key)), "missing warning for {key}: {w:#?}");
+        }
+        let (cfg, w) = parse_config("[tracking]\nparallax_gain = nan").unwrap();
+        assert_eq!((cfg.tracking.parallax_gain, w.len()), (d.tracking.parallax_gain, 1));
+        // The generated file documents them with their defaults.
+        let text = default_config_text();
+        for key in ["parallax_gain = 1.0", "max_parallax_shift = 1.0", "use_parallax = true"] {
+            assert!(text.contains(key), "{key} missing from the default config");
         }
     }
 

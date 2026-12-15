@@ -1,4 +1,4 @@
-//! The per-frame faÃ§ade: [`GazeTracker`].
+//! The per-frame facade: [`GazeTracker`].
 
 use crate::anchor::{refine, search_wide, track_local, Pose, Template, TemplateAccumulator, TrackResult};
 use crate::calibration::Calibration;

@@ -13,13 +13,13 @@ use crate::config::Config;
 use crate::pipeline::{Fitted, Pipeline, PipelineConfig};
 use crate::saved;
 
-const CAMERA: &str = "Synthetic Cam";
-const MONITOR: [u32; 2] = [2560, 1440];
+pub(crate) const CAMERA: &str = "Synthetic Cam";
+pub(crate) const MONITOR: [u32; 2] = [2560, 1440];
 
 /// Synthetic webcam (after gaze-core's end-to-end test): a head that sways slowly, turns a
 /// little towards what it looks at and blinks now and then. The OS face detector is the
 /// ground-truth face box with a few pixels of jitter, delivered only when the pipeline asks.
-struct Sim {
+pub(crate) struct Sim {
     scene: Scene,
     base: FaceParams,
     opts: RenderOptions,
@@ -33,7 +33,7 @@ struct Sim {
 }
 
 impl Sim {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         let scene = Scene::webcam_480p();
         let mut rng = Rng::new(seed);
         let phase = [0; 6].map(|_| rng.range(0.0, std::f32::consts::TAU));
@@ -79,27 +79,42 @@ impl Sim {
     }
 
     /// Feeds one frame to the pipeline the way the worker does (face box only when due).
-    fn feed(&mut self, p: &mut Pipeline, target: [f32; 2]) -> crate::pipeline::FrameEvents {
+    pub(crate) fn feed(&mut self, p: &mut Pipeline, target: [f32; 2]) -> crate::pipeline::FrameEvents {
         let (img, face, t) = self.next(target);
         let face = if p.needs_face(t) { face } else { None };
         p.process(&img, face, t)
     }
 }
 
-fn new_pipeline() -> Pipeline {
+pub(crate) fn new_pipeline() -> Pipeline {
     let mut p = Pipeline::new(PipelineConfig::default(), MONITOR);
     p.set_camera(CAMERA);
     p
 }
 
-/// Runs a full calibration with the app's real flow and default timings. `on_frame` may stop
-/// the run early (returns true = cancel now).
-fn run_calibration(p: &mut Pipeline, sim: &mut Sim, seed: u64, mut cancel_at: impl FnMut(&CalibrationFlow) -> bool) -> Option<Result<Fitted, String>> {
+/// Runs a full calibration with the app's real flow and default timings. `cancel_at` may stop
+/// the run early (returns true = cancel now). A successful fit is committed (the shell took it).
+fn run_calibration(p: &mut Pipeline, sim: &mut Sim, seed: u64, cancel_at: impl FnMut(&CalibrationFlow) -> bool) -> Option<Result<Fitted, String>> {
+    p.begin_calibration();
+    let r = match run_dots(p, sim, seed, cancel_at)? {
+        Ok(()) => p.finish_calibration(),
+        Err(e) => Err(e),
+    };
+    if r.is_ok() {
+        assert!(!p.is_calibrated() && p.has_uncommitted_calibration(), "not active before the shell accepts it");
+        assert!(p.commit_calibration());
+    }
+    Some(r)
+}
+
+/// Shows the intro and every dot of a run already begun (`begin_calibration`), feeding the
+/// pipeline the user's view. `Some(Ok(()))` = ready to fit, `Some(Err(_))` = early failure (run
+/// cancelled), `None` = cancelled by `cancel_at`.
+pub(crate) fn run_dots(p: &mut Pipeline, sim: &mut Sim, seed: u64, mut cancel_at: impl FnMut(&CalibrationFlow) -> bool) -> Option<Result<(), String>> {
     let cfg = Config::default();
     let targets = calibration_targets(cfg.calibration.points, cfg.calibration.margin, seed);
     assert_eq!(targets.len(), 13);
     let mut flow = CalibrationFlow::new(targets, CalibrationTimings::from_config(&cfg.calibration), sim.t);
-    p.begin_calibration();
     sim.blink_prob = 0.02;
     loop {
         let now = sim.t;
@@ -112,7 +127,7 @@ fn run_calibration(p: &mut Pipeline, sim: &mut Sim, seed: u64, mut cancel_at: im
                         return Some(Err(e));
                     }
                 }
-                CalibrationAction::Finish => return Some(p.finish_calibration()),
+                CalibrationAction::Finish => return Some(Ok(())),
                 CalibrationAction::Closed => unreachable!(),
             }
         }
@@ -192,7 +207,13 @@ fn calibration_end_to_end_on_synthetic_video() {
     // 1. Full calibration through the real flow.
     let fitted = run_calibration(&mut p, &mut sim, 1, |_| false).expect("ran to the end").expect("calibration succeeds");
     let s = &fitted.summary;
-    eprintln!("calibration: mean error {:.4} ({:?}), {}/{} dots", s.mean_error, s.grade, s.points_used, s.points_total);
+    eprintln!(
+        "calibration: shown error {:.4} ({:?}), LOTO {:.4}, nested {:?}, {}/{} dots",
+        s.mean_error, s.grade, fitted.loto_error, fitted.nested_error, s.points_used, s.points_total
+    );
+    // The card shows the honest (nested) estimate when it was affordable, else the fit's own.
+    assert_eq!(s.mean_error, fitted.nested_error.unwrap_or(fitted.loto_error));
+    assert_eq!(s.grade, crate::backend::CalibrationGrade::from_mean_error(s.mean_error));
     assert_eq!(s.points_total, 13);
     assert!(s.points_used >= 10, "{s:?}");
     assert!(s.mean_error < 0.1, "{s:?}");

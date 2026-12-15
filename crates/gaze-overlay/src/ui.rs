@@ -472,8 +472,10 @@ fn build_calibration(state: &UiState<'_>, view: &CalibrationView<'_>, text: &mut
         CalibrationView::Intro { t } => {
             let fade = (t * 8.0).min(1.0);
             backdrop(fade, out);
+            // Not "keep your head still": a still head during calibration leaves the head-pose
+            // terms unfitted, and gaze then drifts once the head moves while playing.
             let body = format!(
-                "Look at each dot until it fills.\nKeep your head roughly still.\n{} to cancel.",
+                "Look at each dot until it fills.\nLet your head turn toward it a little, as when playing.\nSit at your normal distance. {} to cancel.",
                 state.cancel_hint
             );
             card(state, text, "Calibration", &body, fade, center, out);
@@ -736,6 +738,36 @@ pub(crate) mod tests {
         s.calibration = Some(CalibrationView::Result { result: &ok, t: 0.5 });
         let items = build(&s, &mut FakeText);
         assert!(items.iter().filter(|i| matches!(i, DrawItem::Text { .. })).count() == 2);
+    }
+
+    #[test]
+    fn intro_card_asks_for_natural_head_movement_and_fits() {
+        let mut s = state(&[]);
+        s.screen = [1280.0, 720.0];
+        s.cancel_hint = "Ctrl+Alt+C";
+        s.calibration = Some(CalibrationView::Intro { t: 0.5 });
+        let items = build(&s, &mut FakeText);
+        let body = items
+            .iter()
+            .find_map(|i| match i {
+                DrawItem::Text { key, .. } if key.text.starts_with("Look at each dot") => Some(key.text.clone()),
+                _ => None,
+            })
+            .expect("intro body");
+        assert!(!body.to_lowercase().contains("still"), "{body}");
+        assert!(body.contains("head turn toward it") && body.contains("normal distance") && body.contains("Ctrl+Alt+C to cancel"), "{body}");
+        // Three short lines: no wrapping at 20 px on a 1280 px screen (card max 70% wide).
+        assert_eq!(body.lines().count(), 3, "{body}");
+        assert!(body.lines().all(|l| l.chars().count() as f32 * 20.0 * 0.5 <= 0.7 * 1280.0 - 2.0 * 28.0), "{body}");
+        // The card stays on screen.
+        let panel = items
+            .iter()
+            .find_map(|i| match i {
+                DrawItem::Shape(sh) if sh.kind == ShapeKind::RoundRect && sh.rect != [0.0, 0.0, 1280.0, 720.0] => Some(sh.rect),
+                _ => None,
+            })
+            .expect("card");
+        assert!(panel[0] >= 0.0 && panel[1] >= 0.0 && panel[2] <= 1280.0 && panel[3] <= 720.0, "{panel:?}");
     }
 
     #[test]
