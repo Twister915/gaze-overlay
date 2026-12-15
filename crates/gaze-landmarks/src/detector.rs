@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gaze_types::FaceBox;
 
 use crate::error::LandmarkError;
-use crate::frame::{Frame, sample_crop_nchw};
+use crate::frame::{Frame, sample_crop_nchw_with_taps};
 use crate::geometry::{RotatedRect, rect_from_face_box, rect_from_points};
 use crate::iris::{EyeOutline, IrisFinder};
 use crate::mesh::{
@@ -51,6 +51,11 @@ pub struct DetectorOptions {
     pub max_box_disagreement: f32,
     /// Fit the iris inside each eye outline. Default `true`.
     pub iris: bool,
+    /// Most bilinear taps per axis when area-filtering the 192 x 192 crop (see
+    /// [`crate::sample_crop_nchw_with_taps`]). The crop costs `taps²` samples per pixel: a 1080p
+    /// face crop wants 4, a close-up 8. Default 3, which costs 1080p about what 720p costs with
+    /// landmark and gaze accuracy unchanged on the dense recordings.
+    pub max_crop_taps: u32,
 }
 
 impl Default for DetectorOptions {
@@ -68,6 +73,7 @@ impl Default for DetectorOptions {
             face_box_center_dy: 0.07,
             max_box_disagreement: 0.35,
             iris: true,
+            max_crop_taps: 3,
         }
     }
 }
@@ -365,7 +371,8 @@ impl LandmarkDetector {
             return Ok(false);
         }
         let t0 = Instant::now();
-        self.session.write_input(|buf| sample_crop_nchw(frame, rect, INPUT_SIZE, buf))?;
+        let taps = self.options.max_crop_taps.max(1) as usize;
+        self.session.write_input(|buf| sample_crop_nchw_with_taps(frame, rect, INPUT_SIZE, taps, buf))?;
         let t1 = Instant::now();
         self.session.evaluate()?;
         let presence = self.session.read_output(0, |s| s[0])?;

@@ -22,6 +22,15 @@
 //! library's learning curve (fit on n runs of the held-out run's camera group, through
 //! `LandmarkCalibrationBuilder::begin_run`) to the model comparison.
 //!
+//! `--posture` runs the posture study (`posture.rs`) after the per-run part for the first mode:
+//! per configuration variant, leave-one-run-out per camera group, coefficient anatomy,
+//! within-dot and same-dot posture sensitivity, run-level bias against posture differences,
+//! the head-turning run as extra training data, temporal-filter jitter and lag, and the touch-up
+//! table within and across camera positions. `--posture-warp` adds the synthetic perturbation
+//! test (collect frames translated, scaled and rolled before detection); `--posture-only`
+//! implies `--posture` and stops after it. `GAZE_POSTURE_VARIANTS=0,3` picks variants;
+//! `GAZE_REPLAY_MAX_CROP_TAPS` overrides `DetectorOptions::max_crop_taps`.
+//!
 //! Reads both layouts:
 //! * raw recordings: `frames.csv` with `phase`, `dot_index`, `dot_x`, `dot_y`, `frame_file`,
 //!   optional `u_file` / `v_file` (else `frame-N.u.pgm` / `frame-N.v.pgm` next to the luma file
@@ -40,6 +49,8 @@
 //! The recordings are webcam images of the user: PNGs go to the scratch directory only.
 
 mod appearance;
+mod posture;
+mod setup;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -48,6 +59,7 @@ use std::time::Instant;
 use gaze_landmarks::{
     DetectorOptions, DevicePreference, EyePatch, FaceLandmarks, eye_patch, FeatureSet, Frame, GazeEstimator, LandmarkCalibration, LandmarkCalibrationBuilder,
     LandmarkCalibrationConfig, LandmarkCalibrationReport, LandmarkDetector, LandmarkFrameOutput, LandmarkTrackerConfig,
+    SetupAccumulator,
 };
 use gaze_types::{FaceBox, GrayImage};
 
@@ -255,6 +267,8 @@ struct Detected {
     /// Per frame: colour conversion and detect, ms.
     convert_ms: Vec<f64>,
     detect_ms: Vec<f64>,
+    /// Per frame: the detector's crop, inference and post-processing times, ms.
+    stages_ms: Vec<[f64; 3]>,
     /// `[spec][frame]`: both eyes' normalised patches (right, then mirrored left), see
     /// `appearance::SPECS`; empty unless `--appearance`.
     patches: Vec<Vec<Option<Vec<f32>>>>,
@@ -266,19 +280,28 @@ struct Run {
     /// NaN) for grouping runs by camera position.
     thumb: Vec<f32>,
     modes: Vec<(Mode, Detected)>,
+    /// `--setup`: per frame, the first mode's single-frame set-up accumulator (None without a
+    /// face), the same on an exposure-altered copy of every tenth frame, and the cost in ms.
+    setup: Vec<Option<SetupAccumulator>>,
+    setup_dim: Vec<Option<SetupAccumulator>>,
+    setup_ms: Vec<f64>,
 }
 
 fn nearest_box(boxes: &[(f64, FaceBox)], t: f64) -> Option<FaceBox> {
     boxes.iter().min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())).filter(|(bt, _)| (bt - t).abs() <= 0.5).map(|&(_, b)| b)
 }
 
-fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePreference, png_dir: Option<&Path>, with_patches: bool) -> Run {
+#[allow(clippy::too_many_arguments)]
+fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePreference, png_dir: Option<&Path>, png_frames: &[usize], with_patches: bool, with_setup: bool) -> Run {
+    let (mut setup, mut setup_dim, mut setup_ms) = (Vec::new(), Vec::new(), Vec::new());
+    let mut dim = GrayImage::default();
     let mut dets: Vec<(Mode, LandmarkDetector, Detected)> = modes
         .iter()
         .map(|&m| {
-            let d = LandmarkDetector::with_options(model, DetectorOptions { device, ..DetectorOptions::default() }).expect("load model");
+            let max_crop_taps = std::env::var("GAZE_REPLAY_MAX_CROP_TAPS").ok().and_then(|s| s.parse().ok()).unwrap_or(DetectorOptions::default().max_crop_taps);
+            let d = LandmarkDetector::with_options(model, DetectorOptions { device, max_crop_taps, ..DetectorOptions::default() }).expect("load model");
             let patches = if with_patches { vec![Vec::new(); appearance::SPECS.len()] } else { Vec::new() };
-            (m, d, Detected { frame_size: [0, 0], landmarks: Vec::new(), eye: Vec::new(), faces: Vec::new(), convert_ms: Vec::new(), detect_ms: Vec::new(), patches })
+            (m, d, Detected { frame_size: [0, 0], landmarks: Vec::new(), eye: Vec::new(), faces: Vec::new(), convert_ms: Vec::new(), detect_ms: Vec::new(), stages_ms: Vec::new(), patches })
         })
         .collect();
     let mut gx = GrayImage::default();
@@ -295,13 +318,18 @@ fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePref
                     r.faces.push(None);
                     r.convert_ms.push(0.0);
                     r.detect_ms.push(0.0);
+                    r.stages_ms.push([0.0; 3]);
                     r.patches.iter_mut().for_each(|p| p.push(None));
+                }
+                if with_setup {
+                    setup.push(None);
+                    setup_dim.push(None);
                 }
                 continue;
             }
         };
-        if !wrote_png
-            && f.phase == Phase::Collect
+        let index = dets.first().map_or(0, |d| d.2.landmarks.len());
+        if ((!wrote_png && f.phase == Phase::Collect) || png_frames.contains(&index))
             && let Some(dir) = png_dir
         {
             // Half-size frame for checking the camera position.
@@ -316,7 +344,8 @@ fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePref
                 })
                 .collect();
             let _ = std::fs::create_dir_all(dir);
-            let _ = write_png(&dir.join(format!("{}-first-collect.png", session.name)), w, h, &small);
+            let name = if wrote_png { format!("{}-frame-{index}.png", session.name) } else { format!("{}-first-collect.png", session.name) };
+            let _ = write_png(&dir.join(name), w, h, &small);
             wrote_png = true;
         }
         let chroma = f.chroma.as_ref().and_then(|(u, v)| Some((read_pgm(u).ok()?, read_pgm(v).ok()?)));
@@ -327,7 +356,7 @@ fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePref
             let c = chroma.as_ref().map(|(u, v)| (downscale(u, w.div_ceil(2), h.div_ceil(2)), downscale(v, w.div_ceil(2), h.div_ceil(2))));
             (downscale(&luma, w, h), c)
         });
-        for (mode, det, r) in &mut dets {
+        for (mi, (mode, det, r)) in dets.iter_mut().enumerate() {
             let small_mode = matches!(mode, Mode::Gray720 | Mode::Rgb720) && small.is_some();
             let s = if small_mode { scale } else { 1.0 };
             let face = f.face.or_else(|| if det.is_tracking() { None } else { nearest_box(&session.boxes, f.t) }).map(|b| FaceBox { x: b.x * s, y: b.y * s, w: b.w * s, h: b.h * s });
@@ -362,6 +391,8 @@ fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePref
             };
             r.convert_ms.push((t1 - t0).as_secs_f64() * 1e3);
             r.detect_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+            let st = det.last_timing();
+            r.stages_ms.push([st.crop, st.inference, st.post].map(|d| d.as_secs_f64() * 1e3));
             for (k, (_, spec)) in appearance::SPECS.iter().enumerate().take(r.patches.len()) {
                 let p = match (frame, &lm) {
                     (Some(fr), Some(l)) if !spec.chroma || matches!(fr, Frame::Yuv420 { .. }) => {
@@ -378,6 +409,30 @@ fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePref
             {
                 thumb = background_thumb(&luma, l);
             }
+            if with_setup && mi == 0 {
+                let (acc, alt) = match (frame, &lm) {
+                    (Some(fr), Some(l)) => {
+                        let t = Instant::now();
+                        let mut a = SetupAccumulator::new();
+                        let ok = a.add(&fr, l);
+                        setup_ms.push(t.elapsed().as_secs_f64() * 1e3);
+                        // Exposure / gain / gamma change: darker, flatter, lifted blacks.
+                        let alt = (setup.len() % 10 == 0 && ok).then(|| {
+                            dim.width = luma.width;
+                            dim.height = luma.height;
+                            dim.data.clear();
+                            dim.data.extend(luma.data.iter().map(|&y| (20.0 + 0.6 * 255.0 * (f32::from(y) / 255.0).powf(1.4)).round() as u8));
+                            let mut b = SetupAccumulator::new();
+                            // The landmarks are in the mode's frame coordinates; scale for 720 modes.
+                            (b.add(&Frame::Gray(&dim), l) && r.frame_size == [luma.width, luma.height]).then_some(b)
+                        });
+                        (ok.then_some(a), alt.flatten())
+                    }
+                    _ => (None, None),
+                };
+                setup.push(acc);
+                setup_dim.push(alt);
+            }
             r.eye.push(match (frame, &lm) {
                 (Some(fr), Some(l)) => EyePatch::extract(&fr, &l.right_eye, &l.left_eye),
                 _ => None,
@@ -386,7 +441,7 @@ fn detect_run(session: Session, modes: &[Mode], model: &Path, device: DevicePref
             r.faces.push(face);
         }
     }
-    Run { session, thumb, modes: dets.into_iter().map(|(m, _, r)| (m, r)).collect() }
+    Run { session, thumb, modes: dets.into_iter().map(|(m, _, r)| (m, r)).collect(), setup, setup_dim, setup_ms }
 }
 
 /// The camera planes as a frame when the chroma planes have the 4:2:0 size.
@@ -681,7 +736,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         if args[i].starts_with("--") {
-            i += if matches!(args[i].as_str(), "--investigate" | "--png" | "--dots" | "--appearance" | "--pooled-only" | "--learning-all" | "--curves") { 1 } else { 2 };
+            i += if matches!(args[i].as_str(), "--investigate" | "--png" | "--dots" | "--appearance" | "--pooled-only" | "--learning-all" | "--curves" | "--setup" | "--setup-only" | "--posture" | "--posture-warp" | "--posture-only") { 1 } else { 2 };
         } else {
             dirs.push(PathBuf::from(&args[i]));
             i += 1;
@@ -716,6 +771,14 @@ fn main() {
     let pooled_only = args.iter().any(|a| a == "--pooled-only");
     let learning_all = args.iter().any(|a| a == "--learning-all");
     let curves = args.iter().any(|a| a == "--curves");
+    let setup_only = args.iter().any(|a| a == "--setup-only");
+    // With --png: also these frame indices (half size), e.g. to look at a window the set-up
+    // check flags.
+    let png_frames: Vec<usize> = arg(&args, "--png-frames").map(|s| s.split(',').filter_map(|v| v.parse().ok()).collect()).unwrap_or_default();
+    let with_setup = setup_only || args.iter().any(|a| a == "--setup");
+    let posture_only = args.iter().any(|a| a == "--posture-only");
+    let posture_warp = args.iter().any(|a| a == "--posture-warp");
+    let posture_on = posture_only || posture_warp || args.iter().any(|a| a == "--posture");
 
     // 1. Detection (once per frame per mode).
     let mut runs = Vec::new();
@@ -728,7 +791,7 @@ fn main() {
             }
         };
         let t0 = Instant::now();
-        let run = detect_run(s, &modes, &model, device, png.then_some(out_dir.as_path()), with_appearance);
+        let run = detect_run(s, &modes, &model, device, png.then_some(out_dir.as_path()), &png_frames, with_appearance, with_setup);
         let s = &run.session;
         let n_collect = s.frames.iter().filter(|f| f.phase == Phase::Collect).count();
         let dots: std::collections::BTreeSet<usize> = s.frames.iter().filter(|f| f.phase == Phase::Collect).filter_map(|f| f.dot.map(|d| d.0)).collect();
@@ -750,8 +813,10 @@ fn main() {
                 v.sort_by(f64::total_cmp);
                 v.get(v.len() * 9 / 10).copied().unwrap_or(f64::NAN)
             };
+            let stage = |k: usize| median(&mut det.stages_ms.iter().map(|s| s[k]).collect::<Vec<_>>());
+            let (sc, si, sp) = (stage(0), stage(1), stage(2));
             println!(
-                "  [{}] landmarks on {found}/{} frames; per frame: conversion median {:.2} ms, detect median {:.2} ms (p90 {:.2})",
+                "  [{}] landmarks on {found}/{} frames; per frame: conversion median {:.2} ms, detect median {:.2} ms (p90 {:.2}; crop {sc:.2}, inference {si:.2}, post {sp:.2})",
                 m.name(),
                 det.landmarks.len(),
                 median(&mut cm),
@@ -820,6 +885,12 @@ fn main() {
     };
     println!("camera-position groups: {}", runs.iter().zip(&groups).map(|(r, g)| format!("{} = {g}", short(&r.session.name))).collect::<Vec<_>>().join(", "));
     assert_eq!(groups.len(), runs.len(), "--groups needs one label per session");
+    if with_setup {
+        setup::study(&runs, &groups);
+        if setup_only {
+            return;
+        }
+    }
     let cfg = LandmarkCalibrationConfig::default();
     for mi in 0..modes.len() {
         let mode = modes[mi];
@@ -874,6 +945,14 @@ fn main() {
             }
             cals.push(fitted.ok().map(|(c, _)| c));
             passes.push(pass);
+        }
+
+        if posture_on && mi == 0 {
+            let ctx = posture::Ctx { runs: &runs, passes: &passes, mi, groups: &groups, model: &model, device, warp: posture_warp };
+            posture::study(&ctx, &posture::variants(&cfg));
+            if posture_only {
+                return;
+            }
         }
 
         if with_appearance {

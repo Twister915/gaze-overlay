@@ -28,6 +28,7 @@ use crate::detector::{DetectorOptions, EyeLandmarks, FaceLandmarks, LandmarkDete
 use crate::error::LandmarkError;
 use crate::features::LandmarkFeatures;
 use crate::frame::Frame;
+use crate::setup::{SetupMatch, SetupMonitor, SetupSignature};
 
 /// Tracker settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,6 +54,12 @@ pub struct LandmarkTrackerConfig {
     pub max_coast_seconds: f32,
     /// Use the calibration's head-pose terms (false: held at their calibration mean).
     pub head_terms: bool,
+    /// Camera set-up signature ([`SetupSignature`]): seconds between the frames sampled into
+    /// the live signature and, after the reference capture, into the calibration run's
+    /// signature (every reference-capture frame is used). About 0.3 ms per sampled frame plus
+    /// one comparison (about 1 ms) per sample while a calibration with a signature is loaded.
+    /// 0 or negative: off.
+    pub setup_interval_seconds: f32,
 }
 
 impl Default for LandmarkTrackerConfig {
@@ -66,6 +73,7 @@ impl Default for LandmarkTrackerConfig {
             open_ratio: 0.9,
             max_coast_seconds: 0.5,
             head_terms: true,
+            setup_interval_seconds: 1.0,
         }
     }
 }
@@ -87,6 +95,16 @@ pub struct LandmarkReference {
     pub pose: [f32; 3],
     /// Eye-corner centroid, frame units.
     pub head_position: [f32; 2],
+}
+
+impl Default for LandmarkReference {
+    /// A plausible reference for tests and placeholders: 1280 x 720, openness 0.28 per eye,
+    /// eye span 90 px, head straight at (0.5, 0.45); `id` computed.
+    fn default() -> Self {
+        let mut r = Self { id: 0, frame_size: [1280, 720], openness: [0.28; 2], eye_span: 90.0, pose: [0.0; 3], head_position: [0.5, 0.45] };
+        r.id = r.compute_id();
+        r
+    }
 }
 
 impl LandmarkReference {
@@ -127,8 +145,10 @@ pub struct LandmarkQuality {
     pub confidence: f32,
 }
 
-/// One frame's measurement, for the calibration builder or prediction.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// One frame's measurement, for the calibration builder or prediction. `Default` (all zero, no
+/// reference, no patch) is for tests: `LandmarkObservation { features, ..Default::default() }`
+/// keeps compiling when fields are added.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LandmarkObservation {
     /// Frame timestamp, seconds.
     pub timestamp: f64,
@@ -559,6 +579,7 @@ pub struct LandmarkGazeTracker {
     detector: LandmarkDetector,
     estimator: GazeEstimator,
     faults: u32,
+    setup: SetupMonitor,
 }
 
 impl LandmarkGazeTracker {
@@ -569,7 +590,32 @@ impl LandmarkGazeTracker {
 
     /// Wraps an existing detector.
     pub fn from_detector(detector: LandmarkDetector, config: LandmarkTrackerConfig) -> Self {
-        Self { detector, estimator: GazeEstimator::new(config), faults: 0 }
+        Self { detector, estimator: GazeEstimator::new(config), faults: 0, setup: SetupMonitor::default() }
+    }
+
+    /// Camera set-up signature of the current (or last) calibration run: every reference-capture
+    /// frame, then one frame per [`LandmarkTrackerConfig::setup_interval_seconds`] until the
+    /// session ends ([`Self::set_calibration`]; [`Self::cancel_reference_capture`] drops it).
+    /// Store it with the run ([`crate::LandmarkCalibrationBuilder::set_run_setup`]) before
+    /// fitting; `None` before the first reference capture.
+    pub fn run_setup_signature(&self) -> Option<SetupSignature> {
+        self.setup.run_signature()
+    }
+
+    /// Rolling signature of the camera set-up as it is now (one frame per interval, roughly the
+    /// last ten samples; `None` until three frames with a face were sampled). Compare it with a
+    /// saved calibration's or builder's before reusing them
+    /// ([`crate::LandmarkCalibrationBuilder::setup_match`]).
+    pub fn live_setup_signature(&self) -> Option<SetupSignature> {
+        self.setup.live_signature()
+    }
+
+    /// The live signature against the loaded calibration's
+    /// ([`LandmarkCalibration::setup_signature`]), refreshed with every sampled frame (about
+    /// once a second): `Different` means the camera was moved since the calibration. `None`
+    /// without a calibration signature or before the live signature exists.
+    pub fn setup_check(&self) -> Option<SetupMatch> {
+        self.setup.check()
     }
 
     /// The detector (device, timing).
@@ -607,24 +653,37 @@ impl LandmarkGazeTracker {
         self.estimator.calibration()
     }
 
-    /// Installs a calibration.
-    pub fn set_calibration(&mut self, calibration: LandmarkCalibration) {
+    /// Installs a calibration. One without a set-up signature that was fitted on this session's
+    /// reference gets the session's run signature ([`Self::run_setup_signature`]); the run
+    /// signature stops growing.
+    pub fn set_calibration(&mut self, mut calibration: LandmarkCalibration) {
+        if calibration.setup_signature().is_none() && self.estimator.reference().is_some_and(|r| r.id == calibration.reference().id) {
+            calibration.set_setup_signature(self.setup.run_signature());
+        }
+        self.setup.end_run(true);
+        self.setup.calibration_changed();
         self.estimator.set_calibration(calibration);
     }
 
     /// Removes the calibration.
     pub fn clear_calibration(&mut self) {
+        self.setup.calibration_changed();
         self.estimator.clear_calibration();
     }
 
-    /// Starts a reference capture (see [`GazeEstimator::begin_reference_capture`]).
+    /// Starts a reference capture (see [`GazeEstimator::begin_reference_capture`]) and a new
+    /// run signature.
     pub fn begin_reference_capture(&mut self) {
+        self.setup.begin_run();
+        self.setup.calibration_changed();
         self.estimator.begin_reference_capture();
     }
 
     /// Abandons a calibration session without reloading the model (see
     /// [`GazeEstimator::cancel_reference_capture`]): the previous calibration stays usable.
     pub fn cancel_reference_capture(&mut self) -> bool {
+        self.setup.end_run(false);
+        self.setup.calibration_changed();
         self.estimator.cancel_reference_capture()
     }
 
@@ -655,6 +714,12 @@ impl LandmarkGazeTracker {
             Ok(l) => {
                 self.faults = 0;
                 let patch = l.and_then(|l| EyePatch::extract(&frame, &l.right_eye, &l.left_eye));
+                if let Some(l) = l {
+                    let interval = self.estimator.config().setup_interval_seconds;
+                    let capturing = self.estimator.is_capturing_reference();
+                    let against = self.estimator.calibration().and_then(LandmarkCalibration::setup_signature);
+                    self.setup.frame(&frame, l, t, interval, capturing, against);
+                }
                 self.estimator.step_with_patch(l, patch, size, face, t)
             }
             Err(e) => {

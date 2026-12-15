@@ -27,6 +27,28 @@
 //!    and uses the leading components as extra regression inputs ([FeatureSet::APPEARANCE], on by
 //!    default). On the dense recordings this roughly halved the error on held-out runs, most of
 //!    it vertical. Calibrations can pool several runs ([LandmarkCalibrationBuilder::begin_run]).
+//! 7. **Posture.** Head-movement samples ([LandmarkCalibrationBuilder::add_posture_sample]: the
+//!    user fixates one dot and moves the head) enter every training fold and are never scored
+//!    as a held-out dot. [LandmarkCalibrationConfig::posture] ([PostureCompensation]) maps head
+//!    translation and distance geometrically, and [LandmarkCalibrationConfig::run_offsets]
+//!    gives each pooled run its own offset; both are off by default (they did not help on
+//!    held-out runs; see their docs).
+//! 8. **Touch-up** ([TouchUpBuilder] → [GazeCorrection]): a few dots after calibrating, fitted
+//!    as an offset, per-axis scale or affine map on top of the calibration
+//!    ([LandmarkCalibration::set_correction]); saved with it, or on its own (`GZLMKCOR`).
+//!
+//! # Formats
+//!
+//! Calibrations (`GZLMKCAL`) are at version 4 (adds the touch-up correction and the posture
+//! frame), sample files (`GZLMKSMP`) at version 3 (adds the sample kind: calibration dot or
+//! head movement). Older versions are still read.
+//!
+//! # Cost
+//!
+//! [DetectorOptions::max_crop_taps] (default 3) caps the area filter of the crop resampler: at
+//! 1080p the crop costs about what 720p does (detect median about 4.4-4.9 ms instead of up to
+//! 10.8 ms with the old cap of 8), with the same landmark stability and held-out error. 2
+//! brings 1080p to about 720p's 3 ms at a small cost in iris confidence.
 //!
 //! # Conventions
 //!
@@ -57,6 +79,7 @@
 
 mod appearance;
 mod calibration;
+mod correction;
 mod detector;
 mod error;
 mod features;
@@ -66,7 +89,9 @@ mod geometry;
 pub mod iris;
 pub mod mesh;
 pub mod onnx_prep;
+mod posture;
 mod ridge;
+mod setup;
 mod winml;
 
 pub use detector::{
@@ -77,6 +102,7 @@ pub use calibration::{
     LandmarkCalibrationBuilder, LandmarkCalibrationConfig, LandmarkCalibrationError, LandmarkCalibrationReport,
     LandmarkPrediction, SAMPLES_FORMAT_VERSION, SAMPLES_MAGIC, TargetReport,
 };
+pub use correction::{CORRECTION_FORMAT_VERSION, CORRECTION_MAGIC, CorrectionKind, GazeCorrection, TouchUpBuilder, TouchUpDot, TouchUpError, TouchUpReport};
 pub use appearance::{APPEARANCE_COMPONENTS, EyePatch, PATCH, PATCH_LEN, PatchSpec, eye_patch};
 pub use error::LandmarkError;
 pub use features::{EyeFeatures, FeatureSet, Input, LandmarkFeatures};
@@ -85,9 +111,11 @@ pub use gaze::{
     LandmarkReference, LandmarkTrackerConfig,
 };
 pub use gaze_core::{CalibrationQuality, GazeFilter, TemporalConfig, TrackingState};
-pub use frame::{Frame, sample_crop_nchw, yuv_to_rgb};
+pub use frame::{Frame, sample_crop_nchw, sample_crop_nchw_with_taps, yuv_to_rgb};
 pub use geometry::{RotatedRect, rect_from_face_box, rect_from_points};
 pub use mesh::HeadPose;
+pub use posture::PostureCompensation;
+pub use setup::{SETUP_MAGIC, SetupAccumulator, SetupMatch, SetupPose, SetupSignature, SetupVerdict};
 pub use winml::{ActiveDevice, DevicePreference};
 
 /// Default location of the prepared model, relative to the workspace root.

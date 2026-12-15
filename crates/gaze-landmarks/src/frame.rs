@@ -165,10 +165,16 @@ pub(crate) fn taps_for(footprint: f32) -> usize {
 /// Tensor pixel `(i, j)` covers the crop extent `[i/n, (i+1)/n] x [j/n, (j+1)/n]`; it is the mean
 /// of `k x k` bilinear taps spread over that footprint (an area filter when shrinking).
 pub fn sample_crop_nchw(frame: &Frame<'_>, rect: &RotatedRect, n: usize, out: &mut [f32]) {
+    sample_crop_nchw_with_taps(frame, rect, n, 8, out);
+}
+
+/// [`sample_crop_nchw`] with at most `max_taps` taps per axis (the cost is `taps²` bilinear
+/// samples per output pixel; the detector uses [`crate::DetectorOptions::max_crop_taps`]).
+pub fn sample_crop_nchw_with_taps(frame: &Frame<'_>, rect: &RotatedRect, n: usize, max_taps: usize, out: &mut [f32]) {
     assert_eq!(out.len(), 3 * n * n, "output buffer must be 3*n*n");
     let step = rect.size / n as f32;
     let (eu, ev) = rect.axes();
-    let k = taps_for(step);
+    let k = taps_for(step).min(max_taps.max(1));
     let inv_taps = 1.0 / (k * k) as f32 / 255.0;
     // Image position of the crop extent's corner (u = v = 0).
     let ox = rect.cx - 0.5 * rect.size * (eu[0] + ev[0]);

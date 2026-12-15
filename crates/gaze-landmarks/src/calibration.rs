@@ -41,7 +41,10 @@
 
 use gaze_core::CalibrationQuality;
 
+use crate::correction::{CORRECTION_PAYLOAD_LEN, GazeCorrection};
+use crate::posture::{POSTURE_PAYLOAD_LEN, PostureCompensation, PostureFrame};
 use crate::appearance::{APPEARANCE_COMPONENTS, AppearanceBasis, EyePatch, PATCH_LEN, PatchStats};
+use crate::setup::{SetupMatch, SetupSignature, SetupVerdict};
 use crate::features::{EYE_VALUES, FeatureSet, Input, LandmarkFeatures};
 use crate::gaze::{LandmarkObservation, LandmarkReference};
 use crate::ridge::{LinearModel, Normal, prepare, quad_form};
@@ -69,7 +72,7 @@ pub struct LandmarkCalibrationConfig {
     /// than the best head-free model.
     pub head_margin: f64,
     /// Refuse head models whose direct coefficients have the physically wrong sign or exceed 3
-    /// prior SDs (see [`Input::expected_sign`]).
+    /// prior SDs (see `Input::expected_sign`).
     pub head_sign_check: bool,
     /// Selection rule. `true`: the first set of `feature_sets` (in order) whose fit passes the
     /// head sign/size check is used, with its ridge strength chosen by LOTO (the head margin is
@@ -95,6 +98,24 @@ pub struct LandmarkCalibrationConfig {
     /// LOTO error, `nested_skipped` is set, and acceptance uses the LOTO error. 13 dots x 30
     /// frames take a few tens of milliseconds in all; several pooled runs scale about linearly.
     pub nested_budget_seconds: f32,
+    /// Geometric compensation of head translation and distance ([`PostureCompensation`]):
+    /// targets are mapped to the reference posture for fitting and predictions back to the
+    /// current one, with gains fixed by geometry (eye span as the ruler, the screen's physical
+    /// size). Default `None`: on the 2026-12-15 recordings it made every group worse on
+    /// held-out runs (leave-one-run-out raw error, default → compensated: tonight's four runs
+    /// 0.101 → 0.149, group A 0.123 → 0.173, B 0.138 → 0.211). The fitted model already absorbs
+    /// most of a real head translation (run-level bias about a quarter of what an eye-only model
+    /// would show), so the full geometric shift over-corrects, and the nose-bridge position also
+    /// moves when the head only turns. Kept for experiments.
+    pub posture: Option<PostureCompensation>,
+    /// Pooled fits estimate a shrunk offset per run (a sitting's systematic shift) and fit the
+    /// shared mapping to the offset-corrected targets; a new sitting is predicted with the
+    /// average. Default `false`: on held-out runs it changed little (tonight's four runs 0.101 →
+    /// 0.099, group A 0.123 → 0.120, two-run groups unchanged, one run of four worse).
+    pub run_offsets: bool,
+    /// Total weight of one head-movement group ([`LandmarkCalibrationBuilder::add_posture_sample`],
+    /// all frames of one target in one run), in units of one calibration dot. Default 3.
+    pub posture_weight: f64,
 }
 
 impl Default for LandmarkCalibrationConfig {
@@ -114,6 +135,9 @@ impl Default for LandmarkCalibrationConfig {
             max_relative_error: 1.0,
             nested: true,
             nested_budget_seconds: 2.0,
+            posture: None,
+            run_offsets: false,
+            posture_weight: 3.0,
         }
     }
 }
@@ -308,12 +332,42 @@ pub struct LandmarkCalibration {
     pub(crate) target_count: u32,
     /// Patch basis of the appearance inputs (exactly when the feature set has them).
     pub(crate) appearance: Option<AppearanceBasis>,
+    /// Camera set-up of the run it was fitted on (the builder's current run).
+    pub(crate) setup: Option<SetupSignature>,
+    /// Touch-up correction applied to every prediction (see [crate::TouchUpBuilder]).
+    pub(crate) correction: Option<GazeCorrection>,
+    /// Geometric posture compensation with the reference posture it was fitted in.
+    pub(crate) posture: Option<PostureFrame>,
 }
 
 impl LandmarkCalibration {
     /// The reference it was fitted with (frame size, open-eye baseline).
     pub fn reference(&self) -> &LandmarkReference {
         &self.reference
+    }
+
+    /// Camera set-up signature of the run it was fitted on (`None` for calibrations saved
+    /// before format version 3, or fitted without one).
+    pub fn setup_signature(&self) -> Option<&SetupSignature> {
+        self.setup.as_ref()
+    }
+
+    /// Attaches (or removes) the set-up signature, e.g. to give an older calibration the
+    /// current set-up once the user confirmed it is unchanged.
+    pub fn set_setup_signature(&mut self, signature: Option<SetupSignature>) {
+        self.setup = signature;
+    }
+
+    /// Touch-up correction applied to every prediction, if any.
+    pub fn correction(&self) -> Option<&GazeCorrection> {
+        self.correction.as_ref()
+    }
+
+    /// Installs (or removes) a touch-up correction ([`crate::TouchUpBuilder`]): predictions
+    /// become `correction.apply(model output)`, covariances `A Σ Aᵀ`. Replaces any earlier one;
+    /// saved with the calibration.
+    pub fn set_correction(&mut self, correction: Option<GazeCorrection>) {
+        self.correction = correction;
     }
 
     /// Chosen feature set.
@@ -376,6 +430,37 @@ impl LandmarkCalibration {
         self.predict_with_patch(f, None, true)
     }
 
+    /// What each input adds to the prediction of `f` (with `patch` for the appearance inputs):
+    /// raw coefficient × (input − its calibration mean), screen units `[x, y]`, in
+    /// [`Self::coefficients`] order. The prediction is the calibration's mean target plus their
+    /// sum. For diagnostics (which cue moves the estimate when the posture changes). `None` when
+    /// [`Self::predict_with_patch`] would give none.
+    pub fn input_contributions(&self, f: &LandmarkFeatures, patch: Option<&EyePatch>) -> Option<Vec<(Input, [f64; 2])>> {
+        let f = &self.posture.map_or(*f, |p| p.features(f));
+        let mut x = Vec::with_capacity(self.model.dim());
+        if !self.feature_set.build(f, &self.eye_diff, &mut x) {
+            return None;
+        }
+        if let Some(b) = &self.appearance {
+            b.scores(patch, &mut x);
+        }
+        if x.len() != self.model.dim() {
+            return None;
+        }
+        let out: Vec<(Input, [f64; 2])> = self
+            .feature_set
+            .inputs()
+            .into_iter()
+            .enumerate()
+            .map(|(j, i)| {
+                let c = self.model.raw_coef(j);
+                let d = x[j] - self.model.mean[j];
+                (i, [c[0] * d, c[1] * d])
+            })
+            .collect();
+        out.iter().all(|(_, v)| v.iter().all(|v| v.is_finite())).then_some(out)
+    }
+
     /// [`Self::predict`] of an observation, with its eye patch.
     pub fn predict_observation(&self, obs: &LandmarkObservation) -> Option<LandmarkPrediction> {
         self.predict_with_patch(&obs.features, obs.patch.as_ref(), true)
@@ -390,6 +475,8 @@ impl LandmarkCalibration {
     /// [`Self::predict_with`] with the frame's eye patch (used when the model has appearance
     /// inputs; ignored otherwise).
     pub fn predict_with_patch(&self, f: &LandmarkFeatures, patch: Option<&EyePatch>, head_terms: bool) -> Option<LandmarkPrediction> {
+        let raw = *f;
+        let f = &self.posture.map_or(*f, |p| p.features(f));
         let mut x = Vec::with_capacity(self.model.dim());
         // The geometric inputs compose the head in: switched off, the head is held at its
         // calibration mean inside them.
@@ -416,16 +503,28 @@ impl LandmarkCalibration {
                 }
             }
         }
-        let pos = self.model.predict(&x);
+        let mut pos = self.model.predict(&x);
+        let mut gain = 1.0;
+        if let Some(p) = &self.posture
+            && head_terms
+        {
+            (pos, gain) = p.screen_point(&raw, pos);
+        }
         let mut g = Vec::with_capacity(FeatureSet::DOMAIN.dim());
         let infl = if FeatureSet::DOMAIN.build(f, &self.eye_diff, &mut g) { self.domain.inflation(&g) } else { Domain::MAX_INFLATION };
         let b = self.cov_bias;
-        let p = LandmarkPrediction {
+        let g2 = gain * gain;
+        let mut p = LandmarkPrediction {
             pos,
-            cov_bias: [[b[0][0] * infl, b[0][1] * infl], [b[1][0] * infl, b[1][1] * infl]],
-            cov_noise: self.cov_noise,
+            cov_bias: [[b[0][0] * infl * g2, b[0][1] * infl * g2], [b[1][0] * infl * g2, b[1][1] * infl * g2]],
+            cov_noise: self.cov_noise.map(|r| r.map(|v| v * g2)),
             extrapolation: infl,
         };
+        if let Some(c) = &self.correction {
+            p.pos = c.apply(p.pos);
+            p.cov_bias = c.transform_cov(p.cov_bias);
+            p.cov_noise = c.transform_cov(p.cov_noise);
+        }
         let finite = p.pos.iter().chain(p.cov_bias.iter().flatten()).chain(p.cov_noise.iter().flatten()).all(|v| v.is_finite());
         finite.then_some(p)
     }
@@ -440,6 +539,9 @@ struct Group {
     /// Eye patch of each sample, when the observation had one.
     patches: Vec<Option<EyePatch>>,
     rejected: usize,
+    /// Head-movement samples (constant target, varying posture): always in training, never a
+    /// cross-validation target.
+    posture: bool,
 }
 
 /// Accumulates calibration samples and fits a [`LandmarkCalibration`].
@@ -453,7 +555,9 @@ struct Group {
 /// run at once (the same position seen in another run is not independent evidence); each
 /// (run, dot) carries equal weight. Persist the accumulated samples with [`Self::to_bytes`] and
 /// continue later with [`Self::from_bytes`] + [`Self::begin_run`]. Pool only runs from the
-/// same camera position: the model maps camera-relative features to the screen.
+/// same camera position: the model maps camera-relative features to the screen. Each run can
+/// carry the camera set-up signature it was recorded in ([`Self::set_run_setup`]); check a new
+/// set-up against the pooled runs with [`Self::setup_match`] before adding to them.
 #[derive(Debug, Clone)]
 pub struct LandmarkCalibrationBuilder {
     /// Reference of the current (latest) run; the calibration carries it.
@@ -462,11 +566,14 @@ pub struct LandmarkCalibrationBuilder {
     groups: Vec<Group>,
     /// Reference of every run, in order (the last is `reference`).
     runs: Vec<LandmarkReference>,
+    /// Set-up signature of every run (parallel to `runs`).
+    setups: Vec<Option<SetupSignature>>,
 }
 
 /// Cleaned, flattened data.
 struct Data<'a> {
-    feats: Vec<&'a LandmarkFeatures>,
+    /// Features as the model sees them (posture-compensated when configured).
+    feats: Vec<LandmarkFeatures>,
     patches: Vec<Option<&'a EyePatch>>,
     /// Run of each row.
     run_of: Vec<u32>,
@@ -479,6 +586,14 @@ struct Data<'a> {
     rows_of: Vec<Vec<usize>>,
     /// Index into `groups` of each used dot.
     group_of_target: Vec<usize>,
+    /// Rows always in training (head-movement samples).
+    always: Vec<usize>,
+    /// Patch moments of `always` (when every row has a patch).
+    always_stats: Option<PatchStats>,
+    /// Targets before per-run offsets (reference posture).
+    y0: Vec<[f64; 2]>,
+    /// Per row: screen residual / model residual (the posture gain `k`; 1 without).
+    gain: Vec<f64>,
 }
 
 /// Result of one selection on a subset of dots.
@@ -546,6 +661,23 @@ fn clean_group(g: &Group, cfg: &LandmarkCalibrationConfig) -> (Vec<usize>, usize
     (kept, rejected)
 }
 
+/// Appends sample `i` of `g` with weight `w` (posture-compensated when `posture` is set).
+fn push_row<'a>(data: &mut Data<'a>, g: &'a Group, i: usize, w: f64, posture: Option<&PostureFrame>) {
+    let f = &g.samples[i];
+    let t = [f64::from(g.target[0]), f64::from(g.target[1])];
+    let (feat, y, k) = match posture {
+        Some(p) => (p.features(f), p.reference_target(f, t), p.screen_point(f, t).1),
+        None => (*f, t, 1.0),
+    };
+    data.feats.push(feat);
+    data.patches.push(g.patches.get(i).and_then(Option::as_ref));
+    data.run_of.push(g.run);
+    data.y.push(y);
+    data.y0.push(y);
+    data.gain.push(k);
+    data.w.push(w);
+}
+
 /// Weighted mean left − right difference over rows where both eyes are valid.
 fn eye_diff(data: &Data<'_>, rows: &[usize]) -> [f64; EYE_VALUES] {
     let mut d = [0.0; EYE_VALUES];
@@ -604,6 +736,9 @@ fn fold_basis(data: &Data<'_>, subset: &[usize]) -> Option<AppearanceBasis> {
     for &t in subset {
         s.merge(&stats[t]);
     }
+    if let Some(a) = &data.always_stats {
+        s.merge(a);
+    }
     AppearanceBasis::fit(&s, APPEARANCE_COMPONENTS, data.full_basis.as_ref(), BASIS_ITERATIONS[1])
 }
 
@@ -645,10 +780,21 @@ fn plausible(m: &LinearModel, inputs: &[Input]) -> bool {
     })
 }
 
+/// Conservative combination of per-run set-up matches: any `Different` wins, `Same` needs all;
+/// the scores of the least similar run.
+fn combine(matches: impl Iterator<Item = SetupMatch>) -> Option<SetupMatch> {
+    let rank = |m: &SetupMatch| match m.verdict {
+        SetupVerdict::Different => 0,
+        SetupVerdict::Unsure => 1,
+        SetupVerdict::Same => 2,
+    };
+    matches.min_by(|a, b| rank(a).cmp(&rank(b)).then(a.background.unwrap_or(-1.0).total_cmp(&b.background.unwrap_or(-1.0))))
+}
+
 impl LandmarkCalibrationBuilder {
     /// New builder for observations taken against `reference`.
     pub fn new(reference: LandmarkReference, config: LandmarkCalibrationConfig) -> Self {
-        Self { reference, config, groups: Vec::new(), runs: vec![reference] }
+        Self { reference, config, groups: Vec::new(), runs: vec![reference], setups: vec![None] }
     }
 
     /// Starts another calibration run against `reference` (the new run's reference from the
@@ -661,6 +807,39 @@ impl LandmarkCalibrationBuilder {
         }
         self.reference = reference;
         self.runs.push(reference);
+        self.setups.push(None);
+    }
+
+    /// Sets the camera set-up signature of the current run (from
+    /// `LandmarkGazeTracker::run_setup_signature`, best just before fitting, when it has seen
+    /// the whole run). The fitted calibration carries it.
+    pub fn set_run_setup(&mut self, signature: Option<SetupSignature>) {
+        if let Some(s) = self.setups.last_mut() {
+            *s = signature;
+        }
+    }
+
+    /// Set-up signature of run `run` (0 = first; `None` when it has none or out of range).
+    pub fn run_setup(&self, run: usize) -> Option<&SetupSignature> {
+        self.setups.get(run).and_then(Option::as_ref)
+    }
+
+    /// Does `signature` match the set-up of the pooled runs? Compared with every run that has a
+    /// signature and combined conservatively: `Different` if any run differs, `Same` only if
+    /// all agree, else `Unsure`; the returned scores are those of the least similar run. `None`
+    /// when no run has a signature (samples saved before format version 2). Use it with the
+    /// tracker's live signature before starting a run, or see [`Self::current_run_setup_match`]
+    /// after one.
+    pub fn setup_match(&self, signature: &SetupSignature) -> Option<SetupMatch> {
+        combine(self.setups.iter().flatten().map(|s| s.compare(signature)))
+    }
+
+    /// The current run's signature against the earlier runs' (as [`Self::setup_match`]): can
+    /// the run just recorded be pooled with them? `None` without signatures on both sides.
+    pub fn current_run_setup_match(&self) -> Option<SetupMatch> {
+        let (last, earlier) = self.setups.split_last()?;
+        let current = last.as_ref()?;
+        combine(earlier.iter().flatten().map(|s| s.compare(current)))
     }
 
     /// Number of runs (at least 1).
@@ -680,7 +859,10 @@ impl LandmarkCalibrationBuilder {
         self.groups.retain(|g| g.run != current);
         if self.runs.len() > 1 {
             self.runs.pop();
+            self.setups.pop();
             self.reference = *self.runs.last().expect("at least one run");
+        } else {
+            self.setups = vec![None];
         }
     }
 
@@ -702,6 +884,26 @@ impl LandmarkCalibrationBuilder {
     /// and frames without a usable eye are accepted but counted as rejected; a non-finite target
     /// is ignored.
     pub fn add_sample(&mut self, target: [f32; 2], obs: &LandmarkObservation) -> Result<(), LandmarkCalibrationError> {
+        self.add(target, obs, false)
+    }
+
+    /// Adds one frame of the **head-movement phase**: the user keeps looking at `target` (one
+    /// dot, e.g. the screen centre) while slowly moving the head (lean left/right,
+    /// forward/back, nod, turn) for about 10 s. These frames decorrelate posture from gaze:
+    /// they are used for training in every fold (never as a held-out dot), with a total weight
+    /// of `posture_weight` dots per (run, target), and are not outlier-cleaned on the iris (the
+    /// eyes counter-rotate by design). Blinks and low-confidence frames are rejected as in
+    /// [`Self::add_sample`].
+    pub fn add_posture_sample(&mut self, target: [f32; 2], obs: &LandmarkObservation) -> Result<(), LandmarkCalibrationError> {
+        self.add(target, obs, true)
+    }
+
+    /// Accepted head-movement samples over all runs.
+    pub fn posture_sample_count(&self) -> usize {
+        self.groups.iter().filter(|g| g.posture).map(|g| g.samples.len()).sum()
+    }
+
+    fn add(&mut self, target: [f32; 2], obs: &LandmarkObservation, posture: bool) -> Result<(), LandmarkCalibrationError> {
         if obs.reference_id != self.reference.id {
             return Err(LandmarkCalibrationError::ReferenceMismatch { expected: self.reference.id, got: obs.reference_id });
         }
@@ -709,10 +911,10 @@ impl LandmarkCalibrationBuilder {
             return Ok(());
         }
         let run = self.current_run();
-        let idx = match self.groups.iter().position(|g| g.run == run && same_target(g.target, target)) {
+        let idx = match self.groups.iter().position(|g| g.run == run && g.posture == posture && same_target(g.target, target)) {
             Some(i) => i,
             None => {
-                self.groups.push(Group { target, run, samples: Vec::new(), patches: Vec::new(), rejected: 0 });
+                self.groups.push(Group { target, run, samples: Vec::new(), patches: Vec::new(), rejected: 0, posture });
                 self.groups.len() - 1
             }
         };
@@ -727,10 +929,10 @@ impl LandmarkCalibrationBuilder {
         Ok(())
     }
 
-    /// Number of distinct dot positions seen (over all runs).
+    /// Number of distinct dot positions seen (over all runs; head-movement targets excluded).
     pub fn target_count(&self) -> usize {
         let mut seen: Vec<[f32; 2]> = Vec::new();
-        for g in &self.groups {
+        for g in self.groups.iter().filter(|g| !g.posture) {
             if !seen.iter().any(|&t| same_target(t, g.target)) {
                 seen.push(g.target);
             }
@@ -738,22 +940,27 @@ impl LandmarkCalibrationBuilder {
         seen.len()
     }
 
-    /// Accepted samples for `target` in the current run so far (before outlier rejection).
+    /// Accepted samples for `target` in the current run so far (before outlier rejection;
+    /// calibration dots, not head-movement samples).
     pub fn samples_for(&self, target: [f32; 2]) -> usize {
         let run = self.current_run();
-        self.groups.iter().find(|g| g.run == run && same_target(g.target, target)).map_or(0, |g| g.samples.len())
+        self.groups.iter().find(|g| g.run == run && !g.posture && same_target(g.target, target)).map_or(0, |g| g.samples.len())
     }
 
-    /// Discards the current run's samples of `target` (to redo a dot).
+    /// Discards the current run's samples of `target` (to redo a dot; head-movement samples of
+    /// the same target included).
     pub fn clear_target(&mut self, target: [f32; 2]) {
         let run = self.current_run();
         self.groups.retain(|g| g.run != run || !same_target(g.target, target));
     }
 
     /// Cleaned data: one cross-validation target per dot position (all runs' samples of it), each
-    /// (run, dot) cleaned on its own and weighted 1; one report per position.
+    /// (run, dot) cleaned on its own and weighted 1; one report per position. Head-movement
+    /// groups become `always` rows. Features and targets are posture-compensated when
+    /// configured (reference: the current run's reference).
     fn clean(&self) -> (Vec<TargetReport>, Data<'_>) {
         let cfg = &self.config;
+        let posture = self.posture_frame();
         let mut reports: Vec<TargetReport> = Vec::new();
         let mut data = Data {
             feats: Vec::new(),
@@ -765,8 +972,23 @@ impl LandmarkCalibrationBuilder {
             w: Vec::new(),
             rows_of: Vec::new(),
             group_of_target: Vec::new(),
+            always: Vec::new(),
+            always_stats: None,
+            y0: Vec::new(),
+            gain: Vec::new(),
         };
-        for g in &self.groups {
+        let push = push_row;
+        let posture = posture.as_ref();
+        for g in self.groups.iter().filter(|g| g.posture) {
+            if g.samples.len() >= cfg.min_samples_per_target.max(1) {
+                let w = cfg.posture_weight.max(0.0) / g.samples.len() as f64;
+                for i in 0..g.samples.len() {
+                    data.always.push(data.feats.len());
+                    push(&mut data, g, i, w, posture);
+                }
+            }
+        }
+        for g in self.groups.iter().filter(|g| !g.posture) {
             let (kept, rejected) = clean_group(g, cfg);
             let used = kept.len() >= cfg.min_samples_per_target.max(1);
             let ri = match reports.iter().position(|r| same_target(r.target, g.target)) {
@@ -791,11 +1013,7 @@ impl LandmarkCalibrationBuilder {
             if used {
                 let rows: Vec<usize> = (data.feats.len()..data.feats.len() + kept.len()).collect();
                 for &i in &kept {
-                    data.feats.push(&g.samples[i]);
-                    data.patches.push(g.patches.get(i).and_then(Option::as_ref));
-                    data.run_of.push(g.run);
-                    data.y.push([f64::from(g.target[0]), f64::from(g.target[1])]);
-                    data.w.push(1.0 / kept.len() as f64);
+                    push(&mut data, g, i, 1.0 / kept.len() as f64, posture);
                 }
                 match data.group_of_target.iter().position(|&r| r == ri) {
                     Some(t) => data.rows_of[t].extend(rows),
@@ -810,27 +1028,36 @@ impl LandmarkCalibrationBuilder {
         // and every used row has a patch.
         let wanted = cfg.feature_sets.iter().any(|s| s.has_appearance());
         if wanted && !data.feats.is_empty() && data.patches.iter().all(Option::is_some) {
-            let stats: Vec<PatchStats> = data
-                .rows_of
-                .iter()
-                .map(|rows| {
-                    let mut s = PatchStats::new();
-                    for &i in rows {
-                        if let Some(p) = data.patches[i] {
-                            s.add(p, data.w[i]);
-                        }
+            let moments = |rows: &[usize]| {
+                let mut s = PatchStats::new();
+                for &i in rows {
+                    if let Some(p) = data.patches[i] {
+                        s.add(p, data.w[i]);
                     }
-                    s
-                })
-                .collect();
+                }
+                s
+            };
+            let stats: Vec<PatchStats> = data.rows_of.iter().map(|rows| moments(rows)).collect();
+            let always = (!data.always.is_empty()).then(|| moments(&data.always));
             let mut all = PatchStats::new();
-            stats.iter().for_each(|s| all.merge(s));
+            stats.iter().chain(&always).for_each(|s| all.merge(s));
             data.full_basis = AppearanceBasis::fit(&all, APPEARANCE_COMPONENTS, None, BASIS_ITERATIONS[0]);
             if data.full_basis.is_some() {
                 data.pstats = Some(stats);
+                data.always_stats = always;
             }
         }
         (reports, data)
+    }
+
+    /// The configured posture compensation in the current run's reference posture.
+    fn posture_frame(&self) -> Option<PostureFrame> {
+        self.config.posture.filter(PostureCompensation::is_valid).map(|c| PostureFrame::new(c, &self.reference))
+    }
+
+    /// Training rows of the dots `subset` plus the always-in rows.
+    fn train_rows(data: &Data<'_>, subset: &[usize]) -> Vec<usize> {
+        subset.iter().flat_map(|&t| data.rows_of[t].iter().copied()).chain(data.always.iter().copied()).collect()
     }
 
     /// Feature-set and ridge selection by LOTO over the dots `subset` (indices into
@@ -841,7 +1068,8 @@ impl LandmarkCalibrationBuilder {
             return None;
         }
         let n = data.feats.len();
-        let rows: Vec<usize> = subset.iter().flat_map(|&t| data.rows_of[t].iter().copied()).collect();
+        let rows = Self::train_rows(data, subset);
+        let target_rows: Vec<usize> = subset.iter().flat_map(|&t| data.rows_of[t].iter().copied()).collect();
         let diff = eye_diff(data, &rows);
         let basis = if cfg.feature_sets.iter().any(|s| s.has_appearance()) { fold_basis(data, subset) } else { None };
         let nl = cfg.lambdas.len();
@@ -855,7 +1083,8 @@ impl LandmarkCalibrationBuilder {
             let x = design(data, set, &diff, basis.as_ref());
             if let Some(x) = &x {
                 for &t in subset {
-                    let train: Vec<usize> = subset.iter().filter(|&&s| s != t).flat_map(|&s| data.rows_of[s].iter().copied()).collect();
+                    let others: Vec<usize> = subset.iter().copied().filter(|&s| s != t).collect();
+                    let train = Self::train_rows(data, &others);
                     let Some(ne) = prepare(x, p, &data.y, &data.w, &train, &fl) else { continue };
                     for (li, &lam) in cfg.lambdas.iter().enumerate() {
                         if let Some(m) = ne.solve(lam, &pr) {
@@ -870,7 +1099,7 @@ impl LandmarkCalibrationBuilder {
             let full = x.as_ref().and_then(|x| prepare(x, p, &data.y, &data.w, &rows, &fl));
             for (li, &lam) in cfg.lambdas.iter().enumerate() {
                 let r = &resid[li];
-                let score = if rows.iter().any(|&i| !(r[i][0].is_finite() && r[i][1].is_finite())) {
+                let score = if target_rows.iter().any(|&i| !(r[i][0].is_finite() && r[i][1].is_finite())) {
                     f64::INFINITY
                 } else {
                     subset
@@ -936,6 +1165,42 @@ impl LandmarkCalibrationBuilder {
         Some(Selection { set, basis, lambda: cfg.lambdas[li], model, eye_diff: diff, candidates, loo: resid_all.swap_remove(si).swap_remove(li) })
     }
 
+    /// Per-run offsets (see [`LandmarkCalibrationConfig::run_offsets`]): two rounds of selecting
+    /// on all dots, taking each run's mean leave-one-dot-out residual over its dots, shrunk by
+    /// `dots / (dots + 2)` and centred over the runs, and moving that run's targets by it, so the
+    /// shared mapping is fitted to offset-free targets. The originals stay in `y0`.
+    fn estimate_run_offsets(&self, data: &mut Data<'_>, all: &[usize]) {
+        let mut runs: Vec<u32> = data.run_of.clone();
+        runs.sort_unstable();
+        runs.dedup();
+        if runs.len() < 2 {
+            return;
+        }
+        for _ in 0..2 {
+            let Some(sel) = self.select(data, all) else { return };
+            let mut off: Vec<([f64; 2], f64)> = vec![([0.0; 2], 0.0); runs.len()];
+            for rows in &data.rows_of {
+                for (ri, &r) in runs.iter().enumerate() {
+                    let held: Vec<usize> = rows.iter().copied().filter(|&i| data.run_of[i] == r && sel.loo[i][0].is_finite() && sel.loo[i][1].is_finite()).collect();
+                    if held.is_empty() {
+                        continue;
+                    }
+                    let k = held.len() as f64;
+                    let m = [held.iter().map(|&i| sel.loo[i][0]).sum::<f64>() / k, held.iter().map(|&i| sel.loo[i][1]).sum::<f64>() / k];
+                    off[ri].0 = [off[ri].0[0] + m[0], off[ri].0[1] + m[1]];
+                    off[ri].1 += 1.0;
+                }
+            }
+            let shrunk: Vec<[f64; 2]> = off.iter().map(|(s, n)| [s[0] / (n + 2.0), s[1] / (n + 2.0)]).collect();
+            let c = [shrunk.iter().map(|o| o[0]).sum::<f64>() / runs.len() as f64, shrunk.iter().map(|o| o[1]).sum::<f64>() / runs.len() as f64];
+            for i in 0..data.y.len() {
+                let ri = runs.iter().position(|&r| r == data.run_of[i]).expect("listed");
+                // Residual = prediction - target: a run predicted too high gets its targets raised.
+                data.y[i] = [data.y[i][0] + shrunk[ri][0] - c[0], data.y[i][1] + shrunk[ri][1] - c[1]];
+            }
+        }
+    }
+
     /// Leave-one-run-out of the selected model: (mean error over (run, dot), per-frame RMS x/y,
     /// second moment of the (run, dot) mean residuals). `None` with one run.
     fn run_out(&self, data: &Data<'_>, sel: &Selection) -> Option<(f32, [f32; 2], [[f64; 2]; 2])> {
@@ -963,7 +1228,8 @@ impl LandmarkCalibrationBuilder {
                 let mut e = 0.0;
                 for &i in &held {
                     let q = m.predict(&x[i * p..(i + 1) * p]);
-                    let d = [q[0] - data.y[i][0], q[1] - data.y[i][1]];
+                    // Against the run's own targets (no offset), in screen units.
+                    let d = [(q[0] - data.y0[i][0]) * data.gain[i], (q[1] - data.y0[i][1]) * data.gain[i]];
                     b = [b[0] + d[0], b[1] + d[1]];
                     e += d[0].hypot(d[1]);
                     sq = [sq[0] + d[0] * d[0], sq[1] + d[1] * d[1]];
@@ -1010,7 +1276,7 @@ impl LandmarkCalibrationBuilder {
         let mut x = Vec::with_capacity(p);
         for &i in &data.rows_of[d] {
             x.clear();
-            if !design_row(data.feats[i], data.patches[i], sel.set, &sel.eye_diff, sel.basis.as_ref(), &mut x) {
+            if !design_row(&data.feats[i], data.patches[i], sel.set, &sel.eye_diff, sel.basis.as_ref(), &mut x) {
                 return None;
             }
             let q = sel.model.predict(&x);
@@ -1033,7 +1299,7 @@ impl LandmarkCalibrationBuilder {
     pub fn fit(&self) -> Result<(LandmarkCalibration, LandmarkCalibrationReport), LandmarkCalibrationError> {
         let cfg = &self.config;
         let start = Instant::now();
-        let (mut reports, data) = self.clean();
+        let (mut reports, mut data) = self.clean();
         let t_count = data.rows_of.len();
         let required = cfg.min_targets.max(3);
         if t_count < required {
@@ -1041,6 +1307,9 @@ impl LandmarkCalibrationBuilder {
         }
         let all: Vec<usize> = (0..t_count).collect();
         let t_sel = Instant::now();
+        if cfg.run_offsets {
+            self.estimate_run_offsets(&mut data, &all);
+        }
         let sel = self.select(&data, &all).ok_or(LandmarkCalibrationError::Degenerate)?;
         // Each nested fold costs about one selection on all dots (plus its patch basis).
         let budget = Duration::from_secs_f32(cfg.nested_budget_seconds.clamp(0.0, 1e6));
@@ -1069,7 +1338,8 @@ impl LandmarkCalibrationBuilder {
         };
         let h_loo: Vec<f64> = (0..t_count)
             .map(|t| {
-                let train: Vec<usize> = all.iter().filter(|&&s| s != t).flat_map(|&s| data.rows_of[s].iter().copied()).collect();
+                let others: Vec<usize> = all.iter().copied().filter(|&s| s != t).collect();
+                let train = Self::train_rows(&data, &others);
                 domain_from(&train).map_or(0.0, |d| d.leverage(&target_mean(t)))
             })
             .collect();
@@ -1136,7 +1406,8 @@ impl LandmarkCalibrationBuilder {
                 }
             }
         }
-        let n = data.feats.len();
+        // Calibration-dot rows (head-movement rows are never residuals).
+        let n = data.rows_of.iter().map(Vec::len).sum::<usize>();
         let dof = n.saturating_sub(t_count).max(1) as f64;
         for i in 0..2 {
             for j in 0..2 {
@@ -1228,6 +1499,9 @@ impl LandmarkCalibrationBuilder {
                 nested_error: report.nested_mean_error,
                 target_count: t_count as u32,
                 appearance: sel.basis,
+                setup: self.setups.last().cloned().flatten(),
+                correction: None,
+                posture: self.posture_frame(),
             },
             report,
         ))
@@ -1241,8 +1515,9 @@ impl LandmarkCalibrationBuilder {
 /// File magic: distinct from gaze-core's `GAZECAL\0` and the overlay's `GZOVCAL1`.
 pub const CALIBRATION_MAGIC: &[u8; 8] = b"GZLMKCAL";
 /// Format version written by [`LandmarkCalibration::to_bytes`] (2: eye-appearance basis
-/// appended; version 1 files are still read).
-pub const CALIBRATION_FORMAT_VERSION: u32 = 2;
+/// appended; 3: camera set-up signature appended; 4: touch-up correction appended; versions 1
+/// to 3 are still read).
+pub const CALIBRATION_FORMAT_VERSION: u32 = 4;
 const MAX_INPUTS: usize = 64;
 
 /// Errors from [`LandmarkCalibration::from_bytes`].
@@ -1366,12 +1641,31 @@ impl LandmarkCalibration {
             }
             None => o.extend_from_slice(&0u32.to_le_bytes()),
         }
+        // Version 3: set-up signature.
+        put_setup(&mut o, self.setup.as_ref());
+        // Version 4: touch-up correction (flag byte, then the payload).
+        match &self.correction {
+            Some(c) => {
+                o.push(1);
+                c.put(&mut o);
+            }
+            None => o.push(0),
+        }
+        // Version 4: posture compensation with its reference posture.
+        match &self.posture {
+            Some(p) => {
+                o.push(1);
+                p.put(&mut o);
+            }
+            None => o.push(0),
+        }
         let crc = crc32(&o);
         o.extend_from_slice(&crc.to_le_bytes());
         o
     }
 
-    /// Decodes [`Self::to_bytes`] output, validating every field.
+    /// Decodes [`Self::to_bytes`] output, validating every field. Versions 1 and 2 are read
+    /// too (no set-up signature; version 1 also without appearance basis).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CalibrationDecodeError> {
         use CalibrationDecodeError::{BadMagic, Checksum, Invalid, TrailingBytes, Truncated, UnsupportedVersion};
         if bytes.len() < 8 || &bytes[..8] != CALIBRATION_MAGIC {
@@ -1382,7 +1676,7 @@ impl LandmarkCalibration {
         }
         let mut r = Reader { b: &bytes[..bytes.len() - 4], pos: 8 };
         let version = r.u32()?;
-        if version != CALIBRATION_FORMAT_VERSION && version != 1 {
+        if !(1..=CALIBRATION_FORMAT_VERSION).contains(&version) {
             return Err(UnsupportedVersion { found: version, supported: CALIBRATION_FORMAT_VERSION });
         }
         let stored = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().expect("4 bytes"));
@@ -1463,6 +1757,25 @@ impl LandmarkCalibration {
         if feature_set.has_appearance() != appearance.is_some() || appearance.as_ref().is_some_and(|b| b.k() != APPEARANCE_COMPONENTS) {
             return Err(Invalid("appearance basis"));
         }
+        let setup = if version >= 3 { read_setup(&mut r)? } else { None };
+        let correction = if version >= 4 {
+            match r.take(1)?[0] {
+                0 => None,
+                1 => Some(GazeCorrection::read(r.take(CORRECTION_PAYLOAD_LEN)?)?),
+                _ => return Err(Invalid("correction flag")),
+            }
+        } else {
+            None
+        };
+        let posture = if version >= 4 {
+            match r.take(1)?[0] {
+                0 => None,
+                1 => Some(PostureFrame::read(r.take(POSTURE_PAYLOAD_LEN)?).ok_or(Invalid("posture compensation"))?),
+                _ => return Err(Invalid("posture flag")),
+            }
+        } else {
+            None
+        };
         let rest = r.b.len() - r.pos;
         if rest != 0 {
             return Err(TrailingBytes(rest));
@@ -1480,14 +1793,38 @@ impl LandmarkCalibration {
             nested_error: (!nested.is_nan()).then_some(nested),
             target_count,
             appearance,
+            setup,
+            correction,
+            posture,
         })
+    }
+}
+
+/// Optional set-up signature: flag byte, then [`SetupSignature::to_bytes`].
+fn put_setup(o: &mut Vec<u8>, s: Option<&SetupSignature>) {
+    match s {
+        Some(s) => {
+            o.push(1);
+            o.extend_from_slice(&s.to_bytes());
+        }
+        None => o.push(0),
+    }
+}
+
+fn read_setup(r: &mut Reader<'_>) -> Result<Option<SetupSignature>, CalibrationDecodeError> {
+    match r.take(1)?[0] {
+        0 => Ok(None),
+        1 => SetupSignature::from_bytes(r.take(SetupSignature::ENCODED_LEN)?).map(Some).ok_or(CalibrationDecodeError::Invalid("set-up signature")),
+        _ => Err(CalibrationDecodeError::Invalid("set-up flag")),
     }
 }
 
 /// File magic of [`LandmarkCalibrationBuilder::to_bytes`] (accumulated samples).
 pub const SAMPLES_MAGIC: &[u8; 8] = b"GZLMKSMP";
-/// Format version written by [`LandmarkCalibrationBuilder::to_bytes`].
-pub const SAMPLES_FORMAT_VERSION: u32 = 1;
+/// Format version written by [`LandmarkCalibrationBuilder::to_bytes`] (2: a set-up signature
+/// per run; 3: a kind byte per dot group marking head-movement samples; versions 1 and 2 are
+/// still read, their runs without signature and without head-movement samples).
+pub const SAMPLES_FORMAT_VERSION: u32 = 3;
 /// Decoding limits (a 13-dot run has about 400 samples).
 const MAX_RUNS: usize = 4096;
 const MAX_SAMPLES: usize = 4_000_000;
@@ -1594,13 +1931,25 @@ impl LandmarkCalibrationBuilder {
     /// continue with [`Self::from_bytes`] and [`Self::begin_run`]. About 1 kB per sample with
     /// its eye patch (some 0.4 MB per 13-dot run of 30 frames per dot). Not the configuration.
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.encode(SAMPLES_FORMAT_VERSION)
+    }
+
+    /// [`Self::to_bytes`] in the layout of `version` (older layouts for tests; they drop what
+    /// they cannot hold).
+    fn encode(&self, version: u32) -> Vec<u8> {
         let n: usize = self.groups.iter().map(|g| g.samples.len()).sum();
         let mut o = Vec::with_capacity(64 + 64 * self.runs.len() + 32 * self.groups.len() + (111 + 2 * PATCH_LEN) * n);
         o.extend_from_slice(SAMPLES_MAGIC);
-        o.extend_from_slice(&SAMPLES_FORMAT_VERSION.to_le_bytes());
+        o.extend_from_slice(&version.to_le_bytes());
         o.extend_from_slice(&(self.runs.len() as u32).to_le_bytes());
         for r in &self.runs {
             put_reference(&mut o, r);
+        }
+        // Version 2: set-up signature per run.
+        if version >= 2 {
+            for s in &self.setups {
+                put_setup(&mut o, s.as_ref());
+            }
         }
         o.extend_from_slice(&(self.groups.len() as u32).to_le_bytes());
         for g in &self.groups {
@@ -1608,6 +1957,10 @@ impl LandmarkCalibrationBuilder {
             o.extend_from_slice(&g.target[1].to_le_bytes());
             o.extend_from_slice(&g.run.to_le_bytes());
             o.extend_from_slice(&(g.rejected as u32).to_le_bytes());
+            // Version 3: kind (0 calibration dot, 1 head-movement samples).
+            if version >= 3 {
+                o.push(u8::from(g.posture));
+            }
             o.extend_from_slice(&(g.samples.len() as u32).to_le_bytes());
             for (i, f) in g.samples.iter().enumerate() {
                 put_features(&mut o, f);
@@ -1631,7 +1984,7 @@ impl LandmarkCalibrationBuilder {
         }
         let mut r = Reader { b: &bytes[..bytes.len() - 4], pos: 8 };
         let version = r.u32()?;
-        if version != SAMPLES_FORMAT_VERSION {
+        if !(1..=SAMPLES_FORMAT_VERSION).contains(&version) {
             return Err(UnsupportedVersion { found: version, supported: SAMPLES_FORMAT_VERSION });
         }
         let stored = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().expect("4 bytes"));
@@ -1643,6 +1996,7 @@ impl LandmarkCalibrationBuilder {
             return Err(Invalid("run count"));
         }
         let runs = (0..nr).map(|_| read_reference(&mut r)).collect::<Result<Vec<_>, _>>()?;
+        let setups = if version >= 2 { (0..nr).map(|_| read_setup(&mut r)).collect::<Result<Vec<_>, _>>()? } else { vec![None; nr] };
         let ng = r.u32()? as usize;
         let mut groups = Vec::new();
         let mut total = 0usize;
@@ -1650,12 +2004,21 @@ impl LandmarkCalibrationBuilder {
             let target = [r.f32()?, r.f32()?];
             let run = r.u32()?;
             let rejected = r.u32()? as usize;
+            let posture = if version >= 3 {
+                match r.take(1)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Invalid("group kind")),
+                }
+            } else {
+                false
+            };
             let n = r.u32()? as usize;
             total += n;
             if !target.iter().all(|v| v.is_finite()) || run as usize >= nr || total > MAX_SAMPLES {
                 return Err(Invalid("dot"));
             }
-            if groups.iter().any(|g: &Group| g.run == run && same_target(g.target, target)) {
+            if groups.iter().any(|g: &Group| g.run == run && g.posture == posture && same_target(g.target, target)) {
                 return Err(Invalid("duplicate dot"));
             }
             let mut samples = Vec::with_capacity(n.min(4096));
@@ -1664,14 +2027,14 @@ impl LandmarkCalibrationBuilder {
                 samples.push(read_features(&mut r)?);
                 patches.push(read_patch(&mut r)?);
             }
-            groups.push(Group { target, run, samples, patches, rejected });
+            groups.push(Group { target, run, samples, patches, rejected, posture });
         }
         let rest = r.b.len() - r.pos;
         if rest != 0 {
             return Err(TrailingBytes(rest));
         }
         let reference = *runs.last().expect("at least one run");
-        Ok(Self { reference, config, groups, runs })
+        Ok(Self { reference, config, groups, runs, setups })
     }
 }
 #[cfg(test)]
@@ -2069,18 +2432,197 @@ pub(crate) mod tests {
         tampered.model.scale[0] = 0.0;
         assert!(LandmarkCalibration::from_bytes(&tampered.to_bytes()).is_err());
         // Future version.
-        let mut v3 = bytes.clone();
-        v3[8] = 3;
-        let n = v3.len();
-        let crc = crc32(&v3[..n - 4]);
-        v3[n - 4..].copy_from_slice(&crc.to_le_bytes());
-        assert_eq!(LandmarkCalibration::from_bytes(&v3), Err(CalibrationDecodeError::UnsupportedVersion { found: 3, supported: 2 }));
-        // Version 1 (no appearance block) is still read.
-        let mut v1 = bytes[..bytes.len() - 8].to_vec();
-        v1[8] = 1;
-        let crc = crc32(&v1);
-        v1.extend_from_slice(&crc.to_le_bytes());
-        assert_eq!(LandmarkCalibration::from_bytes(&v1).unwrap(), cal);
+        let mut v5 = bytes.clone();
+        v5[8] = 5;
+        let n = v5.len();
+        let crc = crc32(&v5[..n - 4]);
+        v5[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(LandmarkCalibration::from_bytes(&v5), Err(CalibrationDecodeError::UnsupportedVersion { found: 5, supported: 4 }));
+        // Versions 3 (no correction and posture flags), 2 (no set-up flag either) and 1 (no appearance block
+        // either) are still read.
+        for (version, strip) in [(3u8, 6usize), (2, 7), (1, 11)] {
+            let mut old = bytes[..bytes.len() - strip].to_vec();
+            old[8] = version;
+            let crc = crc32(&old);
+            old.extend_from_slice(&crc.to_le_bytes());
+            assert_eq!(LandmarkCalibration::from_bytes(&old).unwrap(), cal, "version {version}");
+        }
+        // With a set-up signature.
+        let mut with = cal.clone();
+        with.set_setup_signature(Some(crate::setup::tests::signature_at(0.0)));
+        let b = with.to_bytes();
+        assert_eq!(b.len(), bytes.len() + SetupSignature::ENCODED_LEN);
+        assert_eq!(LandmarkCalibration::from_bytes(&b).unwrap(), with);
+        // With a touch-up correction: applied to predictions, saved.
+        let mut corrected = cal.clone();
+        let c = crate::GazeCorrection::fit(crate::CorrectionKind::Affine, &[([0.5, 0.5], [0.52, 0.47]), ([0.1, 0.1], [0.14, 0.06]), ([0.9, 0.9], [0.9, 0.88])]).expect("fit");
+        corrected.set_correction(Some(c));
+        let b = corrected.to_bytes();
+        assert_eq!(b.len(), bytes.len() + crate::correction::CORRECTION_PAYLOAD_LEN);
+        assert_eq!(LandmarkCalibration::from_bytes(&b).unwrap(), corrected);
+        let f = &observation(&reference(), [0.3, 0.6], &mut Rng(9), 0.0, 0.25).features;
+        let (p0, p1) = (cal.predict(f).expect("predict"), corrected.predict(f).expect("predict"));
+        let q = c.apply(p0.pos);
+        assert!((p1.pos[0] - q[0]).abs() < 1e-12 && (p1.pos[1] - q[1]).abs() < 1e-12);
+        assert_eq!(p1.cov_noise, c.transform_cov(p0.cov_noise));
+    }
+
+    #[test]
+    fn runs_carry_setup_signatures() {
+        let mut b = builder(4, 0.004, 3);
+        assert!(b.setup_match(&crate::setup::tests::signature_at(0.0)).is_none());
+        b.set_run_setup(Some(crate::setup::tests::signature_at(0.0)));
+        let mut r2 = reference();
+        r2.openness[0] = 0.3;
+        r2.id = r2.compute_id();
+        b.begin_run(r2);
+        assert!(b.current_run_setup_match().is_none());
+        b.set_run_setup(Some(crate::setup::tests::signature_at(0.0)));
+        assert_eq!(b.current_run_setup_match().unwrap().verdict, SetupVerdict::Same);
+        // A moved camera: the pooled runs say different.
+        let moved = crate::setup::tests::signature_at(0.3);
+        assert_eq!(b.setup_match(&moved).unwrap().verdict, SetupVerdict::Different);
+        b.set_run_setup(Some(moved.clone()));
+        assert_eq!(b.current_run_setup_match().unwrap().verdict, SetupVerdict::Different);
+        // Persisted with the samples; the fitted calibration carries the current run's.
+        let back = LandmarkCalibrationBuilder::from_bytes(&b.to_bytes(), LandmarkCalibrationConfig::default()).unwrap();
+        assert_eq!(back.run_setup(0), b.run_setup(0));
+        assert_eq!(back.run_setup(1), Some(&moved));
+        assert_eq!(b.fit().unwrap().0.setup_signature(), Some(&moved));
+        // Version 1 and 2 sample files load without signatures / head-movement samples.
+        let one = builder(1, 0.004, 3);
+        for version in [1, 2] {
+            let old = LandmarkCalibrationBuilder::from_bytes(&one.encode(version), LandmarkCalibrationConfig::default()).unwrap();
+            assert_eq!(old.run_count(), 1);
+            assert!(old.run_setup(0).is_none());
+            assert_eq!(old.sample_count(), one.sample_count());
+            assert_eq!(old.posture_sample_count(), 0);
+        }
+        // Version 1 layout: magic, version, run count, one reference (8 + 8 + 32 bytes), no set-up flag.
+        assert_eq!(one.encode(2).len(), one.encode(1).len() + 1);
+    }
+
+    /// Head yaw `yaw` and eye-in-head rotation making up a horizontal gaze direction towards the
+    /// target `t` (image-right angle `-0.9 (tx - 0.5)` = yaw + 2.5 h).
+    fn turned(r: &LandmarkReference, t: [f32; 2], yaw: f32, rng: &mut Rng) -> LandmarkObservation {
+        let mut o = observation(r, t, rng, 0.003, 0.25);
+        let dir = -0.9 * (t[0] - 0.5);
+        let h = (dir - yaw) / 2.5 + 0.02 * rng.normal() as f32 * 0.1;
+        o.features.yaw = yaw;
+        for e in &mut o.features.eyes {
+            e.iris[0] = h;
+        }
+        o
+    }
+
+    #[test]
+    fn head_movement_samples_teach_counter_rotation() {
+        // Calibration dots: the head always turns a third of the way towards the dot, so head yaw
+        // and eye rotation are collinear and the split between them is arbitrary. Head-movement
+        // samples (centre dot, head turning, eyes counter-rotating) pin it down.
+        let r = reference();
+        let cfg = LandmarkCalibrationConfig { feature_sets: vec![FeatureSet::EYES | FeatureSet::HEAD_ROTATION], nested: false, ..LandmarkCalibrationConfig::default() };
+        let mut rng = Rng(5);
+        let mut dots = LandmarkCalibrationBuilder::new(r, cfg.clone());
+        for t in DOTS {
+            for _ in 0..20 {
+                let yaw = -0.3 * 0.9 * (t[0] - 0.5) + 0.004 * rng.normal() as f32;
+                dots.add_sample(t, &turned(&r, t, yaw, &mut rng)).unwrap();
+            }
+        }
+        let mut both = dots.clone();
+        for k in 0..200 {
+            let yaw = 0.25 * ((k as f32) * 0.07).sin();
+            both.add_posture_sample([0.5, 0.5], &turned(&r, [0.5, 0.5], yaw, &mut rng)).unwrap();
+        }
+        assert_eq!(both.posture_sample_count(), 200);
+        assert_eq!(both.target_count(), 13);
+        let shift = |b: &LandmarkCalibrationBuilder| {
+            let (cal, rep) = b.fit().unwrap();
+            assert_eq!(rep.targets.len(), 13);
+            let t = [0.8, 0.5];
+            let natural = -0.3 * 0.9 * (t[0] - 0.5);
+            let mut rng = Rng(1);
+            let a = cal.predict(&turned(&r, t, natural, &mut rng).features).unwrap().pos[0];
+            // The head turns 0.15 rad further, the eyes counter-rotate: same target.
+            let c = cal.predict(&turned(&r, t, natural + 0.15, &mut rng).features).unwrap().pos[0];
+            ((a - 0.8).abs(), (c - a).abs())
+        };
+        let (err_dots, shift_dots) = shift(&dots);
+        let (err_both, shift_both) = shift(&both);
+        assert!(err_dots < 0.03 && err_both < 0.03, "{err_dots} {err_both}");
+        assert!(shift_both < 0.02 && shift_both * 3.0 < shift_dots, "dots only {shift_dots}, with head movement {shift_both}");
+        // Persisted with their kind.
+        let back = LandmarkCalibrationBuilder::from_bytes(&both.to_bytes(), cfg).unwrap();
+        assert_eq!(back.posture_sample_count(), 200);
+        assert_eq!(back.fit().unwrap().0, both.fit().unwrap().0);
+    }
+
+    #[test]
+    fn posture_compensation_and_run_offsets() {
+        // Two sittings: the head 8 cm further to the user's left in the second (image right),
+        // looking at the same dots. Gaze directions differ, eye features follow; the targets are
+        // the same. Without compensation the model cannot know; with it the second sitting is
+        // predicted from the first.
+        let r = reference();
+        let pc = PostureCompensation::default();
+        let fw_cm = 9.0 / (90.0f32 / 1280.0);
+        let make = |cfg: LandmarkCalibrationConfig, rng: &mut Rng| {
+            let mut b = LandmarkCalibrationBuilder::new(r, cfg);
+            for (run, dx_cm) in [(0, 0.0f32), (1, 8.0)] {
+                if run == 1 {
+                    b.begin_run(r);
+                }
+                for t in DOTS {
+                    for _ in 0..10 {
+                        // Gaze point relative to the head: the target plus the head's own shift.
+                        let rel = [t[0] + dx_cm / pc.screen_cm[0], t[1]];
+                        let mut o = observation(&r, rel, rng, 0.003, 0.25);
+                        o.features.head_position = [r.head_position[0] + dx_cm / fw_cm, r.head_position[1]];
+                        o.features.log_scale = (90.0f32 / 1280.0).ln();
+                        b.add_sample(t, &o).unwrap();
+                    }
+                }
+            }
+            b
+        };
+        let base = LandmarkCalibrationConfig { feature_sets: vec![FeatureSet::EYES], nested: false, ..LandmarkCalibrationConfig::default() };
+        let plain = make(base.clone(), &mut Rng(3)).fit().unwrap().1.run_out_error.unwrap();
+        let comp = make(LandmarkCalibrationConfig { posture: Some(pc), ..base.clone() }, &mut Rng(3)).fit().unwrap();
+        let comp_err = comp.1.run_out_error.unwrap();
+        assert!(comp_err < 0.03 && plain > 3.0 * comp_err, "plain {plain}, compensated {comp_err}");
+        // Saved with the calibration.
+        let cal = comp.0;
+        assert!(cal.posture.is_some());
+        assert_eq!(LandmarkCalibration::from_bytes(&cal.to_bytes()).unwrap(), cal);
+        // Per-run offsets: a sitting-specific shift in the eye signal (e.g. a re-seated head)
+        // on runs that cover different halves of the screen would tilt the shared mapping;
+        // the offsets absorb it.
+        let tilt = |run_offsets: bool| {
+            let cfg = LandmarkCalibrationConfig { run_offsets, ..base.clone() };
+            let mut b = LandmarkCalibrationBuilder::new(r, cfg);
+            let mut rng = Rng(8);
+            for (run, shift) in [(0, 0.0f32), (1, 0.06)] {
+                if run == 1 {
+                    b.begin_run(r);
+                }
+                for t in DOTS.iter().filter(|t| if run == 0 { t[0] <= 0.5 } else { t[0] >= 0.5 }) {
+                    for _ in 0..10 {
+                        let mut o = observation(&r, *t, &mut rng, 0.003, 0.25);
+                        for e in &mut o.features.eyes {
+                            e.iris[0] += shift;
+                        }
+                        b.add_sample(*t, &o).unwrap();
+                    }
+                }
+            }
+            let (cal, _) = b.fit().unwrap();
+            // Slope of x on the iris offset: the truth is -1 / 0.28.
+            let c = cal.coefficients().iter().find(|(i, _)| *i == Input::HMean).unwrap().1[0];
+            (c - (-1.0 / 0.28)).abs()
+        };
+        let (without, with) = (tilt(false), tilt(true));
+        assert!(with < 0.5 * without, "slope error without offsets {without}, with {with}");
     }
 
     /// Synthetic eye patch: a fixed texture plus `gaze_y` times a vertical-gaze pattern.
