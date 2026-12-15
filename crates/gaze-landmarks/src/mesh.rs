@@ -81,9 +81,11 @@ pub struct HeadPose {
     pub yaw: f32,
     /// Rotation about the horizontal axis, radians: `asin` of the depth component of the
     /// forehead → chin unit vector. Positive when the chin is farther from the camera than the
-    /// forehead (head tilted back, looking up), assuming the model's z grows away from the
-    /// camera; the sign has not been checked against a known head motion, and the zero point is
-    /// the model's (the user looking at the screen reads 12-24 degrees), so use it relative to
+    /// forehead, assuming the model's z grows away from the camera: the head nodded forward /
+    /// down (the forehead tips towards the camera, the chin back towards the neck). Consistent
+    /// with the recordings, where the user looking at a screen below the camera reads +12..+24
+    /// degrees and leaning back with the head tipped up reads -8 degrees, but not checked
+    /// against a measured head motion. The zero point is the model's, so use it relative to
     /// calibration, not absolutely.
     pub pitch: f32,
     /// In-plane rotation, radians: angle of the right → left outer eye corner line from image

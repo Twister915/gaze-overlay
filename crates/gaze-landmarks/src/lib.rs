@@ -17,6 +17,12 @@
 //! 4. **Head pose.** Rigid points (nose tip/bridge, forehead, chin, cheeks, eye corners) and a
 //!    weak-perspective yaw/pitch/roll ([`mesh::head_pose`]).
 //!
+//! 5. **Gaze** ([LandmarkGazeTracker]): per-eye iris offsets in the eye's corner frame, lid
+//!    and openness cues and head pose ([LandmarkFeatures]), blink detection, a per-user
+//!    calibration ([LandmarkCalibrationBuilder] → [LandmarkCalibration]: standardised ridge,
+//!    model selection and nested leave-one-dot-out error, anisotropic error covariance) and
+//!    gaze-core's Kalman filter. Same lifecycle as gaze-core's GazeTracker.
+//!
 //! # Conventions
 //!
 //! Image coordinates are pixel-index coordinates: `(0, 0)` is the centre of the top-left pixel.
@@ -43,19 +49,34 @@
 
 #![warn(missing_docs)]
 
+mod calibration;
 mod detector;
 mod error;
+mod features;
 mod frame;
+mod gaze;
 mod geometry;
 pub mod iris;
 pub mod mesh;
 pub mod onnx_prep;
+mod ridge;
 mod winml;
 
 pub use detector::{
     CropSource, DetectorOptions, EyeLandmarks, FaceLandmarks, INPUT_SIZE, LandmarkDetector, RigidPoints, StageTimes,
 };
+pub use calibration::{
+    CALIBRATION_FORMAT_VERSION, CALIBRATION_MAGIC, Candidate, CalibrationDecodeError, LandmarkCalibration,
+    LandmarkCalibrationBuilder, LandmarkCalibrationConfig, LandmarkCalibrationError, LandmarkCalibrationReport,
+    LandmarkPrediction, TargetReport,
+};
 pub use error::LandmarkError;
+pub use features::{EyeFeatures, FeatureSet, Input, LandmarkFeatures};
+pub use gaze::{
+    EyeDebug, GazeEstimator, LandmarkDebug, LandmarkFrameOutput, LandmarkGazeTracker, LandmarkObservation, LandmarkQuality,
+    LandmarkReference, LandmarkTrackerConfig,
+};
+pub use gaze_core::{CalibrationQuality, GazeFilter, TemporalConfig, TrackingState};
 pub use frame::{Frame, sample_crop_nchw};
 pub use geometry::{RotatedRect, rect_from_face_box, rect_from_points};
 pub use mesh::HeadPose;

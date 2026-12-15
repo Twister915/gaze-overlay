@@ -91,6 +91,9 @@ pub struct EyeLandmarks {
     /// foreshortening (falls to 0 for the far eye of a strongly turned head); 0 when the eye is
     /// closed. Weight or drop the eye below ~0.3.
     pub iris_confidence: f32,
+    /// Fraction of the fitted iris disc inside the lid opening (0..=1; 0 when the eye is closed
+    /// or no iris fit ran).
+    pub iris_visible: f32,
     /// Mean lid gap at the three central lid points divided by the eye width.
     pub openness: f32,
 }
@@ -442,6 +445,7 @@ impl LandmarkDetector {
                 e.iris_center = fit.center;
                 e.iris_radius = fit.radius;
                 e.iris_confidence = fit.confidence;
+                e.iris_visible = fit.visible;
             }
         }
         e

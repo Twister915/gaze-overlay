@@ -32,6 +32,9 @@ pub struct IrisFit {
     /// 0..=1: relative iris/surround contrast (full at 0.3) times the visible part of the disc
     /// (zero at 35 %, full from 65 %); 0 when the eye is (nearly) closed.
     pub confidence: f32,
+    /// Fraction of the fitted disc inside the lid opening (0..=1; the lids cover more of the
+    /// iris when looking down). 0 when the eye is (nearly) closed.
+    pub visible: f32,
 }
 
 /// Reusable buffers for iris fitting (no allocation per call), plus a learned iris-radius prior.
@@ -188,7 +191,7 @@ impl IrisFinder {
         if inside < 30 || opening < 0.12 {
             // Closed or nearly closed eye: report the opening centre with zero confidence.
             let cc = [c[0], c[1]];
-            return Some(IrisFit { center: cc, radius: self.prior.map_or(0.21, |p| p.0) * width, confidence: 0.0 });
+            return Some(IrisFit { center: cc, radius: self.prior.map_or(0.21, |p| p.0) * width, confidence: 0.0, visible: 0.0 });
         }
         let mean = sum / inside as f64;
         let spread = ((sum2 / inside as f64 - mean * mean).max(0.0)).sqrt() as f32;
@@ -244,15 +247,16 @@ impl IrisFinder {
         let fy = cy as f32 + sub(self.score(ri, cx, cy - 1), sc, self.score(ri, cx, cy + 1));
         let center = [origin[0] + fx * du[0] + fy * dv[0], origin[1] + fx * du[1] + fy * dv[1]];
         if !(center[0].is_finite() && center[1].is_finite()) {
-            return Some(IrisFit { center: c, radius: RADII[ri] * width, confidence: 0.0 });
+            return Some(IrisFit { center: c, radius: RADII[ri] * width, confidence: 0.0, visible: 0.0 });
         }
         // Confidence: a dark disc against a brighter surround (relative contrast >= 0.3 is a
         // clear iris/sclera boundary) of which a good part is visible.
-        let confidence = match self.stats(ri, cx, cy) {
+        let (confidence, visible) = match self.stats(ri, cx, cy) {
             Some((_, contrast, visible)) if spread > 1.0 => {
-                (contrast / 0.3).clamp(0.0, 1.0) * ((visible - 0.35) / 0.3).clamp(0.0, 1.0)
+                ((contrast / 0.3).clamp(0.0, 1.0) * ((visible - 0.35) / 0.3).clamp(0.0, 1.0), visible)
             }
-            _ => 0.0,
+            Some((_, _, visible)) => (0.0, visible),
+            None => (0.0, 0.0),
         };
         // Learn the radius from confident, central fits.
         let along = ((center[0] - c[0]) * ex[0] + (center[1] - c[1]) * ex[1]) / width;
@@ -266,7 +270,7 @@ impl IrisFinder {
                 }
             });
         }
-        Some(IrisFit { center, radius: RADII[ri] * width, confidence })
+        Some(IrisFit { center, radius: RADII[ri] * width, confidence, visible })
     }
 
     /// Disc/ring contrast plus left/right limbus edge strength; `-inf` for implausible

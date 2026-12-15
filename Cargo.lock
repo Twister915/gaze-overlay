@@ -177,6 +177,7 @@ dependencies = [
 name = "gaze-landmarks"
 version = "0.1.0"
 dependencies = [
+ "gaze-core",
  "gaze-types",
  "thiserror",
  "tracing",

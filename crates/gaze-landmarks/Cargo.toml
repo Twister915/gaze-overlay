@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 gaze-types.workspace = true
+# GazeFilter / TemporalConfig (temporal smoothing), TrackingState, CalibrationQuality: shared
+# with the classical tracker so the app can switch between the two behind one enum.
+gaze-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 windows = { workspace = true, features = [
