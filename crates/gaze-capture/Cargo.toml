@@ -10,4 +10,19 @@ publish.workspace = true
 gaze-types.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-windows = { workspace = true, features = [] }
+windows = { workspace = true, features = [
+    # HRESULT / Win32 error constants.
+    "Win32_Foundation",
+    # MFStartup, MFEnumDeviceSources, IMFSourceReader, IMF2DBuffer2, ...
+    "Win32_Media_MediaFoundation",
+    # CoInitializeEx, CoIncrementMTAUsage, CoTaskMemFree.
+    "Win32_System_Com",
+    # IMemoryBufferByteAccess (write access to SoftwareBitmap pixels).
+    "Win32_System_WinRT",
+    # IMemoryBufferReference.
+    "Foundation",
+    # SoftwareBitmap, BitmapBuffer, BitmapPixelFormat, BitmapBounds/Size.
+    "Graphics_Imaging",
+    # FaceDetector, DetectedFace.
+    "Media_FaceAnalysis",
+] }
