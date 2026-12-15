@@ -26,9 +26,10 @@ use crate::backend::{
     BackendStatus, BackendUpdate, CalibrationStage, CalibrationSummary, GazeBackend, PreviewFrame, ShellClock, TargetMonitor, UiWaker,
 };
 use crate::config::{CameraConfig, Config};
+use crate::frame_rate::{self, FrameRateMonitor};
 use crate::messages::{self, RETRY_FAST, camera_error_status};
 use crate::pipeline::{Fitted, Pipeline, PipelineConfig};
-use crate::raw_recorder::{DEFAULT_QUEUE_FRAMES, RawConfig, RawFrame, RawRecorder};
+use crate::raw_recorder::{RawConfig, RawFrame, RawRecorder};
 use crate::recorder::{Recorder, RecorderConfig};
 use crate::saved;
 use crate::status::{DebounceTimes, StatusDebouncer};
@@ -57,22 +58,20 @@ pub fn device_selector(device: &str) -> DeviceSelector {
     }
 }
 
-/// `[camera]` size/rate → format preference: the requested mode is the sweet spot (a smaller
-/// mode is still taken if it is all the camera has; a larger one only if nothing fits).
-pub fn capture_preference(c: &CameraConfig) -> CapturePreference {
-    CapturePreference {
-        min_width: c.width,
-        min_height: c.height,
-        max_width: c.width,
-        max_height: c.height,
-        min_fps: f64::from(c.fps) - 0.5,
-        max_useful_fps: f64::from(c.fps),
-    }
+/// Largest capture size worth processing.
+pub const MAX_CAPTURE: [u32; 2] = [1920, 1080];
+
+/// The capture mode policy (not configurable): the largest mode up to [`MAX_CAPTURE`] that
+/// runs at 30 fps; if none does, the largest at 24 fps; else the fastest. Uncompressed (NV12,
+/// then YUY2) before MJPG at the same size and rate. Rates above 30 count as 30: more frames
+/// would only cost CPU at 1080p, and 30 Hz is the tracker's design rate.
+pub fn capture_preference() -> CapturePreference {
+    CapturePreference { max_width: MAX_CAPTURE[0], max_height: MAX_CAPTURE[1], min_fps: 30.0, fallback_fps: 24.0, max_useful_fps: 30.0 }
 }
 
 /// The camera request for a config (luma only).
 pub fn camera_request(c: &CameraConfig) -> CameraRequest {
-    CameraRequest { device: device_selector(&c.device), preference: capture_preference(c), open_timeout: OPEN_TIMEOUT, capture_chroma: false }
+    CameraRequest { device: device_selector(&c.device), preference: capture_preference(), open_timeout: OPEN_TIMEOUT, capture_chroma: false }
 }
 
 /// A face box guess for systems without a face detector: a face-sized square in the middle of
@@ -118,11 +117,7 @@ impl CameraSettings {
     /// From the loaded config (with `--record` / `--record-raw` already folded into
     /// `config.debug`).
     pub fn from_config(cfg: &Config) -> Self {
-        let raw = cfg.debug.record_raw_dir.clone().map(|dir| RawConfig {
-            dir,
-            max_bytes: u64::from(cfg.debug.record_raw_max_mb) << 20,
-            queue_frames: DEFAULT_QUEUE_FRAMES,
-        });
+        let raw = cfg.debug.record_raw_dir.clone().map(|dir| RawConfig::new(dir, u64::from(cfg.debug.record_raw_max_mb) << 20));
         let recorder = cfg.debug.record_dir.clone().filter(|_| raw.is_none()).map(|dir| RecorderConfig {
             dir,
             frame_every: cfg.debug.record_frame_every,
@@ -439,6 +434,10 @@ struct Worker {
     camera_desc: String,
     /// Delivered frame size of the open camera.
     frame_size: Option<[u32; 2]>,
+    /// The frame rate the camera actually delivers.
+    rate: FrameRateMonitor,
+    /// The capture text last given to the preview readout.
+    capture_info: String,
     faces: FaceSource,
     active: bool,
     next_open: f64,
@@ -467,6 +466,8 @@ impl Worker {
             camera: None,
             camera_desc: String::new(),
             frame_size: None,
+            rate: FrameRateMonitor::new(),
+            capture_info: String::new(),
             faces: FaceSource::Pending,
             active: true,
             next_open: f64::NEG_INFINITY,
@@ -689,7 +690,9 @@ impl Worker {
                 let info = cam.info();
                 self.camera_desc = format!("{} ({})", info.device.name, info.format);
                 self.frame_size = Some([info.format.width, info.format.height]);
-                tracing::info!("camera open: {}", self.camera_desc);
+                self.rate.reset();
+                self.set_capture_info(None);
+                tracing::info!("camera open: {} (automatic mode: the largest up to {}x{} at 30 fps)", self.camera_desc, MAX_CAPTURE[0], MAX_CAPTURE[1]);
                 self.pipeline.set_camera(&info.device.name);
                 self.camera = Some(cam);
                 self.last_frame = self.clock.now();
@@ -759,6 +762,33 @@ impl Worker {
         }
     }
 
+    /// The capture size and measured rate in the preview readout (`None` = not measured yet).
+    fn set_capture_info(&mut self, fps: Option<f64>) {
+        let text = match (self.frame_size, fps) {
+            (Some([w, h]), Some(r)) => format!("{w}x{h} {r:.0} fps"),
+            (Some([w, h]), None) => format!("{w}x{h}"),
+            (None, _) => String::new(),
+        };
+        if text != self.capture_info {
+            self.pipeline.set_capture_info((!text.is_empty()).then(|| text.clone()));
+            self.capture_info = text;
+        }
+    }
+
+    /// Measures the delivered frame rate on the camera's clock and logs what matters.
+    fn measure_rate(&mut self, frame: &Frame) {
+        let t = frame.device_time_hns.map_or(frame.timestamp, |d| d as f64 * 1e-7);
+        if let Some(e) = self.rate.push(frame.sequence, t) {
+            let (line, warn) = frame_rate::describe(e, self.frame_size);
+            if warn {
+                tracing::warn!("{line}");
+            } else {
+                tracing::info!("{line}");
+            }
+        }
+        self.set_capture_info(self.rate.rate());
+    }
+
     fn on_frame(&mut self, frame: Frame) {
         let now = self.clock.now();
         // Shell time of capture: increasing, never in the future.
@@ -768,6 +798,7 @@ impl Worker {
         }
         self.last_t = t;
         self.last_frame = now;
+        self.measure_rate(&frame);
         let face_checked = self.pipeline.needs_face(t);
         let face = if face_checked {
             match &mut self.faces {
@@ -850,14 +881,38 @@ mod tests {
         assert_eq!(device_selector("Logitech"), DeviceSelector::NameContains("Logitech".into()));
     }
 
+    /// The automatic mode choice on the shapes of real cameras' native lists.
     #[test]
-    fn preference_centres_on_the_requested_mode() {
-        let p = capture_preference(&CameraConfig { device: "default".into(), width: 1280, height: 720, fps: 30 });
-        assert_eq!((p.min_width, p.min_height, p.max_width, p.max_height), (1280, 720, 1280, 720));
-        assert!(p.min_fps <= 29.97 && p.max_useful_fps == 30.0);
-        let r = camera_request(&CameraConfig { device: "2".into(), width: 640, height: 480, fps: 15 });
-        assert_eq!(r.device, DeviceSelector::Index(2));
-        assert_eq!(r.open_timeout, OPEN_TIMEOUT);
+    fn automatic_capture_mode() {
+        use gaze_capture::{NativeFormat, VideoSubtype::*, choose_format};
+        let nf = |index, subtype, width, height, fps_num, fps_den| NativeFormat { index, subtype, width, height, fps_num, fps_den };
+        let p = capture_preference();
+        let r = camera_request(&CameraConfig { device: "2".into() });
+        assert_eq!((r.device, r.open_timeout, r.preference, r.capture_chroma), (DeviceSelector::Index(2), OPEN_TIMEOUT, p, false));
+        let pick = |list: &[NativeFormat]| choose_format(list, &p).map(|f| f.to_string());
+        // C920 shape: NV12/MJPG/H264 at 30 up to 1080p, YUY2 1080p at 5 and 2304x1536 at 2.
+        let mut c920 = Vec::new();
+        for (i, (w, h)) in [(640, 480), (1280, 720), (1600, 896), (1920, 1080)].into_iter().enumerate() {
+            let i = i as u32 * 10;
+            c920.extend([nf(i, Yuy2, w, h, if w > 640 { 5 } else { 30 }, 1), nf(i + 1, Nv12, w, h, 30, 1), nf(i + 2, Mjpg, w, h, 30, 1), nf(i + 3, H264, w, h, 30, 1)]);
+        }
+        c920.push(nf(99, Yuy2, 2304, 1536, 2, 1));
+        assert_eq!(pick(&c920).as_deref(), Some("NV12 1920x1080@30.00"));
+        // A 60 fps camera: rates above 30 buy nothing, so the uncompressed 30 fps mode wins
+        // over MJPG at 60, and 1080p30 over 720p60.
+        let fast = [nf(0, Mjpg, 1920, 1080, 60, 1), nf(1, Nv12, 1920, 1080, 30, 1), nf(2, Nv12, 1280, 720, 60, 1)];
+        assert_eq!(pick(&fast).as_deref(), Some("NV12 1920x1080@30.00"));
+        // A 4K camera is capped at 1080p.
+        let uhd = [nf(0, Mjpg, 3840, 2160, 30, 1), nf(1, Mjpg, 2560, 1440, 30, 1), nf(2, Mjpg, 1920, 1080, 30, 1)];
+        assert_eq!(pick(&uhd).as_deref(), Some("MJPG 1920x1080@30.00"));
+        // A laptop camera with 720p at 30 at most.
+        let laptop = [nf(0, Yuy2, 1280, 720, 10, 1), nf(1, Mjpg, 1280, 720, 30, 1), nf(2, Yuy2, 640, 480, 30, 1)];
+        assert_eq!(pick(&laptop).as_deref(), Some("MJPG 1280x720@30.00"));
+        // Nothing at 30: 24 fps at the largest size, then the fastest.
+        let slow = [nf(0, Yuy2, 1920, 1080, 15, 1), nf(1, Yuy2, 1280, 720, 24, 1), nf(2, Yuy2, 640, 480, 25, 1)];
+        assert_eq!(pick(&slow).as_deref(), Some("YUY2 1280x720@24.00"));
+        let slower = [nf(0, Yuy2, 1920, 1080, 5, 1), nf(1, Yuy2, 1280, 720, 15, 1)];
+        assert_eq!(pick(&slower).as_deref(), Some("YUY2 1280x720@15.00"));
     }
 
     #[test]
@@ -965,7 +1020,7 @@ mod tests {
         assert!(!s.pipeline.abort_without_eyes, "and never stops a run early");
         assert!(s.recorder.is_none(), "raw takes precedence over the normal recording");
         let raw = s.raw.clone().unwrap();
-        assert_eq!((raw.dir, raw.max_bytes), (PathBuf::from("D:\\raw"), 2500u64 << 20));
+        assert_eq!((raw.dir, raw.max_bytes), (PathBuf::from("D:\\raw"), 4000u64 << 20));
         let b = CameraBackend::new(s);
         assert_eq!(b.raw_recording(), Some(Path::new("D:\\raw")));
         // Without raw recording the normal one still works and stays luma-only.
@@ -974,6 +1029,46 @@ mod tests {
         assert!(s.recorder.is_some() && !s.request.capture_chroma);
         let h = raw_header("Cam (1280x720 @ 30.00 fps)", Some([1279, 719]), [3840, 2160], true);
         assert!(h.contains("frame size: 1279x719 (luma), 640x360 (each chroma plane") && h.contains("monitor: 3840x2160"), "{h}");
+    }
+
+    /// The worker measures the delivered rate on the camera clock and shows it, with the
+    /// capture size, in the preview readout.
+    #[test]
+    fn worker_measures_the_delivered_frame_rate() {
+        use crate::pipeline_tests::MONITOR;
+        use gaze_types::GrayImage;
+        use std::time::Instant;
+        let (_tx, rx) = mpsc::channel();
+        let mut w = Worker::new(CameraSettings::from_config(&Config::default()), rx, Arc::new(Mutex::new(Outbox::new())), UiWaker::noop(), ShellClock::new(), MONITOR);
+        w.frame_size = Some([64, 48]);
+        w.pipeline.set_preview_enabled(true);
+        let feed = |w: &mut Worker, from: u64, n: u64, hns_per_frame: i64| {
+            for seq in from..from + n {
+                let now = Instant::now();
+                w.on_frame(Frame {
+                    image: GrayImage { width: 64, height: 48, data: vec![90; 64 * 48] },
+                    timestamp: gaze_capture::seconds_since_epoch(now),
+                    captured_at: now,
+                    arrived_at: now,
+                    device_time_hns: Some(5_000_000_000 + seq as i64 * hns_per_frame),
+                    sequence: seq,
+                    dropped: 0,
+                    chroma: None,
+                });
+            }
+        };
+        feed(&mut w, 1, 30, 333_333);
+        assert_eq!(w.capture_info, "64x48", "size first, the rate once measured");
+        feed(&mut w, 31, 170, 333_333);
+        assert_eq!(w.capture_info, "64x48 30 fps");
+        assert!((w.rate.rate().unwrap() - 30.0).abs() < 0.01);
+        // Dim light: the camera halves its rate.
+        feed(&mut w, 201, 150, 666_667);
+        assert_eq!(w.capture_info, "64x48 15 fps");
+        // A reopened camera starts over.
+        w.rate.reset();
+        w.set_capture_info(None);
+        assert_eq!(w.capture_info, "64x48");
     }
 
     /// The worker in raw mode on synthetic frames: every frame of the run (luma and chroma) is

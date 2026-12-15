@@ -28,6 +28,7 @@ pub mod camera_backend;
 pub mod cli;
 pub mod colormap;
 pub mod config;
+pub mod frame_rate;
 pub mod gpu;
 pub mod heatmap;
 pub mod hotkey;
@@ -92,7 +93,7 @@ impl Integration for DefaultIntegration {
 
     fn camera_test(&self, config: &Config, save_frame: Option<&std::path::Path>) -> ExitCode {
         let request = camera_backend::camera_request(&config.camera);
-        println!("Testing camera \"{}\" (preferred {}x{} at {} fps)…", config.camera.device, config.camera.width, config.camera.height, config.camera.fps);
+        println!("Testing camera \"{}\" (automatic mode: the largest up to 1920x1080 at 30 fps)...", config.camera.device);
         let options = gaze_capture::DiagnosticsOptions {
             request: gaze_capture::CameraRequest { open_timeout: std::time::Duration::from_secs(10), ..request },
             save_frames: save_frame.map(std::path::Path::to_path_buf),
@@ -167,6 +168,9 @@ pub fn run(integration: &dyn Integration) -> ExitCode {
     tracing::info!("gaze-overlay {} starting (simulate={})", env!("CARGO_PKG_VERSION"), cli.simulate);
 
     let mut loaded = config::load_or_create(&config_path);
+    for note in &loaded.notes {
+        tracing::info!("{note}");
+    }
     if let Some(dir) = &cli.record {
         tracing::info!("recording calibrations to {}", dir.display());
         loaded.config.debug.record_dir = Some(dir.clone());

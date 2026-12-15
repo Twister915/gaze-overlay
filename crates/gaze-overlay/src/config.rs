@@ -134,16 +134,12 @@ pub struct HotkeysConfig {
 }
 
 /// `[camera]` — parsed and exposed for the camera integrator; unused by the shell itself.
+/// The capture mode is not configurable: the backend picks the largest mode up to 1920x1080
+/// that runs at 30 fps (see `camera_backend::capture_preference`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CameraConfig {
     /// `"default"`, a device index (`"0"`, `"1"`…) or a substring of the device name.
     pub device: String,
-    /// Requested capture width.
-    pub width: u32,
-    /// Requested capture height.
-    pub height: u32,
-    /// Requested frame rate.
-    pub fps: u32,
 }
 
 /// `[tracking]` — tuning knobs of the camera pipeline. None of the computer vision has met a
@@ -290,14 +286,7 @@ impl Default for Config {
                 toggle_preview: parse_hotkey("Ctrl+Alt+P").expect("valid default"),
                 quit: parse_hotkey("Ctrl+Alt+Q").expect("valid default"),
             },
-            camera: CameraConfig {
-                device: "default".to_string(),
-                // 720p: the whole screen is only a few pixels of iris travel, so resolution
-                // matters (gaze-core measures ~5 px at 480p vs ~8 px at 720p).
-                width: 1280,
-                height: 720,
-                fps: 30,
-            },
+            camera: CameraConfig { device: "default".to_string() },
             tracking: TrackingConfig {
                 smoothing: 0.5,
                 face_detect_hz: 6.0,
@@ -331,7 +320,7 @@ impl Default for Config {
                 record_max_mb: 500,
                 record_seconds_after: 30.0,
                 record_raw_dir: None,
-                record_raw_max_mb: 2500,
+                record_raw_max_mb: 4000,
             },
         }
     }
@@ -346,6 +335,8 @@ pub struct LoadedConfig {
     pub path: PathBuf,
     /// Non-fatal problems, one per key.
     pub warnings: Vec<String>,
+    /// Worth one log line each, but no banner (e.g. keys older versions used).
+    pub notes: Vec<String>,
     /// Set when the whole file was ignored (unreadable or not valid TOML).
     pub error: Option<String>,
     /// True if the file did not exist and a default one was written.
@@ -369,11 +360,11 @@ pub fn default_config_path() -> PathBuf {
 pub fn load_or_create(path: &Path) -> LoadedConfig {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let (config, warnings, error) = match parse_config(&text) {
-                Ok((config, warnings)) => (config, warnings, None),
-                Err(e) => (Config::default(), Vec::new(), Some(e)),
+            let (config, warnings, notes, error) = match parse_config_with_notes(&text) {
+                Ok((config, warnings, notes)) => (config, warnings, notes, None),
+                Err(e) => (Config::default(), Vec::new(), Vec::new(), Some(e)),
             };
-            LoadedConfig { config, path: path.to_path_buf(), warnings, error, created: false }
+            LoadedConfig { config, path: path.to_path_buf(), warnings, notes, error, created: false }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut warnings = Vec::new();
@@ -384,12 +375,13 @@ pub fn load_or_create(path: &Path) -> LoadedConfig {
                     false
                 }
             };
-            LoadedConfig { config: Config::default(), path: path.to_path_buf(), warnings, error: None, created }
+            LoadedConfig { config: Config::default(), path: path.to_path_buf(), warnings, notes: Vec::new(), error: None, created }
         }
         Err(e) => LoadedConfig {
             config: Config::default(),
             path: path.to_path_buf(),
             warnings: Vec::new(),
+            notes: Vec::new(),
             error: Some(format!("could not read {}: {e}", path.display())),
             created: false,
         },
@@ -408,15 +400,25 @@ fn write_default(path: &Path) -> std::io::Result<()> {
 /// Parses config text. `Err` only if the text is not valid TOML; otherwise returns the config
 /// plus per-key warnings.
 pub fn parse_config(text: &str) -> Result<(Config, Vec<String>), String> {
+    parse_config_with_notes(text).map(|(c, w, _)| (c, w))
+}
+
+/// [`parse_config`] plus notes: things worth one log line but no warning (keys of older
+/// versions that are no longer used).
+pub fn parse_config_with_notes(text: &str) -> Result<(Config, Vec<String>, Vec<String>), String> {
     let table: Table = text.parse::<Table>().map_err(|e| format!("config is not valid TOML: {e}"))?;
     let mut warnings = Vec::new();
-    let config = config_from_table(&table, &mut warnings);
-    Ok((config, warnings))
+    let mut notes = Vec::new();
+    let config = config_from_table(&table, &mut warnings, &mut notes);
+    Ok((config, warnings, notes))
 }
 
 const SECTIONS: [&str; 8] = ["overlay", "heatmap", "calibration", "hotkeys", "camera", "tracking", "simulate", "debug"];
 
-fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
+/// `[camera]` keys of earlier versions: the capture mode is now chosen automatically.
+const RETIRED_CAMERA_KEYS: &[&str] = &["width", "height", "fps"];
+
+fn config_from_table(root: &Table, warnings: &mut Vec<String>, notes: &mut Vec<String>) -> Config {
     let d = Config::default();
     for (key, value) in root {
         if !SECTIONS.contains(&key.as_str()) {
@@ -523,10 +525,15 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
             Value::Integer(n) if *n >= 0 => Ok(n.to_string()),
             _ => Err("expected \"default\", a device index or a name".to_string()),
         }),
-        width: s.u32("width", d.camera.width, 160, 7680),
-        height: s.u32("height", d.camera.height, 120, 4320),
-        fps: s.u32("fps", d.camera.fps, 5, 240),
     };
+    let retired = s.retired(RETIRED_CAMERA_KEYS);
+    if !retired.is_empty() {
+        notes.push(format!(
+            "config: [camera] {} no longer used; the camera mode is chosen automatically (the largest up to 1920x1080 at 30 fps). You can delete {}.",
+            if retired.len() == 1 { format!("{} is", retired[0]) } else { format!("{} are", retired.join(", ")) },
+            if retired.len() == 1 { "it" } else { "them" }
+        ));
+    }
     s.finish();
 
     let mut s = Section::new(root, "tracking", warnings);
@@ -708,6 +715,12 @@ impl<'a> Section<'a> {
         })
     }
 
+    /// Marks keys that older versions used as known (no "unknown key" warning) and returns the
+    /// ones present, in `keys` order.
+    fn retired(&mut self, keys: &[&'static str]) -> Vec<&'static str> {
+        keys.iter().copied().filter(|k| self.get(k).is_some()).collect()
+    }
+
     fn finish(self) {
         let Some(table) = self.table else { return };
         for key in table.keys() {
@@ -820,11 +833,9 @@ quit = "{hk_quit}"
 # "default" (first camera), an index from `gaze-overlay --list-cameras` ("0", "1", ...) or
 # part of the camera's name, e.g. "Logitech".
 device = "{device}"
-# Preferred capture size and rate; the closest mode the camera offers is used. More pixels =
-# better accuracy but more CPU. 1280x720 at 30 is a good balance.
-width = {width}
-height = {height}
-fps = {fps}
+# The capture mode is chosen automatically: the largest the camera offers up to 1920x1080
+# that runs at 30 fps (24 if none does), uncompressed (NV12, YUY2) before MJPG. The log and
+# the camera preview show what was chosen and the frame rate actually delivered.
 
 # Tuning for the eye tracker. The defaults have only been tested on synthetic faces, so the
 # first real session may need adjusting here. Record a session ([debug] below) before guessing.
@@ -902,11 +913,12 @@ record_max_mb = {rec_mb}
 record_seconds_after = {rec_after}
 # Raw recording for offline work on the tracker: during each calibration run EVERY camera frame
 # is saved (gray image plus its two colour planes, as PGM) with a CSV row saying which dot was
-# showing. About 1.4 MB per 720p frame: some 1.2 GB for a 13-dot run at 30 fps. Runs never stop early
-# in this mode. Takes precedence over record_dir. `gaze-overlay --record-raw <DIR>` does the
-# same for one run. "" = off.
+# showing. About 3.1 MB per 1080p frame (93 MB/s at 30 fps): some 2.8 GB for a 30 s run. Runs
+# never stop early in this mode. Takes precedence over record_dir. `gaze-overlay --record-raw
+# <DIR>` does the same for one run. "" = off.
 record_raw_dir = "{raw_dir}"
-# Stop a raw recording once it holds this many megabytes.
+# Stop a raw recording once it holds this many megabytes (per run). A disk slower than about
+# 100 MB/s drops frames (counted in the CSV and the metadata) rather than slowing tracking.
 record_raw_max_mb = {raw_mb}
 "#,
         opacity = fmt_f32(o.opacity),
@@ -942,9 +954,6 @@ record_raw_max_mb = {raw_mb}
         hk_prev = k.toggle_preview,
         hk_quit = k.quit,
         device = cam.device,
-        width = cam.width,
-        height = cam.height,
-        fps = cam.fps,
         smoothing = fmt_f32(t.smoothing),
         face_hz = fmt_f32(t.face_detect_hz),
         min_conf = fmt_f32(t.min_confidence),
@@ -998,7 +1007,7 @@ mod tests {
             ("heatmap", 8),
             ("calibration", 9),
             ("hotkeys", 4),
-            ("camera", 4),
+            ("camera", 1),
             ("tracking", 19),
             ("simulate", 4),
             ("debug", 6),
@@ -1083,14 +1092,14 @@ mod tests {
             (d.calibration.reference_timeout_seconds, d.heatmap.fixation_seconds, d.overlay.preview_height),
             (10.0, 1.0, 0.25)
         );
-        assert_eq!((d.debug.record_raw_dir.as_deref(), d.debug.record_raw_max_mb), (None, 2500));
+        assert_eq!((d.debug.record_raw_dir.as_deref(), d.debug.record_raw_max_mb), (None, 4000));
         let (cfg, w) = parse_config(
-            "[overlay]\npreview_height = 0.4\n[heatmap]\nfixation_seconds = 2\n[calibration]\nreference_timeout_seconds = 30\n[debug]\nrecord_raw_dir = 'D:\\raw'\nrecord_raw_max_mb = 4000",
+            "[overlay]\npreview_height = 0.4\n[heatmap]\nfixation_seconds = 2\n[calibration]\nreference_timeout_seconds = 30\n[debug]\nrecord_raw_dir = 'D:\\raw'\nrecord_raw_max_mb = 3000",
         )
         .unwrap();
         assert!(w.is_empty(), "{w:#?}");
         assert_eq!((cfg.overlay.preview_height, cfg.heatmap.fixation_seconds, cfg.calibration.reference_timeout_seconds), (0.4, 2.0, 30.0));
-        assert_eq!((cfg.debug.record_raw_dir, cfg.debug.record_raw_max_mb), (Some(PathBuf::from("D:\\raw")), 4000));
+        assert_eq!((cfg.debug.record_raw_dir, cfg.debug.record_raw_max_mb), (Some(PathBuf::from("D:\\raw")), 3000));
         let (cfg, w) = parse_config("[calibration]\nreference_timeout_seconds = 0\n[overlay]\npreview_height = 2\n[debug]\nrecord_raw_dir = 1").unwrap();
         assert_eq!((cfg.calibration.reference_timeout_seconds, cfg.overlay.preview_height, cfg.debug.record_raw_dir), (1.0, 0.6, None));
         assert_eq!(w.len(), 3, "{w:#?}");
@@ -1104,6 +1113,29 @@ mod tests {
         let (cfg, w) = parse_config(&old).unwrap();
         assert!(w.is_empty(), "{w:#?}");
         assert_eq!(cfg, d);
+    }
+
+    /// `[camera] width/height/fps` were removed (the mode is automatic). Old files that still
+    /// set them load as before: no warning (so no banner), one note for the log.
+    #[test]
+    fn retired_camera_keys_are_ignored_with_one_note() {
+        let old = "[camera]\ndevice = \"Logitech\"\nwidth = 1280\nheight = 720\nfps = 30\n";
+        let (cfg, w, notes) = parse_config_with_notes(old).unwrap();
+        assert!(w.is_empty(), "{w:#?}");
+        assert_eq!(cfg.camera, CameraConfig { device: "Logitech".into() });
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert!(notes[0].contains("width, height, fps are no longer used") && notes[0].contains("automatically"), "{notes:#?}");
+        // Bad values in them do not matter either.
+        let (_, w, notes) = parse_config_with_notes("[camera]\nfps = \"fast\"").unwrap();
+        assert!(w.is_empty(), "{w:#?}");
+        assert!(notes[0].contains("fps is no longer used") && notes[0].contains("delete it"), "{notes:#?}");
+        // The generated default no longer has them, and a current file has no notes.
+        let text = default_config_text();
+        assert!(!text.contains("\nwidth =") && !text.contains("\nfps ="));
+        assert!(parse_config_with_notes(&text).unwrap().2.is_empty());
+        // Unknown keys in [camera] still warn.
+        let (_, w) = parse_config("[camera]\nresolution = 1080").unwrap();
+        assert_eq!(w, ["unknown key `camera.resolution` ignored"]);
     }
 
     #[test]
@@ -1198,7 +1230,6 @@ mod tests {
         assert_eq!(cfg.calibration.points, 9);
         assert_eq!(cfg.hotkeys.calibrate.to_string(), "Ctrl+Shift+F9");
         assert_eq!(cfg.camera.device, "2");
-        assert_eq!(cfg.camera.fps, 60);
         assert_eq!(cfg.tracking.smoothing, 0.25);
         // Untouched keys keep defaults.
         assert_eq!(cfg.heatmap.min_sigma, Config::default().heatmap.min_sigma);

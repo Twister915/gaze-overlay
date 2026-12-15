@@ -32,7 +32,7 @@ pub fn camera_error_status(e: &CaptureError) -> (BackendStatus, f64) {
         CaptureError::DeviceLost { .. } | CaptureError::Stopped => (NoCamera("Camera disconnected. Retrying…".into()), RETRY_FAST),
         CaptureError::Timeout { .. } => (NoCamera("Camera isn't responding. Retrying…".into()), RETRY_FAST),
         CaptureError::UnsupportedFormat(_) => {
-            (Error("Camera format not supported. Try another [camera] width/height.".into()), RETRY_SLOW)
+            (Error("This camera offers no video format the app can read (see the log).".into()), RETRY_SLOW)
         }
         CaptureError::FaceDetectionUnsupported(_) => (Error(FACE_DETECTION_MISSING.into()), 60.0),
         CaptureError::Convert(_) => (Error("Camera sent unreadable frames. Retrying…".into()), RETRY_FAST),
@@ -63,11 +63,9 @@ pub fn calibration_error_text(e: &CalibrationError, shown: usize) -> String {
             "Only {usable} of {shown} dots gave usable eye data (need {required}). \
              Add light on your face, keep it in view, follow each dot, then try again."
         ),
-        CalibrationError::TooInaccurate { mean_error, .. } => format!(
-            "Too inaccurate to use (off by about {} of the screen). {}",
-            fraction_of_screen(*mean_error),
-            ADVICE
-        ),
+        CalibrationError::TooInaccurate { mean_error, .. } => {
+            format!("Too inaccurate to use (off by {}). {}", screen_error_phrase(*mean_error), ADVICE)
+        }
         CalibrationError::Degenerate => {
             "Your eye position barely changed between dots. Follow each dot with your eyes, then try again.".into()
         }
@@ -78,16 +76,25 @@ pub fn calibration_error_text(e: &CalibrationError, shown: usize) -> String {
 /// Practical advice for a poor calibration.
 pub const ADVICE: &str = "Light your face from the front, sit closer, put the camera at eye level, avoid glare on glasses.";
 
-/// A mean error (normalized screen units) as a simple fraction of the screen, e.g. `"1/25"`.
-pub fn fraction_of_screen(err: f32) -> String {
-    if !err.is_finite() || err >= 0.4 {
-        return "half the screen or more".to_string();
+/// A mean error (normalized screen units) as a complete phrase that reads naturally after
+/// "off by" or "Typical error:": `"about 1/25 of the screen"`, `"less than 1/100 of the
+/// screen"`, `"about half the screen"`, `"more than half the screen"`.
+pub fn screen_error_phrase(err: f32) -> String {
+    if err.is_nan() {
+        return "an unknown amount".to_string();
     }
     if err <= 0.01 {
-        return "under 1/100".to_string();
+        return "less than 1/100 of the screen".to_string();
+    }
+    if err > 0.6 {
+        return "more than half the screen".to_string();
     }
     let n = (1.0 / err).round().max(2.0) as u32;
-    format!("1/{n}")
+    if n == 2 {
+        // 0.4 .. 0.6.
+        return "about half the screen".to_string();
+    }
+    format!("about 1/{n} of the screen")
 }
 
 /// One plain-language line about what a grade means for the heatmap.
@@ -152,7 +159,7 @@ mod tests {
             quality: gaze_core::CalibrationQuality::Poor,
         });
         let t = calibration_error_text(&CalibrationError::TooInaccurate { mean_error: 0.25, limit: 0.2, report }, 13);
-        assert!(t.contains("1/4 of the screen") && t.contains("Light your face"), "{t}");
+        assert!(t.contains("off by about 1/4 of the screen).") && t.contains("Light your face"), "{t}");
         assert!(calibration_error_text(&CalibrationError::Degenerate, 13).contains("Follow each dot"));
         let t = calibration_error_text(&CalibrationError::ReferenceMismatch { expected: 1, got: 2 }, 13);
         assert!(t.contains("try again"));
@@ -162,13 +169,71 @@ mod tests {
 
     #[test]
     fn fractions() {
-        assert_eq!(fraction_of_screen(0.04), "1/25");
-        assert_eq!(fraction_of_screen(0.025), "1/40");
-        assert_eq!(fraction_of_screen(0.1), "1/10");
-        assert_eq!(fraction_of_screen(0.005), "under 1/100");
-        assert_eq!(fraction_of_screen(0.45), "half the screen or more");
-        assert_eq!(fraction_of_screen(f32::NAN), "half the screen or more");
-        assert_eq!(fraction_of_screen(0.3), "1/3");
+        assert_eq!(screen_error_phrase(0.04), "about 1/25 of the screen");
+        assert_eq!(screen_error_phrase(0.025), "about 1/40 of the screen");
+        assert_eq!(screen_error_phrase(0.1), "about 1/10 of the screen");
+        assert_eq!(screen_error_phrase(0.005), "less than 1/100 of the screen");
+        assert_eq!(screen_error_phrase(0.3), "about 1/3 of the screen");
+        assert_eq!(screen_error_phrase(0.45), "about half the screen");
+        assert_eq!(screen_error_phrase(0.8), "more than half the screen");
+        assert_eq!(screen_error_phrase(f32::INFINITY), "more than half the screen");
+        assert_eq!(screen_error_phrase(f32::NAN), "an unknown amount");
         assert!(!grade_meaning(CalibrationGrade::Poor).is_empty());
+    }
+
+    /// The live-run bug: an error of 0.428 read "off by about half the screen or more of the
+    /// screen". Every error, in both sentences that use the phrase, now reads as English.
+    #[test]
+    fn error_phrases_read_naturally_over_the_whole_range() {
+        let report = || {
+            Box::new(gaze_core::CalibrationReport {
+                targets: Vec::new(),
+                mean_error: 0.0,
+                median_error: 0.0,
+                max_error: 0.0,
+                rms_xy: [0.0, 0.0],
+                feature_set: gaze_core::FeatureSet::Eyes,
+                lambda: 1.0,
+                candidates: Vec::new(),
+                quality: gaze_core::CalibrationQuality::Poor,
+            })
+        };
+        let t = calibration_error_text(&CalibrationError::TooInaccurate { mean_error: 0.428, limit: 0.2, report: report() }, 13);
+        assert!(t.starts_with("Too inaccurate to use (off by about half the screen). Light your face"), "{t}");
+        let mut last_denominator = u32::MAX;
+        let mut kinds = Vec::new();
+        for i in 0..=3000 {
+            let err = i as f32 * 0.001; // 0 to 3 screens
+            let p = screen_error_phrase(err);
+            let ok = p == "less than 1/100 of the screen"
+                || p == "about half the screen"
+                || p == "more than half the screen"
+                || p.strip_prefix("about 1/").and_then(|r| r.strip_suffix(" of the screen")).and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| {
+                    // Larger errors never give a smaller-looking fraction.
+                    let fine = (3..=100).contains(&n) && n <= last_denominator;
+                    last_denominator = n;
+                    fine
+                });
+            assert!(ok, "{err}: {p:?}");
+            assert_eq!(p.matches("screen").count(), 1, "{err}: {p:?}");
+            assert!(!p.contains("or more"), "{err}: {p:?}");
+            let kind = match p.as_str() {
+                "less than 1/100 of the screen" => "less",
+                "about half the screen" => "half",
+                "more than half the screen" => "more",
+                _ => "fraction",
+            };
+            if kinds.last() != Some(&kind) {
+                kinds.push(kind);
+            }
+            for sentence in [
+                calibration_error_text(&CalibrationError::TooInaccurate { mean_error: err, limit: 0.2, report: report() }, 13),
+                format!("Typical error: {p} ({:.1}%).", err * 100.0),
+            ] {
+                assert!(!sentence.contains("  ") && !sentence.contains("of the screen of"), "{sentence}");
+            }
+        }
+        // Small to large, each kind once, in order.
+        assert_eq!(kinds, ["less", "fraction", "half", "more"]);
     }
 }

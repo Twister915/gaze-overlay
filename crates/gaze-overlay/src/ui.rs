@@ -504,8 +504,8 @@ pub fn result_text(result: &Result<CalibrationSummary, String>, screen: [f32; 2]
             // average of the two dimensions.
             let px = s.mean_error * 0.5 * (screen[0] + screen[1]);
             let mut body = format!(
-                "Typical error: about {} of the screen ({pct:.1}%, about {px:.0} px).\n{}",
-                crate::messages::fraction_of_screen(s.mean_error),
+                "Typical error: {} ({pct:.1}%, about {px:.0} px).\n{}",
+                crate::messages::screen_error_phrase(s.mean_error),
                 crate::messages::grade_meaning(s.grade)
             );
             if s.points_used < s.points_total {

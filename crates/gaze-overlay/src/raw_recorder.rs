@@ -15,8 +15,9 @@
 //!   order and timings, the timeline of calibration phases, and final counts. Written when the
 //!   run starts and rewritten when it ends.
 //!
-//! The camera thread never waits for the disk: frames go to a writer thread through a bounded
-//! queue ([`RawConfig::queue_frames`]); when it is full the frame is dropped and counted (the
+//! The camera thread never waits for the disk: frames go to a writer thread through a queue
+//! bounded in frames and in bytes ([`RawConfig::queue_frames`], [`RawConfig::queue_bytes`]:
+//! about 1 s of 1080p); when it is full the frame is dropped and counted (the
 //! next saved row's `writer_dropped`, and the total in `metadata.txt`). Each run is capped at
 //! [`RawConfig::max_bytes`]; at the cap the writer stops saving frames, logs it, and still
 //! finishes the CSV and metadata.
@@ -25,7 +26,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -37,8 +38,11 @@ use gaze_types::GrayImage;
 use crate::backend::CalibrationStage;
 use crate::recorder::{CSV_COLUMNS, FrameRecord, csv_row, utc_stamp};
 
-/// Default writer queue: about 1.5 s of 30 fps video (some 70 MB at 720p).
+/// Default writer queue length limit, frames.
 pub const DEFAULT_QUEUE_FRAMES: usize = 48;
+/// Default writer queue memory limit: about 1 s of 1080p video with chroma (3.1 MB a frame),
+/// 1.5 s at 720p.
+pub const DEFAULT_QUEUE_BYTES: u64 = 96 << 20;
 
 /// Raw-recording settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +53,22 @@ pub struct RawConfig {
     pub max_bytes: u64,
     /// Frames the writer queue holds before new ones are dropped.
     pub queue_frames: usize,
+    /// Image bytes the writer queue holds before new frames are dropped (a frame is always
+    /// taken into an empty queue).
+    pub queue_bytes: u64,
+}
+
+impl RawConfig {
+    /// Default queue limits for `dir` and a per-run cap of `max_bytes`.
+    pub fn new(dir: PathBuf, max_bytes: u64) -> Self {
+        Self { dir, max_bytes, queue_frames: DEFAULT_QUEUE_FRAMES, queue_bytes: DEFAULT_QUEUE_BYTES }
+    }
+}
+
+/// Memory a queued frame holds (its pixel buffers).
+fn frame_bytes(f: &RawFrame) -> u64 {
+    let chroma = f.chroma.as_ref().map_or(0, |c| c.u.data.len() + c.v.data.len());
+    (f.image.data.len() + chroma) as u64
 }
 
 /// One camera frame to save.
@@ -158,12 +178,24 @@ pub struct RawSummary {
 struct Shared {
     timeline: Vec<StageMark>,
     plan: Option<String>,
-    dropped_total: u64,
     stop_reason: String,
+}
+
+/// Lock-free counters shared by the producer and the writer (the capture side never waits on
+/// the writer's lock to drop a frame).
+#[derive(Debug, Default)]
+struct Counters {
+    /// The size cap was reached (or the disk failed): no more frames are wanted.
+    full: AtomicBool,
+    /// Pixel bytes queued and not yet written.
+    queued_bytes: AtomicU64,
+    /// Frames dropped because the queue was full.
+    dropped: AtomicU64,
 }
 
 struct Job {
     frame: RawFrame,
+    bytes: u64,
     writer_dropped: u64,
 }
 
@@ -171,7 +203,7 @@ struct Producer {
     tx: SyncSender<Job>,
     dir: PathBuf,
     shared: Arc<Mutex<Shared>>,
-    full: Arc<AtomicBool>,
+    counters: Arc<Counters>,
     dropped_since_row: u64,
 }
 
@@ -225,7 +257,7 @@ impl RawRecorder {
     /// True while frames are wanted (recording and the size cap not reached). Check before
     /// building a [`RawFrame`].
     pub fn wants_frames(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| !s.full.load(Ordering::Acquire))
+        self.session.as_ref().is_some_and(|s| !s.counters.full.load(Ordering::Acquire))
     }
 
     /// Starts recording a run (ending any open one). `header` describes the camera and the
@@ -255,7 +287,7 @@ impl RawRecorder {
         };
         let (tx, rx) = mpsc::sync_channel::<Job>(self.cfg.queue_frames.max(1));
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let full = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(Counters::default());
         let writer = Writer {
             dir: dir.clone(),
             csv,
@@ -263,7 +295,7 @@ impl RawRecorder {
             max_bytes: self.cfg.max_bytes,
             used: raw_csv_header().len() as u64,
             shared: Arc::clone(&shared),
-            full: Arc::clone(&full),
+            counters: Arc::clone(&counters),
             summary: RawSummary { dir: dir.clone(), ..RawSummary::default() },
         };
         let spawned = std::thread::Builder::new().name("gaze-raw-writer".into()).spawn(move || writer.run(rx));
@@ -275,7 +307,7 @@ impl RawRecorder {
             }
         }
         tracing::info!("raw recording: saving every camera frame of this calibration to {}", dir.display());
-        self.session = Some(Producer { tx, dir: dir.clone(), shared, full, dropped_since_row: 0 });
+        self.session = Some(Producer { tx, dir: dir.clone(), shared, counters, dropped_since_row: 0 });
         Some(dir)
     }
 
@@ -301,30 +333,41 @@ impl RawRecorder {
         }
     }
 
-    /// Queues a frame. Never blocks: when the writer is behind, the frame is dropped (and
-    /// counted). Returns the frame when it was not taken (not recording, cap reached, queue full)
+    /// Queues a frame. Never blocks or waits on the writer: when it is behind (queue
+    /// at [`RawConfig::queue_frames`] or [`RawConfig::queue_bytes`]) the frame is dropped and
+    /// counted. Returns the frame when it was not taken (not recording, cap reached, queue full)
     /// so the caller can reuse its buffers.
     pub fn record(&mut self, frame: RawFrame) -> Option<RawFrame> {
         let Some(s) = &mut self.session else { return Some(frame) };
-        if s.full.load(Ordering::Acquire) {
+        let c = &s.counters;
+        if c.full.load(Ordering::Acquire) {
             return Some(frame);
         }
-        let job = Job { frame, writer_dropped: s.dropped_since_row };
-        match s.tx.try_send(job) {
-            Ok(()) => {
-                s.dropped_since_row = 0;
-                None
-            }
-            Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
-                s.dropped_since_row += 1;
-                let mut sh = lock(&s.shared);
-                sh.dropped_total += 1;
-                if sh.dropped_total == 1 || sh.dropped_total.is_multiple_of(30) {
-                    tracing::warn!("raw recording: the disk is not keeping up; {} frames dropped so far", sh.dropped_total);
+        let bytes = frame_bytes(&frame);
+        let queued = c.queued_bytes.load(Ordering::Acquire);
+        let fits = queued == 0 || queued.saturating_add(bytes) <= self.cfg.queue_bytes;
+        let refused = if fits {
+            // Counted before sending, so the writer's subtraction never goes below zero.
+            c.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
+            match s.tx.try_send(Job { frame, bytes, writer_dropped: s.dropped_since_row }) {
+                Ok(()) => {
+                    s.dropped_since_row = 0;
+                    return None;
                 }
-                Some(job.frame)
+                Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
+                    c.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                    job.frame
+                }
             }
+        } else {
+            frame
+        };
+        s.dropped_since_row += 1;
+        let total = c.dropped.fetch_add(1, Ordering::AcqRel) + 1;
+        if total == 1 || total.is_multiple_of(30) {
+            tracing::warn!("raw recording: the disk is not keeping up; {total} frames dropped so far");
         }
+        Some(refused)
     }
 
     /// Ends the run being recorded (if any). The writer finishes the queued frames and the
@@ -392,18 +435,21 @@ struct Writer {
     max_bytes: u64,
     used: u64,
     shared: Arc<Mutex<Shared>>,
-    full: Arc<AtomicBool>,
+    counters: Arc<Counters>,
     summary: RawSummary,
 }
 
 impl Writer {
     fn run(mut self, rx: mpsc::Receiver<Job>) -> RawSummary {
         while let Ok(job) = rx.recv() {
-            if self.full.load(Ordering::Acquire) {
+            let queued = job.bytes;
+            if self.counters.full.load(Ordering::Acquire) {
                 self.summary.frames_after_cap += 1;
-                continue;
+            } else {
+                self.write(job);
             }
-            self.write(job);
+            // The frame's buffers are freed: room in the queue again.
+            self.counters.queued_bytes.fetch_sub(queued, Ordering::AcqRel);
         }
         self.finish();
         self.summary
@@ -411,7 +457,7 @@ impl Writer {
 
     fn stop_saving(&mut self, why: String) {
         tracing::warn!("raw recording: {why}; no more frames are saved to {}", self.dir.display());
-        self.full.store(true, Ordering::Release);
+        self.counters.full.store(true, Ordering::Release);
     }
 
     fn write(&mut self, job: Job) {
@@ -461,7 +507,7 @@ impl Writer {
             tracing::warn!("raw recording: cannot finish frames.csv ({e})");
         }
         let sh = lock(&self.shared);
-        self.summary.frames_dropped = sh.dropped_total;
+        self.summary.frames_dropped = self.counters.dropped.load(Ordering::Acquire);
         self.summary.stop_reason.clone_from(&sh.stop_reason);
         self.summary.bytes = self.used;
         let mut text = format!("{}\n{}\n", self.header, layout_text(self.max_bytes));
@@ -552,7 +598,7 @@ mod tests {
     #[test]
     fn writes_every_frame_in_order_with_labels_and_chroma() {
         let root = temp_dir("order");
-        let mut rec = RawRecorder::new(RawConfig { dir: root.clone(), max_bytes: 10 << 20, queue_frames: 1000 });
+        let mut rec = RawRecorder::new(RawConfig { queue_frames: 1000, ..RawConfig::new(root.clone(), 10 << 20) });
         let dir = rec.start("camera: Synthetic Cam (8x6)").expect("started");
         assert!(rec.is_recording() && rec.wants_frames());
         rec.stage(0.0, &CalibrationStage::Intro {
@@ -624,7 +670,7 @@ mod tests {
     #[test]
     fn a_full_queue_drops_frames_without_blocking_and_counts_them() {
         let root = temp_dir("drops");
-        let mut rec = RawRecorder::new(RawConfig { dir: root.clone(), max_bytes: 100 << 20, queue_frames: 2 });
+        let mut rec = RawRecorder::new(RawConfig { queue_frames: 2, ..RawConfig::new(root.clone(), 100 << 20) });
         let dir = rec.start("drops").unwrap();
         // Offer frames far faster than three files per frame can be written.
         let started = Instant::now();
@@ -657,11 +703,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// At 1080p a frame with chroma holds 3.1 MB: the queue is bounded by bytes too, so a slow
+    /// disk costs at most `queue_bytes` of memory, and frames beyond it are dropped and
+    /// counted, never waited for.
+    #[test]
+    fn the_queue_is_bounded_by_bytes() {
+        // The defaults hold about a second of 1080p with chroma.
+        let per_frame = 1920 * 1080 + 2 * 960 * 540;
+        assert_eq!(per_frame, 3_110_400);
+        let frames = DEFAULT_QUEUE_BYTES / per_frame;
+        assert!((25..=40).contains(&frames), "{frames}");
+        const _: () = assert!(DEFAULT_QUEUE_BYTES < 128 << 20);
+
+        let root = temp_dir("bytes");
+        // Each test frame holds 48 + 2 * 12 = 72 bytes: a 200-byte queue takes two, and a
+        // frame larger than the whole budget is still taken into an empty queue.
+        let mut rec = RawRecorder::new(RawConfig { queue_frames: 1000, queue_bytes: 200, ..RawConfig::new(root.clone(), 100 << 20) });
+        assert_eq!(frame_bytes(&frame(0, 0.0, true)), 72);
+        rec.start("bytes").unwrap();
+        let started = Instant::now();
+        let mut refused = 0u64;
+        for seq in 0..3000u64 {
+            if rec.record(frame(seq, seq as f64 * 1e-3, true)).is_some() {
+                refused += 1;
+            }
+            let queued = rec.session.as_ref().unwrap().counters.queued_bytes.load(Ordering::Acquire);
+            assert!(queued <= 200, "{queued} bytes queued");
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "never waits for the disk");
+        let s = rec.finish("done", Duration::from_secs(30)).pop().unwrap();
+        assert!(refused > 0 && s.frames_dropped == refused, "{s:?} {refused}");
+        assert_eq!(s.frames_written + s.frames_dropped, 3000);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = temp_dir("bytes-big");
+        let mut rec = RawRecorder::new(RawConfig { queue_bytes: 10, ..RawConfig::new(root.clone(), 100 << 20) });
+        rec.start("big").unwrap();
+        assert!(rec.record(frame(0, 0.0, true)).is_none(), "an empty queue takes any frame");
+        let s = rec.finish("done", Duration::from_secs(10)).pop().unwrap();
+        assert_eq!(s.frames_written, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_size_cap_stops_cleanly() {
         let root = temp_dir("cap");
         // Each frame is 3 PGMs of ~70 bytes plus a ~400-byte row: a 4 KB cap holds a few.
-        let mut rec = RawRecorder::new(RawConfig { dir: root.clone(), max_bytes: 4096, queue_frames: 1000 });
+        let mut rec = RawRecorder::new(RawConfig { queue_frames: 1000, ..RawConfig::new(root.clone(), 4096) });
         let dir = rec.start("cap").unwrap();
         let mut refused = 0;
         for seq in 0..100u64 {
@@ -731,7 +819,7 @@ mod tests {
 
     #[test]
     fn idle_recorder_hands_frames_back() {
-        let mut rec = RawRecorder::new(RawConfig { dir: temp_dir("idle"), max_bytes: 1 << 20, queue_frames: 4 });
+        let mut rec = RawRecorder::new(RawConfig { queue_frames: 4, ..RawConfig::new(temp_dir("idle"), 1 << 20) });
         assert!(!rec.wants_frames());
         assert!(rec.record(frame(1, 0.0, false)).is_some());
         rec.stage(0.0, &CalibrationStage::Computing);

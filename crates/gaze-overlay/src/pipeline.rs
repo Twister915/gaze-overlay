@@ -182,6 +182,7 @@ pub struct Pipeline {
     preview_enabled: bool,
     last_preview: Option<f64>,
     preview_note: Option<String>,
+    capture_info: Option<String>,
 }
 
 impl Pipeline {
@@ -205,6 +206,7 @@ impl Pipeline {
             preview_enabled: false,
             last_preview: None,
             preview_note: None,
+            capture_info: None,
         }
     }
 
@@ -326,6 +328,12 @@ impl Pipeline {
         self.preview_note = note;
     }
 
+    /// Capture size and measured frame rate, first in the preview readout (e.g.
+    /// "1920x1080 30 fps").
+    pub fn set_capture_info(&mut self, info: Option<String>) {
+        self.capture_info = info;
+    }
+
     /// Processes one frame captured at `t` (shell clock). `face` is the OS face box if
     /// detection ran on this frame.
     pub fn process(&mut self, frame: &GrayImage, face: Option<FaceBox>, t: f64) -> FrameEvents {
@@ -441,6 +449,9 @@ impl Pipeline {
         };
         if let Some(n) = &self.preview_note {
             info = format!("{n} · {info}");
+        }
+        if let Some(c) = &self.capture_info {
+            info = format!("{c} · {info}");
         }
         Some(PreviewFrame { image, markers, info })
     }

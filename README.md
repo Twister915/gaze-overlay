@@ -64,6 +64,33 @@ start. It only applies to the same camera, camera resolution and monitor resolut
 any of those change, calibrate again. Also calibrate again after big changes in lighting,
 seating, or glasses.
 
+A calibration made before the camera mode became automatic (at 1280x720) does not match the
+new 1080p frames. The app then shows the usual "Not calibrated yet" banner and logs why.
+Calibrate once more.
+
+### Camera mode
+
+The app picks the camera mode itself:
+
+1. It takes the largest mode up to 1920x1080 that runs at 30 fps. A Logitech C920 gets
+   1080p at 30, not 720p and not its 2304x1536 mode at 2 fps.
+2. If no mode reaches 30 fps, it takes the largest one at 24 fps or more. Failing that, it
+   takes the fastest.
+3. At the same size and rate, an uncompressed format (NV12, then YUY2) beats MJPG. MJPG costs
+   CPU to decode and adds blocky artifacts around the eyes.
+
+The log says which mode was opened. A few seconds later it reports the frame rate the camera
+actually delivers, measured on the camera's own clock, and again whenever that rate changes
+noticeably. The preview readout starts with the size and that rate, for example
+`1920x1080 30 fps`.
+
+Many webcams halve their frame rate in dim light because they need longer exposures. If the
+rate stays below 24 fps for 5 seconds, the log has a warning. More light on your face usually
+brings it back to 30.
+
+Older config files may still contain `[camera] width`, `height` and `fps`. They are ignored,
+with one line in the log, and you can delete them.
+
 ## Showing it on Discord
 
 - In Discord's "Share your screen" dialog, pick the **Screens** tab and choose the **whole
@@ -79,7 +106,7 @@ seating, or glasses.
 |---|---|
 | Ctrl+Alt+C | Calibrate. Press again or Esc to cancel. |
 | Ctrl+Alt+H | Show/hide the heatmap. Hiding it turns the camera off. |
-| Ctrl+Alt+P | Camera preview, with the face box, eye regions, pupils and a quality readout. It sits in the bottom-right corner above the taskbar, a quarter of the screen height tall (`[overlay] preview_height`). |
+| Ctrl+Alt+P | Camera preview, with the face box, eye regions, pupils and a readout of the capture size, measured frame rate and tracking quality. It sits in the bottom-right corner above the taskbar, a quarter of the screen height tall (`[overlay] preview_height`). |
 | Ctrl+Alt+Q | Quit. |
 
 - **Tray menu:** right-click the icon for Calibrate, Show heatmap, Camera preview, Open config
@@ -110,7 +137,7 @@ the file. Invalid values fall back to the default with a warning. The most usefu
   - `min_sigma` / `max_sigma`: blob size limits.
 - **`[camera]`**
   - `device`: `"default"`, an index from `--list-cameras`, or part of the camera's name.
-  - `width`, `height` and `fps`: the preferred mode (default 1280x720 at 30).
+  - The capture mode is not a setting. See "Camera mode" below.
 - **`[tracking]`**
   - `smoothing`: how much the gaze point is smoothed.
   - `min_confidence`: hide low-confidence estimates.
@@ -249,11 +276,15 @@ Each calibration creates a `gaze-raw-<UTC date and time>` folder that contains:
   - this file layout;
   - the totals (frames saved and dropped, bytes, why the recording stopped).
 
-Frames are written on a separate thread, so a slow disk never stalls tracking. If the disk
-falls behind, frames are dropped and counted (in the CSV and in `metadata.txt`). Each run
-is capped at `record_raw_max_mb` (default 2500 MB, about 2.5 GB). Recording stops cleanly at
-the cap and says so in the log. At 1280x720 and 30 fps, a run of about 40 s takes roughly
-1.6 GB.
+Frames are written on a separate thread, so a slow disk never stalls tracking.
+
+- **Size:** at 1920x1080 a frame with its colour planes is 3.1 MB. At 30 fps that is about
+  93 MB/s, or about 2.8 GB for a 30-second run.
+- **A slow disk:** at most about 1 second of frames (96 MB) waits in memory. Beyond that,
+  frames are dropped and counted, in the CSV and in `metadata.txt`. A disk that sustains
+  100 MB/s, such as any SSD, keeps up.
+- **Cap:** each run is capped at `record_raw_max_mb`, default 4000 MB (about 45 s at 1080p).
+  Recording stops cleanly at the cap and says so in the log.
 
 ## How it works
 

@@ -57,7 +57,7 @@ OPTIONS:
                         (CSV + PGM frames) for offline diagnosis
     --record-raw <DIR>  Save EVERY camera frame of each calibration run (gray + colour
                         planes, CSV, metadata) into a new folder in DIR; the run never
-                        stops early. Capped at 2.5 GB per run. For offline replay.
+                        stops early. Capped at 4 GB per run. For offline replay.
     -h, --help          Print this help
     -V, --version       Print the version
 

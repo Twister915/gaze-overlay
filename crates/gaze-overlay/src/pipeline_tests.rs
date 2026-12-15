@@ -36,7 +36,10 @@ pub(crate) struct Sim {
 
 impl Sim {
     pub(crate) fn new(seed: u64) -> Self {
-        let scene = Scene::webcam_480p();
+        Self::with_scene(seed, Scene::webcam_480p())
+    }
+
+    pub(crate) fn with_scene(seed: u64, scene: Scene) -> Self {
         let mut rng = Rng::new(seed);
         let phase = [0; 6].map(|_| rng.range(0.0, std::f32::consts::TAU));
         Self { scene, base: FaceParams::default(), opts: scene.render_options(3.0), rng, t: 100.0, phase, blink_left: 0, blink_prob: 0.0, away: false, away_frames: 0 }
@@ -279,6 +282,27 @@ fn calibration_end_to_end_on_synthetic_video() {
     other_monitor.set_monitor(MONITOR);
     sim.feed(&mut other_monitor, [0.5, 0.5]);
     assert!(other_monitor.is_calibrated());
+    // A different capture size (e.g. a 720p calibration after the switch to automatic 1080p)
+    // is the same plain "needs calibration" state: the file loads, is not used, no error.
+    let mut other_size = new_pipeline();
+    other_size.load_saved(&fitted.file).expect("file itself is fine");
+    let mut last = None;
+    for _ in 0..40 {
+        let (img, face, t) = sim.next([0.5, 0.5]);
+        // The same picture on a larger canvas: 720x540 instead of 640x480.
+        let (w, h) = (720usize, 540usize);
+        let mut data = vec![img.data[0]; w * h];
+        for y in 0..img.height as usize {
+            let src = &img.data[y * img.width as usize..(y + 1) * img.width as usize];
+            data[y * w..y * w + src.len()].copy_from_slice(src);
+        }
+        let big = GrayImage { width: w as u32, height: h as u32, data };
+        let ev = other_size.process(&big, face, t);
+        assert!(ev.estimate.is_none(), "a calibration for another frame size must not produce gaze");
+        last = Some(ev.status);
+    }
+    assert!(!other_size.is_calibrated());
+    assert_eq!(last, Some(BackendStatus::NeedsCalibration));
 
     // 4. Cancel half-way keeps the previous calibration.
     let mut dots = 0;
@@ -396,4 +420,36 @@ fn first_dot_waits_for_the_head_reference() {
     assert_eq!(collected(&phases), 13);
     let err = raw.finish_calibration().expect_err("no eyes, no fit");
     assert!(err.starts_with("Couldn't find your eyes"), "{err}");
+}
+
+/// The automatic camera mode gives 1080p frames: the pipeline tracks them (head reference,
+/// eyes, preview at a third of the size) and the per-frame time is printed for
+/// `cargo test --release ... -- --nocapture` (no timing assertion; debug builds are slow).
+#[test]
+fn pipeline_tracks_1080p_frames() {
+    // The 720p scene's camera at 1.5x the resolution (same field of view).
+    let scene = Scene { image_size: [1920, 1080], focal_px: 914.0 * 1.5, ..Scene::webcam_720p() };
+    let mut sim = Sim::with_scene(21, scene);
+    let mut p = new_pipeline();
+    p.set_preview_enabled(true);
+    p.set_capture_info(Some("1920x1080 30 fps".into()));
+    let mut busy = std::time::Duration::ZERO;
+    let mut previews = Vec::new();
+    let mut statuses = Vec::new();
+    let n = 45;
+    for _ in 0..n {
+        let (img, face, t) = sim.next([0.5, 0.5]);
+        let face = if p.needs_face(t) { face } else { None };
+        let start = std::time::Instant::now();
+        let ev = p.process(&img, face, t);
+        busy += start.elapsed();
+        statuses.push(ev.status);
+        previews.extend(ev.preview);
+    }
+    // Not calibrated: tracking shows as "needs calibration" once the eyes are found.
+    assert_eq!(statuses.last(), Some(&BackendStatus::NeedsCalibration), "{statuses:?}");
+    let pv = previews.last().expect("previews while enabled");
+    assert_eq!((pv.image.width, pv.image.height), (640, 360), "downscaled by 3 for the preview");
+    assert!(pv.info.starts_with("1920x1080 30 fps · "), "{}", pv.info);
+    println!("1080p pipeline: {:.2} ms per frame over {n} frames ({} previews)", busy.as_secs_f64() * 1e3 / n as f64, previews.len());
 }
