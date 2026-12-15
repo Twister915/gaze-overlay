@@ -5,12 +5,21 @@
 //!   any phase ──cancel──► Done (cancelled)
 //! ```
 //!
+//! With a reference wait ([`CalibrationFlow::with_reference_wait`]) the first dot does not
+//! collect until the backend has its head reference:
+//!
+//! ```text
+//! Travel(0) ──StartReference──► WaitReference ──reference_ready()──► Travel(0) ──► Collect(0) …
+//!                                    │ timeout: Result (no eyes) + CancelBackend
+//!                                    │ timeout, persistent run: Collect(0) anyway
+//! ```
+//!
 //! The app calls [`CalibrationFlow::update`] every loop iteration and forwards the returned
 //! [`CalibrationAction`]s to the backend. Phases advance by at most one step per `update`
 //! call; if the app stalled (e.g. a tray menu was open), the next phase starts at the current
 //! time instead of being skipped, so every target always gets its full collect window.
 
-use crate::backend::{CalibrationGrade, CalibrationSummary};
+use crate::backend::{CalibrationGrade, CalibrationStage, CalibrationSummary};
 
 /// Minimum time a result card with a problem or advice stays up (it has more to read).
 pub const RESULT_READ_SECONDS: f64 = 7.0;
@@ -28,11 +37,13 @@ pub struct CalibrationTimings {
     pub result: f64,
     /// Give up waiting for the backend's result.
     pub compute_timeout: f64,
+    /// Give up waiting for the head reference at the first dot.
+    pub reference_timeout: f64,
 }
 
 impl Default for CalibrationTimings {
     fn default() -> Self {
-        Self { intro: 4.0, travel: 0.8, collect: 1.0, result: 3.0, compute_timeout: 20.0 }
+        Self { intro: 4.0, travel: 0.8, collect: 1.0, result: 3.0, compute_timeout: 20.0, reference_timeout: 10.0 }
     }
 }
 
@@ -45,6 +56,7 @@ impl CalibrationTimings {
             collect: f64::from(c.collect_seconds),
             result: f64::from(c.result_seconds),
             compute_timeout: f64::from(c.compute_timeout_seconds),
+            reference_timeout: f64::from(c.reference_timeout_seconds),
         }
     }
 }
@@ -145,6 +157,12 @@ pub enum CalibrationAction {
     },
     /// Call `finish_calibration()`.
     Finish,
+    /// Call `begin_reference()`; if it returns `false`, call
+    /// [`CalibrationFlow::reference_ready`] at once (the backend has nothing to wait for).
+    StartReference,
+    /// The flow gave up (no head reference in time): call `cancel_calibration()`. The result
+    /// card is showing the reason.
+    CancelBackend,
     /// The flow is over (result card gone, or cancelled); unregister the Esc hotkey.
     Closed,
 }
@@ -156,6 +174,8 @@ pub enum Phase {
     Intro,
     /// Moving to target `n`.
     Travel(usize),
+    /// The first target waits for the backend's head reference.
+    WaitReference,
     /// Collecting samples for target `n`.
     Collect(usize),
     /// Waiting for the backend's result.
@@ -188,6 +208,8 @@ pub enum CalibrationView<'a> {
         progress: f32,
         /// Travel progress 0..1 (1 while collecting).
         travel: f32,
+        /// True while the dot waits for the head reference (nothing is collected).
+        waiting: bool,
     },
     /// Waiting for the backend.
     Computing {
@@ -205,6 +227,19 @@ pub enum CalibrationView<'a> {
     Done,
 }
 
+/// How the first dot waits for the backend's head reference.
+#[derive(Debug, Clone, PartialEq)]
+struct ReferenceWait {
+    /// Shown when the reference does not arrive in time.
+    timeout_message: String,
+    /// Never give up: collect anyway after the timeout (raw recording runs).
+    persistent: bool,
+    /// The backend reported the reference (or has none to wait for).
+    ready: bool,
+    /// The wait timed out in a persistent run.
+    gave_up: bool,
+}
+
 /// The calibration state machine.
 #[derive(Debug, Clone)]
 pub struct CalibrationFlow {
@@ -214,13 +249,47 @@ pub struct CalibrationFlow {
     phase_start: f64,
     result: Option<Result<CalibrationSummary, String>>,
     cancelled: bool,
+    wait: Option<ReferenceWait>,
 }
 
 impl CalibrationFlow {
     /// Starts a new run at time `now` (the app must have called `begin_calibration()`).
     pub fn new(targets: Vec<[f32; 2]>, timings: CalibrationTimings, now: f64) -> Self {
         assert!(!targets.is_empty(), "calibration needs at least one target");
-        Self { targets, timings, phase: Phase::Intro, phase_start: now, result: None, cancelled: false }
+        Self { targets, timings, phase: Phase::Intro, phase_start: now, result: None, cancelled: false, wait: None }
+    }
+
+    /// Makes the first dot wait for the head reference (see the module docs): when it has
+    /// settled the flow emits [`CalibrationAction::StartReference`] and holds the dot until
+    /// [`Self::reference_ready`]. After `timings.reference_timeout` it shows `timeout_message`
+    /// and emits [`CalibrationAction::CancelBackend`], or, if `persistent`, collects anyway.
+    pub fn with_reference_wait(mut self, timeout_message: String, persistent: bool) -> Self {
+        self.wait = Some(ReferenceWait { timeout_message, persistent, ready: false, gave_up: false });
+        self
+    }
+
+    /// The backend has the head reference. Ends a reference wait (the dot settles once more,
+    /// then collects); before the wait it means nothing (the reference requested at the wait
+    /// is the one that counts) and is ignored. Returns true if it ended a wait.
+    pub fn reference_ready(&mut self, now: f64) -> bool {
+        if self.phase != Phase::WaitReference {
+            return false;
+        }
+        if let Some(w) = &mut self.wait {
+            w.ready = true;
+        }
+        self.enter(Phase::Travel(0), now, now);
+        true
+    }
+
+    /// True while the first dot waits for the head reference.
+    pub fn is_waiting_for_reference(&self) -> bool {
+        self.phase == Phase::WaitReference
+    }
+
+    /// True if a persistent run stopped waiting for a reference that never came.
+    pub fn gave_up_waiting(&self) -> bool {
+        self.wait.as_ref().is_some_and(|w| w.gave_up)
     }
 
     /// Current phase.
@@ -252,6 +321,7 @@ impl CalibrationFlow {
         match phase {
             Phase::Intro => self.timings.intro,
             Phase::Travel(_) => self.timings.travel,
+            Phase::WaitReference => self.timings.reference_timeout,
             Phase::Collect(_) => self.timings.collect,
             Phase::Computing => self.timings.compute_timeout,
             Phase::Result => match &self.result {
@@ -280,9 +350,27 @@ impl CalibrationFlow {
             Phase::Intro => {
                 self.enter(Phase::Travel(0), end, now);
             }
+            Phase::Travel(0) if self.wait.as_ref().is_some_and(|w| !w.ready && !w.gave_up) => {
+                actions.push(CalibrationAction::StartReference);
+                self.enter(Phase::WaitReference, end, now);
+            }
             Phase::Travel(i) => {
                 actions.push(CalibrationAction::BeginTarget { index: i, pos: self.targets[i] });
                 self.enter(Phase::Collect(i), end, now);
+            }
+            Phase::WaitReference => {
+                let Some(w) = &mut self.wait else { return actions };
+                if w.persistent {
+                    tracing::warn!("calibration: no head reference after {:.0} s; showing every dot anyway", self.timings.reference_timeout);
+                    w.gave_up = true;
+                    actions.push(CalibrationAction::BeginTarget { index: 0, pos: self.targets[0] });
+                    self.enter(Phase::Collect(0), end, now);
+                } else {
+                    tracing::warn!("calibration: no head reference after {:.0} s; giving up", self.timings.reference_timeout);
+                    self.result = Some(Err(w.timeout_message.clone()));
+                    actions.push(CalibrationAction::CancelBackend);
+                    self.enter(Phase::Result, now, now);
+                }
             }
             Phase::Collect(i) => {
                 actions.push(CalibrationAction::EndTarget { index: i });
@@ -323,7 +411,7 @@ impl CalibrationFlow {
     pub fn fail(&mut self, reason: String, now: f64) -> Vec<CalibrationAction> {
         let mut actions = Vec::new();
         match self.phase {
-            Phase::Intro | Phase::Travel(_) => {}
+            Phase::Intro | Phase::Travel(_) | Phase::WaitReference => {}
             Phase::Collect(i) => actions.push(CalibrationAction::EndTarget { index: i }),
             Phase::Computing | Phase::Result | Phase::Done => return actions,
         }
@@ -346,6 +434,25 @@ impl CalibrationFlow {
         self.cancelled = true;
         self.enter(Phase::Done, now, now);
         actions
+    }
+
+    /// The screen state for [`crate::backend::GazeBackend::calibration_stage`].
+    pub fn stage(&self) -> CalibrationStage {
+        match self.phase {
+            Phase::Intro => CalibrationStage::Intro {
+                targets: self.targets.clone(),
+                intro_seconds: self.timings.intro,
+                travel_seconds: self.timings.travel,
+                collect_seconds: self.timings.collect,
+                reference_timeout_seconds: self.timings.reference_timeout,
+            },
+            Phase::Travel(i) => CalibrationStage::Travel { index: i, pos: self.targets[i] },
+            Phase::WaitReference => CalibrationStage::WaitReference { index: 0, pos: self.targets[0] },
+            Phase::Collect(i) => CalibrationStage::Collect { index: i, pos: self.targets[i] },
+            Phase::Computing => CalibrationStage::Computing,
+            Phase::Result => CalibrationStage::Result,
+            Phase::Done => CalibrationStage::Closed,
+        }
     }
 
     /// When the next phase transition is due (for the app's wait timeout), if timed.
@@ -373,8 +480,18 @@ impl CalibrationFlow {
                     collecting: false,
                     progress: 0.0,
                     travel: t,
+                    waiting: false,
                 }
             }
+            Phase::WaitReference => CalibrationView::Target {
+                index: 0,
+                total: self.targets.len(),
+                pos: self.targets[0],
+                collecting: false,
+                progress: 0.0,
+                travel: 1.0,
+                waiting: true,
+            },
             Phase::Collect(i) => CalibrationView::Target {
                 index: i,
                 total: self.targets.len(),
@@ -382,6 +499,7 @@ impl CalibrationFlow {
                 collecting: true,
                 progress: frac(self.timings.collect),
                 travel: 1.0,
+                waiting: false,
             },
             Phase::Computing => CalibrationView::Computing { elapsed: elapsed as f32 },
             Phase::Result => match &self.result {
@@ -405,7 +523,120 @@ mod tests {
 
     fn timings() -> CalibrationTimings {
         // Exactly representable durations so phase boundaries are exact in f64.
-        CalibrationTimings { intro: 2.0, travel: 0.75, collect: 1.0, result: 3.0, compute_timeout: 5.0 }
+        CalibrationTimings { intro: 2.0, travel: 0.75, collect: 1.0, result: 3.0, compute_timeout: 5.0, reference_timeout: 4.0 }
+    }
+
+    fn waiting_flow(persistent: bool) -> CalibrationFlow {
+        CalibrationFlow::new(vec![[0.5, 0.5], [0.2, 0.2]], timings(), 0.0).with_reference_wait("no eyes".into(), persistent)
+    }
+
+    /// Intro (2 s) and the first travel (0.75 s): the dot settles and the wait starts at 2.75.
+    fn to_wait(f: &mut CalibrationFlow) {
+        assert!(f.update(2.0).is_empty());
+        assert_eq!(f.phase(), Phase::Travel(0));
+        assert_eq!(f.update(2.75), vec![CalibrationAction::StartReference]);
+        assert!(f.is_waiting_for_reference());
+    }
+
+    #[test]
+    fn reference_arriving_quickly_settles_then_collects() {
+        let mut f = waiting_flow(false);
+        // A stale "ready" before the wait means nothing.
+        assert!(!f.reference_ready(1.0));
+        to_wait(&mut f);
+        match f.view(3.0) {
+            CalibrationView::Target { index: 0, waiting: true, collecting: false, progress, pos, .. } => {
+                assert_eq!((progress, pos), (0.0, [0.5, 0.5]));
+            }
+            v => panic!("{v:?}"),
+        }
+        assert_eq!(f.stage(), CalibrationStage::WaitReference { index: 0, pos: [0.5, 0.5] });
+        assert_eq!(f.next_deadline(), Some(2.75 + 4.0));
+        assert!(f.update(2.9).is_empty());
+        assert!(f.reference_ready(3.0));
+        // Settle once more (the dot stays put), then the normal collect window.
+        assert_eq!(f.phase(), Phase::Travel(0));
+        assert!(matches!(f.view(3.2), CalibrationView::Target { waiting: false, pos: [0.5, 0.5], .. }));
+        assert!(f.update(3.5).is_empty());
+        assert_eq!(f.update(3.75), vec![CalibrationAction::BeginTarget { index: 0, pos: [0.5, 0.5] }]);
+        assert_eq!(f.update(4.75), vec![CalibrationAction::EndTarget { index: 0 }]);
+        // Later dots never wait again.
+        assert_eq!(f.update(5.5), vec![CalibrationAction::BeginTarget { index: 1, pos: [0.2, 0.2] }]);
+        assert!(!f.reference_ready(5.6), "ignored outside the wait");
+        assert_eq!(f.update(6.5), vec![CalibrationAction::EndTarget { index: 1 }, CalibrationAction::Finish]);
+        assert!(!f.gave_up_waiting());
+    }
+
+    #[test]
+    fn reference_arriving_late_still_collects_every_dot() {
+        let mut f = waiting_flow(false);
+        to_wait(&mut f);
+        // The app keeps updating while waiting: nothing happens until the timeout.
+        let mut t = 2.75;
+        while t < 2.75 + 3.9 {
+            assert!(f.update(t).is_empty(), "at {t}");
+            t += 0.05;
+        }
+        assert!(f.reference_ready(2.75 + 3.95));
+        let t0 = 2.75 + 3.95;
+        assert_eq!(f.update(t0 + 0.75), vec![CalibrationAction::BeginTarget { index: 0, pos: [0.5, 0.5] }]);
+        assert_eq!(f.phase(), Phase::Collect(0));
+    }
+
+    #[test]
+    fn reference_never_arriving_gives_up_with_the_message() {
+        let mut f = waiting_flow(false);
+        to_wait(&mut f);
+        assert!(f.update(6.7).is_empty());
+        assert_eq!(f.update(6.75), vec![CalibrationAction::CancelBackend]);
+        assert_eq!(f.phase(), Phase::Result);
+        assert_eq!(f.result(), Some(&Err("no eyes".to_string())));
+        assert!(!f.reference_ready(6.8), "too late");
+        assert_eq!(f.update(6.75 + RESULT_READ_SECONDS), vec![CalibrationAction::Closed]);
+        assert!(f.is_finished() && !f.was_cancelled());
+    }
+
+    #[test]
+    fn persistent_runs_show_every_dot_without_a_reference() {
+        let mut f = waiting_flow(true);
+        to_wait(&mut f);
+        assert_eq!(f.update(6.75), vec![CalibrationAction::BeginTarget { index: 0, pos: [0.5, 0.5] }]);
+        assert!(f.gave_up_waiting());
+        assert_eq!(f.update(7.75), vec![CalibrationAction::EndTarget { index: 0 }]);
+        assert_eq!(f.update(8.5), vec![CalibrationAction::BeginTarget { index: 1, pos: [0.2, 0.2] }]);
+        assert_eq!(f.update(9.5), vec![CalibrationAction::EndTarget { index: 1 }, CalibrationAction::Finish]);
+        assert_eq!(f.phase(), Phase::Computing);
+    }
+
+    #[test]
+    fn cancel_while_waiting_for_the_reference() {
+        let mut f = waiting_flow(false);
+        to_wait(&mut f);
+        // No target is open, so there is nothing to end.
+        assert_eq!(f.cancel(4.0), vec![CalibrationAction::Closed]);
+        assert!(f.is_finished() && f.was_cancelled());
+        assert!(!f.reference_ready(4.1));
+        assert!(f.update(100.0).is_empty());
+        // A backend failure while waiting goes straight to the card, nothing to end either.
+        let mut f = waiting_flow(false);
+        to_wait(&mut f);
+        assert!(f.fail("camera lost".into(), 4.0).is_empty());
+        assert_eq!(f.phase(), Phase::Result);
+    }
+
+    #[test]
+    fn stages_follow_the_phases() {
+        let mut f = waiting_flow(false);
+        match f.stage() {
+            CalibrationStage::Intro { targets, travel_seconds, reference_timeout_seconds, .. } => {
+                assert_eq!((targets.len(), travel_seconds, reference_timeout_seconds), (2, 0.75, 4.0));
+            }
+            s => panic!("{s:?}"),
+        }
+        f.update(2.0);
+        assert_eq!(f.stage(), CalibrationStage::Travel { index: 0, pos: [0.5, 0.5] });
+        f.cancel(2.1);
+        assert_eq!(f.stage(), CalibrationStage::Closed);
     }
 
     fn summary() -> CalibrationSummary {

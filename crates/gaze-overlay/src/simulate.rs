@@ -30,6 +30,8 @@ pub const PREVIEW_INTERVAL: f64 = 0.1;
 pub const PREVIEW_SIZE: (u32, u32) = (160, 120);
 /// Systematic offset before calibration (normalized).
 pub const UNCALIBRATED_BIAS: [f32; 2] = [0.035, -0.025];
+/// Seconds of "face in view" (cursor on the monitor) the fake head reference takes.
+pub const REFERENCE_SECONDS: f64 = 0.4;
 
 /// Source of cursor positions (physical pixels).
 pub type CursorFn = Box<dyn FnMut() -> Option<[i32; 2]> + Send>;
@@ -61,6 +63,10 @@ pub struct SimCore {
     preview_enabled: bool,
     last_preview: f64,
     last_cursor: Option<[i32; 2]>,
+    /// Face-in-view time accumulated towards the requested head reference.
+    reference_progress: Option<f64>,
+    reference_ready: bool,
+    last_tick: Option<f64>,
 }
 
 impl SimCore {
@@ -80,7 +86,24 @@ impl SimCore {
             preview_enabled: false,
             last_preview: f64::NEG_INFINITY,
             last_cursor: None,
+            reference_progress: None,
+            reference_ready: false,
+            last_tick: None,
         }
+    }
+
+    /// `begin_reference`: the fake reference is ready after [`REFERENCE_SECONDS`] with the
+    /// cursor on the monitor (the simulated "face in view"); never while it is off.
+    pub fn begin_reference(&mut self) {
+        if self.calibrating {
+            self.reference_progress = Some(0.0);
+            self.reference_ready = false;
+        }
+    }
+
+    /// True once the requested reference is "captured".
+    pub fn reference_ready(&self) -> bool {
+        self.reference_ready
     }
 
     /// Current status.
@@ -112,6 +135,8 @@ impl SimCore {
         self.open_target = None;
         self.targets_done = 0;
         self.finish_at = None;
+        self.reference_progress = None;
+        self.reference_ready = false;
     }
 
     /// `begin_target`.
@@ -142,6 +167,8 @@ impl SimCore {
         self.calibrating = false;
         self.open_target = None;
         self.finish_at = None;
+        self.reference_progress = None;
+        self.reference_ready = false;
     }
 
     fn make_result(&mut self) -> Result<CalibrationSummary, String> {
@@ -174,6 +201,18 @@ impl SimCore {
         let on_monitor = cursor.filter(|c| self.monitor.contains(c[0], c[1]));
         if on_monitor.is_some() {
             self.last_cursor = on_monitor;
+        }
+        let dt = self.last_tick.map_or(0.0, |l| (now - l).clamp(0.0, 0.5));
+        self.last_tick = Some(now);
+        if let Some(p) = &mut self.reference_progress
+            && self.calibrating
+            && on_monitor.is_some()
+        {
+            *p += dt;
+            if *p >= REFERENCE_SECONDS {
+                self.reference_progress = None;
+                self.reference_ready = true;
+            }
         }
         self.status = if now - self.start < STARTUP_SECONDS {
             BackendStatus::Starting
@@ -375,6 +414,7 @@ impl GazeBackend for SimulatedBackend {
             status,
             preview: s.out.preview.take(),
             calibration_result: s.out.result.take(),
+            reference_ready: s.core.reference_ready(),
         }
     }
 
@@ -382,6 +422,11 @@ impl GazeBackend for SimulatedBackend {
         let mut s = self.lock();
         s.core.begin_calibration();
         s.out.result = None;
+    }
+
+    fn begin_reference(&mut self) -> bool {
+        self.lock().core.begin_reference();
+        true
     }
 
     fn begin_target(&mut self, index: usize, _pos: [f32; 2]) {
@@ -514,6 +559,36 @@ mod tests {
         let r = c.tick(6.0, Some([1, 1])).result.unwrap();
         assert!(r.is_err());
         assert!(!c.is_calibrated());
+    }
+
+    #[test]
+    fn reference_needs_the_face_in_view() {
+        let mut c = SimCore::new(cfg(), mon(), 0.0, 3);
+        c.tick(1.0, Some([960, 540]));
+        c.begin_reference(); // not calibrating: ignored
+        c.tick(2.0, Some([960, 540]));
+        assert!(!c.reference_ready());
+        c.begin_calibration();
+        c.begin_reference();
+        // Cursor off the monitor ("no face"): never ready.
+        for i in 0..100 {
+            c.tick(2.0 + 0.05 * f64::from(i), Some([-5, 540]));
+        }
+        assert!(!c.reference_ready());
+        // Back on: ready after REFERENCE_SECONDS.
+        let t0 = 7.0;
+        c.tick(t0, Some([960, 540]));
+        c.tick(t0 + 0.2, Some([960, 540]));
+        assert!(!c.reference_ready());
+        c.tick(t0 + REFERENCE_SECONDS + 0.01, Some([960, 540]));
+        assert!(c.reference_ready());
+        // A new run starts over.
+        c.begin_calibration();
+        assert!(!c.reference_ready());
+        c.begin_reference();
+        c.cancel_calibration();
+        c.tick(20.0, Some([960, 540]));
+        assert!(!c.reference_ready());
     }
 
     #[test]

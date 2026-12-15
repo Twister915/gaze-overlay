@@ -71,6 +71,8 @@ pub struct OverlayConfig {
     /// Clicks pass through the overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`). Only a diagnostic
     /// switch for the first live run: with `false` the overlay swallows mouse clicks.
     pub click_through: bool,
+    /// Camera preview height as a fraction of the monitor height.
+    pub preview_height: f32,
 }
 
 /// `[heatmap]`
@@ -90,6 +92,9 @@ pub struct HeatmapConfig {
     pub softness: f32,
     /// Accumulation buffer is 1/N of the screen per axis.
     pub resolution_divisor: u32,
+    /// A steady, confident gaze held this long reaches the warm upper part of the colormap
+    /// (3/4 of the way up); longer fixations get hotter without ever clipping.
+    pub fixation_seconds: f32,
 }
 
 /// `[calibration]`
@@ -111,6 +116,8 @@ pub struct CalibrationConfig {
     pub compute_timeout_seconds: f32,
     /// Opacity of the dark backdrop during calibration, 0..=1.
     pub backdrop_alpha: f32,
+    /// The first dot waits this long for the eyes to be found before the run gives up (s).
+    pub reference_timeout_seconds: f32,
 }
 
 /// `[hotkeys]`
@@ -197,6 +204,12 @@ pub struct DebugConfig {
     pub record_max_mb: u32,
     /// Seconds to keep recording after a calibration ends.
     pub record_seconds_after: f32,
+    /// Raw recording: save every camera frame (luma and chroma planes) of each calibration run
+    /// into this folder. `None` = off. `--record-raw <DIR>` sets it from the command line. Takes
+    /// precedence over `record_dir`.
+    pub record_raw_dir: Option<PathBuf>,
+    /// Stop a raw recording once it holds this many megabytes.
+    pub record_raw_max_mb: u32,
 }
 
 /// `[simulate]` — the `--simulate` backend.
@@ -248,6 +261,7 @@ impl Default for Config {
                 max_fps: 60,
                 hide_when_idle: true,
                 click_through: true,
+                preview_height: 0.25,
             },
             heatmap: HeatmapConfig {
                 decay_seconds: 2.5,
@@ -257,6 +271,7 @@ impl Default for Config {
                 threshold: 0.06,
                 softness: 0.12,
                 resolution_divisor: 8,
+                fixation_seconds: 1.0,
             },
             calibration: CalibrationConfig {
                 points: 13,
@@ -267,6 +282,7 @@ impl Default for Config {
                 result_seconds: 3.0,
                 compute_timeout_seconds: 20.0,
                 backdrop_alpha: 0.6,
+                reference_timeout_seconds: 10.0,
             },
             hotkeys: HotkeysConfig {
                 calibrate: parse_hotkey("Ctrl+Alt+C").expect("valid default"),
@@ -309,7 +325,14 @@ impl Default for Config {
                 rate_hz: 30.0,
                 calibration_error: 0.03,
             },
-            debug: DebugConfig { record_dir: None, record_frame_every: 10, record_max_mb: 500, record_seconds_after: 30.0 },
+            debug: DebugConfig {
+                record_dir: None,
+                record_frame_every: 10,
+                record_max_mb: 500,
+                record_seconds_after: 30.0,
+                record_raw_dir: None,
+                record_raw_max_mb: 2500,
+            },
         }
     }
 }
@@ -426,6 +449,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
         max_fps: s.u32("max_fps", d.overlay.max_fps, 10, 240),
         hide_when_idle: s.bool("hide_when_idle", d.overlay.hide_when_idle),
         click_through: s.bool("click_through", d.overlay.click_through),
+        preview_height: s.f32("preview_height", d.overlay.preview_height, 0.1, 0.6),
     };
     s.finish();
 
@@ -438,6 +462,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
         threshold: s.f32("threshold", d.heatmap.threshold, 0.001, 0.9),
         softness: s.f32("softness", d.heatmap.softness, 0.001, 2.0),
         resolution_divisor: s.u32("resolution_divisor", d.heatmap.resolution_divisor, 2, 16),
+        fixation_seconds: s.f32("fixation_seconds", d.heatmap.fixation_seconds, 0.1, 30.0),
     };
     if heatmap.max_sigma < heatmap.min_sigma {
         s.warn(format!(
@@ -462,6 +487,7 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
         result_seconds: s.f32("result_seconds", d.calibration.result_seconds, 0.5, 30.0),
         compute_timeout_seconds: s.f32("compute_timeout_seconds", d.calibration.compute_timeout_seconds, 1.0, 300.0),
         backdrop_alpha: s.f32("backdrop_alpha", d.calibration.backdrop_alpha, 0.0, 1.0),
+        reference_timeout_seconds: s.f32("reference_timeout_seconds", d.calibration.reference_timeout_seconds, 1.0, 120.0),
     };
     s.finish();
 
@@ -547,15 +573,18 @@ fn config_from_table(root: &Table, warnings: &mut Vec<String>) -> Config {
     s.finish();
 
     let mut s = Section::new(root, "debug", warnings);
+    let folder = |v: &Value| match v {
+        Value::String(p) if p.trim().is_empty() => Ok(None),
+        Value::String(p) => Ok(Some(PathBuf::from(p.trim()))),
+        other => Err(format!("expected a folder path string (\"\" = off), found {}", other.type_str())),
+    };
     let debug = DebugConfig {
-        record_dir: s.parse("record_dir", d.debug.record_dir.clone(), |v| match v {
-            Value::String(p) if p.trim().is_empty() => Ok(None),
-            Value::String(p) => Ok(Some(PathBuf::from(p.trim()))),
-            other => Err(format!("expected a folder path string (\"\" = off), found {}", other.type_str())),
-        }),
+        record_dir: s.parse("record_dir", d.debug.record_dir.clone(), folder),
         record_frame_every: s.u32("record_frame_every", d.debug.record_frame_every, 1, 10_000),
         record_max_mb: s.u32("record_max_mb", d.debug.record_max_mb, 10, 1_000_000),
         record_seconds_after: s.f32("record_seconds_after", d.debug.record_seconds_after, 0.0, 3600.0),
+        record_raw_dir: s.parse("record_raw_dir", d.debug.record_raw_dir.clone(), folder),
+        record_raw_max_mb: s.u32("record_raw_max_mb", d.debug.record_raw_max_mb, 10, 1_000_000),
     };
     s.finish();
 
@@ -733,6 +762,9 @@ hide_when_idle = {hide}
 # check whether click-through is what hides the overlay on your system; while false the
 # overlay swallows every click on its monitor.
 click_through = {click_through}
+# Camera preview (Ctrl+Alt+P by default) height as a fraction of the monitor height
+# (0.1 - 0.6). It sits in the bottom-right corner, above the taskbar.
+preview_height = {preview_height}
 
 [heatmap]
 # Seconds for the heat to fade to ~37% (exponential time constant).
@@ -742,7 +774,8 @@ decay_seconds = {decay}
 min_sigma = {min_sigma}
 # Largest blob size, fraction of screen height.
 max_sigma = {max_sigma}
-# Peak heat for a steady, confident gaze (1.0 reaches the hot end of the colormap).
+# Heat added by a steady, confident gaze (its long-run peak). Colours are scaled to it, so
+# this mostly decides how soon heat crosses `threshold` and becomes visible.
 intensity = {intensity}
 # Heat below this is fully transparent...
 threshold = {threshold}
@@ -750,6 +783,10 @@ threshold = {threshold}
 softness = {softness}
 # The heat buffer is 1/N of the screen resolution per axis (2 - 16).
 resolution_divisor = {divisor}
+# Seconds of steady looking that reach the warm upper part of the colormap (3/4 of the way
+# up). Shorter glances stay in the cool colours; longer stares get hotter but never turn into
+# a flat white blob. Lower = hotter heatmap.
+fixation_seconds = {fixation}
 
 [calibration]
 # Number of targets: 5, 9 or 13.
@@ -768,6 +805,9 @@ result_seconds = {result}
 compute_timeout_seconds = {timeout}
 # Darkness of the backdrop during calibration, 0.0 - 1.0.
 backdrop_alpha = {backdrop}
+# The first (centre) dot waits up to this many seconds for your eyes to be found before the
+# run gives up (1 - 120).
+reference_timeout_seconds = {ref_timeout}
 
 [hotkeys]
 # Global hotkeys: modifiers (Ctrl, Alt, Shift, Win) plus one key, e.g. "Ctrl+Shift+F9".
@@ -860,6 +900,14 @@ record_frame_every = {rec_every}
 # Stop writing once the folder holds this many megabytes (images stop first).
 record_max_mb = {rec_mb}
 record_seconds_after = {rec_after}
+# Raw recording for offline work on the tracker: during each calibration run EVERY camera frame
+# is saved (gray image plus its two colour planes, as PGM) with a CSV row saying which dot was
+# showing. About 1.4 MB per 720p frame: some 1.2 GB for a 13-dot run at 30 fps. Runs never stop early
+# in this mode. Takes precedence over record_dir. `gaze-overlay --record-raw <DIR>` does the
+# same for one run. "" = off.
+record_raw_dir = "{raw_dir}"
+# Stop a raw recording once it holds this many megabytes.
+record_raw_max_mb = {raw_mb}
 "#,
         opacity = fmt_f32(o.opacity),
         colormaps = colormaps.join(", "),
@@ -869,6 +917,11 @@ record_seconds_after = {rec_after}
         max_fps = o.max_fps,
         hide = o.hide_when_idle,
         click_through = o.click_through,
+        preview_height = fmt_f32(o.preview_height),
+        fixation = fmt_f32(h.fixation_seconds),
+        ref_timeout = fmt_f32(c.reference_timeout_seconds),
+        raw_dir = dbg.record_raw_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default().replace('\\', "\\\\"),
+        raw_mb = dbg.record_raw_max_mb,
         decay = fmt_f32(h.decay_seconds),
         min_sigma = fmt_f32(h.min_sigma),
         max_sigma = fmt_f32(h.max_sigma),
@@ -941,14 +994,14 @@ mod tests {
         // the root and each section have exactly the expected number of keys.
         let table: Table = default_config_text().parse().unwrap();
         let expected = [
-            ("overlay", 8),
-            ("heatmap", 7),
-            ("calibration", 8),
+            ("overlay", 9),
+            ("heatmap", 8),
+            ("calibration", 9),
             ("hotkeys", 4),
             ("camera", 4),
             ("tracking", 19),
             ("simulate", 4),
-            ("debug", 4),
+            ("debug", 6),
         ];
         assert_eq!(table.len(), expected.len());
         for (section, n) in expected {
@@ -1021,6 +1074,36 @@ mod tests {
         // Empty record_dir means off.
         let (cfg, w) = parse_config("[debug]\nrecord_dir = \"\"").unwrap();
         assert!(w.is_empty() && cfg.debug.record_dir.is_none());
+    }
+
+    #[test]
+    fn keys_added_after_the_first_live_run() {
+        let d = Config::default();
+        assert_eq!(
+            (d.calibration.reference_timeout_seconds, d.heatmap.fixation_seconds, d.overlay.preview_height),
+            (10.0, 1.0, 0.25)
+        );
+        assert_eq!((d.debug.record_raw_dir.as_deref(), d.debug.record_raw_max_mb), (None, 2500));
+        let (cfg, w) = parse_config(
+            "[overlay]\npreview_height = 0.4\n[heatmap]\nfixation_seconds = 2\n[calibration]\nreference_timeout_seconds = 30\n[debug]\nrecord_raw_dir = 'D:\\raw'\nrecord_raw_max_mb = 4000",
+        )
+        .unwrap();
+        assert!(w.is_empty(), "{w:#?}");
+        assert_eq!((cfg.overlay.preview_height, cfg.heatmap.fixation_seconds, cfg.calibration.reference_timeout_seconds), (0.4, 2.0, 30.0));
+        assert_eq!((cfg.debug.record_raw_dir, cfg.debug.record_raw_max_mb), (Some(PathBuf::from("D:\\raw")), 4000));
+        let (cfg, w) = parse_config("[calibration]\nreference_timeout_seconds = 0\n[overlay]\npreview_height = 2\n[debug]\nrecord_raw_dir = 1").unwrap();
+        assert_eq!((cfg.calibration.reference_timeout_seconds, cfg.overlay.preview_height, cfg.debug.record_raw_dir), (1.0, 0.6, None));
+        assert_eq!(w.len(), 3, "{w:#?}");
+        // A config written before these keys existed (every other key explicit) gets their
+        // defaults without a warning.
+        let old: String = default_config_text()
+            .lines()
+            .filter(|l| !["preview_height", "fixation_seconds", "reference_timeout_seconds", "record_raw_"].iter().any(|k| l.starts_with(k)))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let (cfg, w) = parse_config(&old).unwrap();
+        assert!(w.is_empty(), "{w:#?}");
+        assert_eq!(cfg, d);
     }
 
     #[test]

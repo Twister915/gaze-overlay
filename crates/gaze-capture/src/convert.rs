@@ -82,11 +82,26 @@ fn validate(
     height: u32,
     plane: PlaneLayout,
 ) -> Result<(isize, usize), ConvertError> {
-    let bad_dims = ConvertError::InvalidDimensions { width, height };
     if width == 0 || height == 0 {
+        return Err(ConvertError::InvalidDimensions { width, height });
+    }
+    let row_bytes = layout.row_bytes(width).ok_or(ConvertError::InvalidDimensions { width, height })?;
+    validate_rows(src_len, width, height, row_bytes, plane)
+}
+
+/// Checks that `height` rows of `row_bytes` bytes at `plane` lie inside `src_len` bytes.
+/// `width`/`height` only label errors. Returns the (top-row start, row bytes) pair.
+fn validate_rows(
+    src_len: usize,
+    width: u32,
+    height: u32,
+    row_bytes: usize,
+    plane: PlaneLayout,
+) -> Result<(isize, usize), ConvertError> {
+    let bad_dims = ConvertError::InvalidDimensions { width, height };
+    if width == 0 || height == 0 || row_bytes == 0 {
         return Err(bad_dims);
     }
-    let row_bytes = layout.row_bytes(width).ok_or(bad_dims.clone())?;
     if plane.stride.unsigned_abs() < row_bytes {
         return Err(ConvertError::InvalidStride { stride: plane.stride, row_bytes });
     }
@@ -187,6 +202,158 @@ pub fn bgra_to_gray(src: &[u8], width: u32, height: u32, stride: isize) -> Resul
 /// RGB24 (`B G R` bytes) → gray. A negative `stride` means bottom-up rows.
 pub fn bgr24_to_gray(src: &[u8], width: u32, height: u32, stride: isize) -> Result<GrayImage, ConvertError> {
     to_image(LumaLayout::Bgr24, src, width, height, stride)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chroma (colour) planes.
+
+/// The two colour-difference planes of a frame at 4:2:0 resolution: `U` (Cb) and `V` (Cr), each
+/// `ceil(width / 2) x ceil(height / 2)` with tightly packed rows. Raw code values as the camera
+/// produced them (usually limited range 16..=240, 128 = no colour). Sample `(x, y)` covers luma
+/// pixels `(2x..2x+1, 2y..2y+1)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChromaPlanes {
+    /// Cb plane.
+    pub u: GrayImage,
+    /// Cr plane.
+    pub v: GrayImage,
+}
+
+/// Size of each chroma plane for a `width x height` luma image (4:2:0: halved, rounded up).
+pub fn chroma_size(width: u32, height: u32) -> (u32, u32) {
+    (width.div_ceil(2), height.div_ceil(2))
+}
+
+/// De-interleaves the NV12 `U V U V ...` plane (`V U ...` for NV21 with `swap_uv`) into separate
+/// planes. `width`/`height` are the **luma** size of the visible image; `uv` locates the visible
+/// area's top-left `U V` pair and the UV plane's signed stride (see [`nv12_uv_plane`]). The output
+/// vectors are resized to [`chroma_size`] (allocations reused).
+pub fn nv12_chroma_into(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    uv: PlaneLayout,
+    swap_uv: bool,
+    u_out: &mut Vec<u8>,
+    v_out: &mut Vec<u8>,
+) -> Result<(), ConvertError> {
+    if width == 0 || height == 0 {
+        return Err(ConvertError::InvalidDimensions { width, height });
+    }
+    let (cw, ch) = chroma_size(width, height);
+    let row_bytes = (cw as usize).checked_mul(2).ok_or(ConvertError::InvalidDimensions { width, height })?;
+    let (first, row_bytes) = validate_rows(src.len(), cw, ch, row_bytes, uv)?;
+    let n = cw as usize * ch as usize;
+    u_out.clear();
+    v_out.clear();
+    u_out.reserve(n);
+    v_out.reserve(n);
+    for y in 0..ch as usize {
+        // In bounds: validate_rows() checked the first and last rows; rows are monotonic.
+        let start = (first + y as isize * uv.stride) as usize;
+        let row = &src[start..start + row_bytes];
+        for p in row.as_chunks::<2>().0 {
+            let (a, b) = if swap_uv { (p[1], p[0]) } else { (p[0], p[1]) };
+            u_out.push(a);
+            v_out.push(b);
+        }
+    }
+    debug_assert_eq!(u_out.len(), n);
+    Ok(())
+}
+
+/// Where the UV plane of an NV12 buffer starts, given the **coded** luma plane (`luma.offset` =
+/// top row of the whole coded frame), the coded height and the visible area's top-left pixel.
+///
+/// * Positive stride: the UV plane directly follows the `coded_height` luma rows, same stride.
+/// * Negative stride (bottom-up storage, which cameras do not normally produce): the UV plane
+///   follows the luma plane in memory and is bottom-up too, so its top row is its highest row.
+/// * The crop offsets must be even (a chroma sample covers 2x2 luma pixels); odd offsets are an
+///   [`ConvertError::InvalidOffset`].
+pub fn nv12_uv_plane(luma: PlaneLayout, coded_height: u32, crop_x: u32, crop_y: u32) -> Result<PlaneLayout, ConvertError> {
+    let bad = ConvertError::InvalidOffset { offset: luma.offset, stride: luma.stride };
+    if crop_x % 2 != 0 || crop_y % 2 != 0 || coded_height == 0 {
+        return Err(bad);
+    }
+    let s = luma.stride;
+    let a = s.unsigned_abs();
+    let coded_ch = coded_height.div_ceil(2) as usize;
+    let base = isize::try_from(luma.offset).map_err(|_| bad.clone())?;
+    let top = if s >= 0 {
+        isize::try_from(coded_height as usize).ok().and_then(|h| h.checked_mul(s)).and_then(|d| base.checked_add(d))
+    } else {
+        // Luma block ends one row above (in memory: after) its top row; the UV block's top row
+        // is its last memory row.
+        coded_ch
+            .checked_sub(1)
+            .and_then(|r| r.checked_mul(a))
+            .and_then(|d| d.checked_add(a))
+            .and_then(|d| isize::try_from(d).ok())
+            .and_then(|d| base.checked_add(d))
+    };
+    let dy = isize::try_from(crop_y / 2).ok().and_then(|y| y.checked_mul(s));
+    let offset = top
+        .zip(dy)
+        .and_then(|(t, dy)| t.checked_add(dy))
+        .and_then(|o| o.checked_add(crop_x as isize))
+        .and_then(|o| usize::try_from(o).ok())
+        .ok_or(bad)?;
+    Ok(PlaneLayout { offset, stride: s })
+}
+
+/// NV12 (a whole contiguous buffer: `height` luma rows then the UV rows, both with `stride`) →
+/// chroma planes. A negative stride follows the convention of [`nv12_uv_plane`].
+pub fn nv12_to_chroma(src: &[u8], width: u32, height: u32, stride: isize) -> Result<ChromaPlanes, ConvertError> {
+    let luma = PlaneLayout::from_stride(stride, height).ok_or(ConvertError::InvalidDimensions { width, height })?;
+    let uv = nv12_uv_plane(luma, height, 0, 0)?;
+    let (cw, chh) = chroma_size(width, height);
+    let (mut u, mut v) = (Vec::new(), Vec::new());
+    nv12_chroma_into(src, width, height, uv, false, &mut u, &mut v)?;
+    Ok(ChromaPlanes { u: GrayImage { width: cw, height: chh, data: u }, v: GrayImage { width: cw, height: chh, data: v } })
+}
+
+/// Packed 4:2:2 (`layout` = [`LumaLayout::Yuyv`] or [`LumaLayout::Uyvy`]) → 4:2:0-style planes:
+/// each macropixel gives one U and one V sample, and vertically adjacent row pairs are averaged
+/// (rounding half up; a last odd row is used alone). `plane` locates the visible top-left
+/// macropixel. Other layouts are [`ConvertError::InvalidDimensions`].
+pub fn packed422_chroma_into(
+    layout: LumaLayout,
+    src: &[u8],
+    width: u32,
+    height: u32,
+    plane: PlaneLayout,
+    u_out: &mut Vec<u8>,
+    v_out: &mut Vec<u8>,
+) -> Result<(), ConvertError> {
+    let (ui, vi) = match layout {
+        LumaLayout::Yuyv => (1, 3),
+        LumaLayout::Uyvy => (0, 2),
+        _ => return Err(ConvertError::InvalidDimensions { width, height }),
+    };
+    if width == 0 || height == 0 {
+        return Err(ConvertError::InvalidDimensions { width, height });
+    }
+    let (cw, ch) = chroma_size(width, height);
+    // An odd width still needs its last (half-used) macropixel for the chroma.
+    let row_bytes = (cw as usize).checked_mul(4).ok_or(ConvertError::InvalidDimensions { width, height })?;
+    let (first, row_bytes) = validate_rows(src.len(), width, height, row_bytes, plane)?;
+    let row_at = |y: usize| {
+        let start = (first + y as isize * plane.stride) as usize;
+        &src[start..start + row_bytes]
+    };
+    u_out.clear();
+    v_out.clear();
+    u_out.reserve(cw as usize * ch as usize);
+    v_out.reserve(cw as usize * ch as usize);
+    for cy in 0..ch as usize {
+        let r0 = row_at(2 * cy);
+        let r1 = if 2 * cy + 1 < height as usize { row_at(2 * cy + 1) } else { r0 };
+        for (a, b) in r0.as_chunks::<4>().0.iter().zip(r1.as_chunks::<4>().0) {
+            u_out.push((u16::from(a[ui]) + u16::from(b[ui])).div_ceil(2) as u8);
+            v_out.push((u16::from(a[vi]) + u16::from(b[vi])).div_ceil(2) as u8);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -312,6 +479,111 @@ mod tests {
         luma_into(LumaLayout::Planar8, &[1, 2, 3, 4], 2, 2, PlaneLayout { offset: 0, stride: 2 }, &mut out).unwrap();
         assert_eq!(out, vec![1, 2, 3, 4]);
         assert!(out.capacity() >= 100);
+    }
+
+    /// NV12 buffer: `h` luma rows (value 1) then `ceil(h/2)` UV rows, `stride` bytes each (padding
+    /// 0xEE); pair `x` of UV row `r` holds U = 100 + 10r + x, V = 200 + 10r + x. Top-down.
+    fn nv12_buf(w: usize, h: usize, stride: usize) -> Vec<u8> {
+        let mut v = buf(w, stride, h, |_, _| 1);
+        let ch = h.div_ceil(2);
+        v.extend(buf(2 * w.div_ceil(2), stride, ch, |x, r| if x % 2 == 0 { (100 + 10 * r + x / 2) as u8 } else { (200 + 10 * r + x / 2) as u8 }));
+        v
+    }
+
+    #[test]
+    fn nv12_chroma_odd_size_padded() {
+        let src = nv12_buf(5, 3, 8);
+        let c = nv12_to_chroma(&src, 5, 3, 8).unwrap();
+        assert_eq!((c.u.width, c.u.height, c.v.width, c.v.height), (3, 2, 3, 2));
+        assert_eq!(c.u.data, vec![100, 101, 102, 110, 111, 112]);
+        assert_eq!(c.v.data, vec![200, 201, 202, 210, 211, 212]);
+        // NV21 is the same plane with V first.
+        let uv = nv12_uv_plane(PlaneLayout { offset: 0, stride: 8 }, 3, 0, 0).unwrap();
+        assert_eq!(uv, PlaneLayout { offset: 24, stride: 8 });
+        let (mut u, mut v) = (Vec::new(), Vec::new());
+        nv12_chroma_into(&src, 5, 3, uv, true, &mut u, &mut v).unwrap();
+        assert_eq!((u, v), (c.v.data.clone(), c.u.data.clone()));
+    }
+
+    #[test]
+    fn nv12_chroma_negative_stride() {
+        // The same image stored bottom-up: luma rows reversed, then UV rows reversed.
+        let top_down = nv12_buf(5, 3, 8);
+        let (luma, uv) = top_down.split_at(3 * 8);
+        let mut bottom_up: Vec<u8> = luma.chunks(8).rev().flatten().copied().collect();
+        bottom_up.extend(uv.chunks(8).rev().flatten().copied());
+        let c = nv12_to_chroma(&bottom_up, 5, 3, -8).unwrap();
+        assert_eq!(c, nv12_to_chroma(&top_down, 5, 3, 8).unwrap());
+        // Luma of the same buffer reads correctly through the existing path.
+        assert_eq!(nv12_to_gray(&bottom_up, 5, 3, -8).unwrap().data, vec![1; 15]);
+    }
+
+    #[test]
+    fn nv12_chroma_crop_halves_even_offsets() {
+        // Coded 6x4, stride 8; visible 2x2 at (2, 2) -> chroma 1x1 at UV row 1, pair 1.
+        let src = nv12_buf(6, 4, 8);
+        let uv = nv12_uv_plane(PlaneLayout { offset: 0, stride: 8 }, 4, 2, 2).unwrap();
+        assert_eq!(uv.offset, 4 * 8 + 8 + 2);
+        let (mut u, mut v) = (Vec::new(), Vec::new());
+        nv12_chroma_into(&src, 2, 2, uv, false, &mut u, &mut v).unwrap();
+        assert_eq!((u, v), (vec![111], vec![211]));
+        // Odd offsets cannot be split between chroma samples.
+        assert!(matches!(nv12_uv_plane(PlaneLayout { offset: 0, stride: 8 }, 4, 1, 0), Err(ConvertError::InvalidOffset { .. })));
+        assert!(matches!(nv12_uv_plane(PlaneLayout { offset: 0, stride: 8 }, 4, 0, 3), Err(ConvertError::InvalidOffset { .. })));
+        // Bottom-up crop: the visible area's top row is lower in memory.
+        let (luma, uvp) = src.split_at(4 * 8);
+        let mut bottom_up: Vec<u8> = luma.chunks(8).rev().flatten().copied().collect();
+        bottom_up.extend(uvp.chunks(8).rev().flatten().copied());
+        let coded = PlaneLayout::from_stride(-8, 4).unwrap();
+        let uv = nv12_uv_plane(coded, 4, 2, 2).unwrap();
+        let (mut u, mut v) = (Vec::new(), Vec::new());
+        nv12_chroma_into(&bottom_up, 2, 2, uv, false, &mut u, &mut v).unwrap();
+        assert_eq!((u, v), (vec![111], vec![211]));
+    }
+
+    #[test]
+    fn chroma_errors_instead_of_panics() {
+        let src = nv12_buf(4, 4, 4);
+        // Luma only: the UV rows are missing.
+        assert!(matches!(nv12_to_chroma(&src[..16], 4, 4, 4), Err(ConvertError::BufferTooSmall { needed: 24, actual: 16 })));
+        assert!(matches!(nv12_to_chroma(&src[..23], 4, 4, 4), Err(ConvertError::BufferTooSmall { .. })));
+        assert!(nv12_to_chroma(&src, 4, 4, 4).is_ok());
+        assert!(matches!(nv12_to_chroma(&src, 0, 4, 4), Err(ConvertError::InvalidDimensions { .. })));
+        assert!(matches!(nv12_to_chroma(&src, 4, 4, 3), Err(ConvertError::InvalidStride { .. })));
+        assert!(nv12_to_chroma(&src, u32::MAX, u32::MAX, isize::MAX).is_err());
+        assert!(nv12_to_chroma(&src, 4, u32::MAX, isize::MIN).is_err());
+        assert!(nv12_uv_plane(PlaneLayout { offset: usize::MAX, stride: 4 }, 4, 0, 0).is_err());
+        assert!(nv12_uv_plane(PlaneLayout { offset: 0, stride: isize::MAX }, 4, 0, 0).is_err());
+        let (mut u, mut v) = (Vec::new(), Vec::new());
+        let r = nv12_chroma_into(&src, 4, 4, PlaneLayout { offset: 20, stride: -4 }, false, &mut u, &mut v);
+        assert!(r.is_ok(), "{r:?}");
+        let r = nv12_chroma_into(&src, 4, 4, PlaneLayout { offset: 2, stride: -4 }, false, &mut u, &mut v);
+        assert!(matches!(r, Err(ConvertError::InvalidOffset { .. })), "{r:?}");
+        let r = packed422_chroma_into(LumaLayout::Planar8, &src, 2, 2, PlaneLayout { offset: 0, stride: 4 }, &mut u, &mut v);
+        assert!(r.is_err());
+        let r = packed422_chroma_into(LumaLayout::Yuyv, &[0; 7], 2, 2, PlaneLayout { offset: 0, stride: 4 }, &mut u, &mut v);
+        assert!(matches!(r, Err(ConvertError::BufferTooSmall { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn yuy2_chroma_averages_row_pairs() {
+        // 3x3, stride 10 (two macropixels = 8 bytes + 2 padding). Row y, macropixel m:
+        // U = 10 + 20y + m, V = 100 + 20y + m.
+        let (w, h, stride) = (3u32, 3u32, 10usize);
+        let src = buf(8, stride, 3, |x, y| match x % 4 {
+            1 => (10 + 20 * y + x / 4) as u8,
+            3 => (100 + 20 * y + x / 4) as u8,
+            _ => 50,
+        });
+        let (mut u, mut v) = (Vec::new(), Vec::new());
+        packed422_chroma_into(LumaLayout::Yuyv, &src, w, h, PlaneLayout { offset: 0, stride: stride as isize }, &mut u, &mut v).unwrap();
+        // Rows 0+1 averaged ((10 + 30 + 1) / 2 = 20), row 2 alone.
+        assert_eq!(u, vec![20, 21, 50, 51]);
+        assert_eq!(v, vec![110, 111, 140, 141]);
+        // UYVY: chroma at bytes 0 and 2.
+        let src = [10, 1, 20, 2, 30, 3, 40, 4];
+        packed422_chroma_into(LumaLayout::Uyvy, &src, 2, 2, PlaneLayout { offset: 0, stride: 4 }, &mut u, &mut v).unwrap();
+        assert_eq!((u, v), (vec![20], vec![30]));
     }
 
     #[test]

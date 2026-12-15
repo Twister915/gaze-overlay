@@ -47,7 +47,11 @@ at low priority while something else is running, use
      the gaze drifts as soon as you move your head later.
    - There are 13 dots and each one shrinks while it is measured.
    - The first dot is in the centre. The app learns your head position there, so look
-     straight at it.
+     straight at it. Until it has found your eyes, the dot pulses without filling and the
+     line below it says "Finding your eyes... keep looking at the dot". It starts filling as
+     soon as your eyes are found. If they are not found within 10 seconds
+     (`[calibration] reference_timeout_seconds`), the calibration stops with "Couldn't find
+     your eyes"; open the preview (Ctrl+Alt+P) to see what the camera sees.
 4. A result card shows a grade and the typical error, for example "about 1/25 of the screen".
    The error is measured on dots left out of the fit, so it is a realistic estimate rather
    than a best case.
@@ -75,7 +79,7 @@ seating, or glasses.
 |---|---|
 | Ctrl+Alt+C | Calibrate. Press again or Esc to cancel. |
 | Ctrl+Alt+H | Show/hide the heatmap. Hiding it turns the camera off. |
-| Ctrl+Alt+P | Camera preview, with the face box, eye regions, pupils and a quality readout. |
+| Ctrl+Alt+P | Camera preview, with the face box, eye regions, pupils and a quality readout. It sits in the bottom-right corner above the taskbar, a quarter of the screen height tall (`[overlay] preview_height`). |
 | Ctrl+Alt+Q | Quit. |
 
 - **Tray menu:** right-click the icon for Calibrate, Show heatmap, Camera preview, Open config
@@ -94,8 +98,15 @@ the file. Invalid values fall back to the default with a warning. The most usefu
   - `monitor`: which screen to cover (see `--list-monitors`).
   - `opacity` and `colormap`: how the heatmap looks.
   - `show_gaze_ring`: also draw a small ring at the current gaze point.
+  - `preview_height`: camera preview height as a fraction of the screen height (default
+    0.25, range 0.1 to 0.6). It is never wider than 45% of the screen.
 - **`[heatmap]`**
   - `decay_seconds`: how long heat lingers.
+  - `fixation_seconds`: how long a steady look takes to reach the warm part of the colour
+    map (default 1 s). A 1 s fixation shows at 75% of the colour scale, a 0.2 s glance at
+    about 40%, and a long stare approaches the hot end without flattening to white. Lower it
+    for a hotter map, raise it for a cooler one. The colour no longer depends on `intensity`,
+    which now only affects where the faint edge fades out (with `threshold`).
   - `min_sigma` / `max_sigma`: blob size limits.
 - **`[camera]`**
   - `device`: `"default"`, an index from `--list-cameras`, or part of the camera's name.
@@ -108,24 +119,41 @@ the file. Invalid values fall back to the default with a warning. The most usefu
   - `parallax_gain`, `max_parallax_shift` and `use_parallax`: the head-rotation correction
     (see "Gaze jitters or swims when you move your head" below).
   - Plus low-level tracker thresholds, explained in the file.
+- **`[calibration]`**
+  - `reference_timeout_seconds`: how long the first dot waits for your eyes (default 10 s).
 - **`[debug]`**
   - `record_dir`: record calibrations for diagnosis (see Troubleshooting).
+  - `record_raw_dir` and `record_raw_max_mb`: save every camera frame of each calibration
+    (see "Raw recording" under Troubleshooting).
 - **`[hotkeys]`**: change any of the hotkeys.
 
 The log is `%APPDATA%\gaze-overlay\gaze-overlay.log`. Set `GAZE_LOG=debug` for more detail.
 
+New keys added in an update take their defaults without any warning, so an existing
+`config.toml` keeps working. It does not show the new keys, though. A key already in the file
+keeps the value written there, even if the default changed. To get every new key
+documented in the file, rename the old file and restart.
+
 ### Command line
 
 ```
-gaze-overlay [--simulate] [--config <PATH>] [--record <DIR>]
+gaze-overlay [--simulate] [--config <PATH>] [--record <DIR>] [--record-raw <DIR>]
 gaze-overlay --list-monitors | --list-cameras | --camera-test [--save-frame <FILE.pgm>]
 ```
 
 - **`--simulate`:** gaze follows the mouse, with no camera. Use it to check the overlay and
   your Discord setup.
 - **`--record <DIR>`:** for this run, record each calibration and the 30 s after it.
-- **`--camera-test`:** opens the camera for about 2 seconds, runs face detection, and prints
-  the frame rate, brightness and face results.
+- **`--record-raw <DIR>`:** for this run, save every camera frame of each calibration,
+  colour included (see "Raw recording" below). It takes precedence over `--record`.
+- **`--camera-test`:** opens the camera, lets it settle for 1.5 s, then measures for 3 s
+  (longer if few frames arrive). The answers come first:
+  - the camera and the format it chose;
+  - the frame rate on the camera's own clock, after start-up;
+  - how often a face was found, and the brightness.
+
+  The camera's full list of native formats follows under "Details", one line per pixel
+  format.
 
 ## Troubleshooting
 
@@ -186,6 +214,46 @@ calibration creates a folder that contains:
 
 Recording continues for 30 s after the calibration ends. Total disk use is capped by
 `record_max_mb` (default 500 MB).
+
+### Raw recording
+
+Run with `--record-raw D:\gaze-raw`, or set `[debug] record_raw_dir`, then calibrate. This
+is meant for offline replay and tuning. It differs from `--record` in four ways:
+
+- Every frame is saved, from the intro card to the result card.
+- A calibration never stops early in this mode. All 13 dots are shown even if your eyes are
+  not found, so the data is complete. The result card may then say the fit failed.
+- The camera's colour planes are saved too.
+- A banner at startup and a small red-edged tag in the top-left corner during calibration
+  say that recording is on, and where. The log ends each run with
+  `raw recording finished: ... folder <path>`.
+
+Each calibration creates a `gaze-raw-<UTC date and time>` folder that contains:
+
+- `frame-NNNNNN.pgm`: the gray (luma, Y) image at full resolution. `NNNNNN` is the camera
+  frame number.
+- `frame-NNNNNN.u.pgm` and `frame-NNNNNN.v.pgm`: the colour planes (Cb and Cr) at half width
+  and half height, rounded up. Each value is the camera's raw value, where 128 means no
+  colour, and each sample covers a 2x2 block of luma pixels. They are missing for cameras
+  that deliver RGB.
+- `frames.csv`: one row per saved frame. It has the same columns as the `--record` CSV, plus:
+  - `phase`: intro, travel, wait_reference, collect or computing;
+  - the dot shown (`dot_index`, `dot_x`, `dot_y`);
+  - the arrival time and the camera's own timestamp;
+  - frames dropped by the tracker and by the disk queue;
+  - whether face detection ran on this frame;
+  - the colour file names.
+- `metadata.txt`, which records:
+  - the camera, its format, the frame size and the monitor size;
+  - the dot order and timings, and a timeline of what the screen showed when;
+  - this file layout;
+  - the totals (frames saved and dropped, bytes, why the recording stopped).
+
+Frames are written on a separate thread, so a slow disk never stalls tracking. If the disk
+falls behind, frames are dropped and counted (in the CSV and in `metadata.txt`). Each run
+is capped at `record_raw_max_mb` (default 2500 MB, about 2.5 GB). Recording stops cleanly at
+the cap and says so in the log. At 1280x720 and 30 fps, a run of about 40 s takes roughly
+1.6 GB.
 
 ## How it works
 

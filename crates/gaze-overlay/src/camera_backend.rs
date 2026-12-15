@@ -8,9 +8,12 @@
 //! * Face detection runs at `[tracking] face_detect_hz` and at once when tracking is lost. If
 //!   Windows has no face detector, a fixed "face in the middle of the frame" guess is used.
 //! * The thread runs one notch below normal priority (`[tracking] lower_priority`).
+//! * Raw recording (`--record-raw`) asks the camera for the colour planes too and hands every
+//!   frame of a calibration run to a [`RawRecorder`] (its own writer thread; this thread never
+//!   waits for the disk).
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -19,10 +22,13 @@ use std::time::Duration;
 use gaze_capture::{Camera, CameraRequest, CapturePreference, CaptureError, DeviceSelector, FaceFinder, Frame};
 use gaze_types::{FaceBox, GazeEstimate};
 
-use crate::backend::{BackendStatus, BackendUpdate, CalibrationSummary, GazeBackend, PreviewFrame, ShellClock, TargetMonitor, UiWaker};
+use crate::backend::{
+    BackendStatus, BackendUpdate, CalibrationStage, CalibrationSummary, GazeBackend, PreviewFrame, ShellClock, TargetMonitor, UiWaker,
+};
 use crate::config::{CameraConfig, Config};
 use crate::messages::{self, RETRY_FAST, camera_error_status};
 use crate::pipeline::{Fitted, Pipeline, PipelineConfig};
+use crate::raw_recorder::{DEFAULT_QUEUE_FRAMES, RawConfig, RawFrame, RawRecorder};
 use crate::recorder::{Recorder, RecorderConfig};
 use crate::saved;
 use crate::status::{DebounceTimes, StatusDebouncer};
@@ -64,9 +70,9 @@ pub fn capture_preference(c: &CameraConfig) -> CapturePreference {
     }
 }
 
-/// The camera request for a config.
+/// The camera request for a config (luma only).
 pub fn camera_request(c: &CameraConfig) -> CameraRequest {
-    CameraRequest { device: device_selector(&c.device), preference: capture_preference(c), open_timeout: OPEN_TIMEOUT }
+    CameraRequest { device: device_selector(&c.device), preference: capture_preference(c), open_timeout: OPEN_TIMEOUT, capture_chroma: false }
 }
 
 /// A face box guess for systems without a face detector: a face-sized square in the middle of
@@ -74,6 +80,19 @@ pub fn camera_request(c: &CameraConfig) -> CameraRequest {
 pub fn guess_face_box(width: u32, height: u32) -> FaceBox {
     let s = 0.22 * width as f32;
     FaceBox { x: 0.5 * (width as f32 - s), y: 0.45 * height as f32 - 0.5 * s, w: s, h: s }
+}
+
+/// The head of a raw recording's `metadata.txt`.
+fn raw_header(camera: &str, frame_size: Option<[u32; 2]>, monitor: [u32; 2], chroma: bool) -> String {
+    let size = frame_size.map_or_else(|| "unknown".to_string(), |[w, h]| format!("{w}x{h}"));
+    let chroma_size = frame_size.map_or_else(|| "unknown".to_string(), |[w, h]| format!("{}x{}", w.div_ceil(2), h.div_ceil(2)));
+    format!(
+        "gaze-overlay {} raw calibration recording\ncamera: {camera}\nframe size: {size} (luma), {chroma_size} (each chroma plane, when present)\nchroma requested: {}\nmonitor: {}x{} physical pixels (dot positions are fractions of it)\n",
+        env!("CARGO_PKG_VERSION"),
+        if chroma { "yes" } else { "no" },
+        monitor[0],
+        monitor[1],
+    )
 }
 
 /// Everything the worker needs, taken from the config.
@@ -89,24 +108,44 @@ pub struct CameraSettings {
     pub calibration_path: PathBuf,
     /// Session recording, if enabled.
     pub recorder: Option<RecorderConfig>,
+    /// Raw recording of calibration runs, if enabled (takes precedence over `recorder`).
+    pub raw: Option<RawConfig>,
     /// Status debounce times.
     pub debounce: DebounceTimes,
 }
 
 impl CameraSettings {
-    /// From the loaded config (with `--record` already folded into `config.debug`).
+    /// From the loaded config (with `--record` / `--record-raw` already folded into
+    /// `config.debug`).
     pub fn from_config(cfg: &Config) -> Self {
+        let raw = cfg.debug.record_raw_dir.clone().map(|dir| RawConfig {
+            dir,
+            max_bytes: u64::from(cfg.debug.record_raw_max_mb) << 20,
+            queue_frames: DEFAULT_QUEUE_FRAMES,
+        });
+        let recorder = cfg.debug.record_dir.clone().filter(|_| raw.is_none()).map(|dir| RecorderConfig {
+            dir,
+            frame_every: cfg.debug.record_frame_every,
+            max_bytes: u64::from(cfg.debug.record_max_mb) << 20,
+            seconds_after: f64::from(cfg.debug.record_seconds_after),
+        });
+        if raw.is_some() && cfg.debug.record_dir.is_some() {
+            tracing::warn!("both raw recording and normal recording are configured; only the raw recording runs");
+        }
+        let mut request = camera_request(&cfg.camera);
+        let mut pipeline = PipelineConfig::from_config(cfg);
+        if raw.is_some() {
+            // Colour for offline work, and every dot shown even without eyes.
+            request.capture_chroma = true;
+            pipeline.abort_without_eyes = false;
+        }
         Self {
-            request: camera_request(&cfg.camera),
-            pipeline: PipelineConfig::from_config(cfg),
+            request,
+            pipeline,
             lower_priority: cfg.tracking.lower_priority,
             calibration_path: saved::default_path(),
-            recorder: cfg.debug.record_dir.clone().map(|dir| RecorderConfig {
-                dir,
-                frame_every: cfg.debug.record_frame_every,
-                max_bytes: u64::from(cfg.debug.record_max_mb) << 20,
-                seconds_after: f64::from(cfg.debug.record_seconds_after),
-            }),
+            recorder,
+            raw,
             debounce: DebounceTimes::default(),
         }
     }
@@ -118,6 +157,10 @@ enum Cmd {
     Active(bool),
     Preview(bool),
     Begin(u64),
+    /// Run `g`: restart the head-reference capture; request number `n`.
+    Reference(u64, u64),
+    /// The calibration screen changed at shell time `t` (raw recording labels).
+    Stage(f64, CalibrationStage),
     BeginTarget(u64, usize, [f32; 2]),
     EndTarget(u64, usize),
     Finish(u64),
@@ -133,6 +176,14 @@ struct Outbox {
     status: BackendStatus,
     preview: Option<PreviewFrame>,
     result: Option<(u64, Result<CalibrationSummary, String>)>,
+    /// Run and request number of the latest head reference captured.
+    reference: Option<(u64, u64)>,
+}
+
+impl Outbox {
+    fn new() -> Self {
+        Self { estimates: VecDeque::new(), status: BackendStatus::Starting, preview: None, result: None, reference: None }
+    }
 }
 
 type SharedOutbox = Arc<Mutex<Outbox>>;
@@ -151,25 +202,28 @@ pub struct CameraBackend {
     generation: u64,
     current: Option<u64>,
     shut_down: bool,
+    /// Latest head-reference request of the current run.
+    reference_request: u64,
+    /// Raw recording root, if on.
+    raw_dir: Option<PathBuf>,
+    clock: ShellClock,
 }
 
 impl CameraBackend {
     /// A backend that will open the camera described by `settings` once started.
     pub fn new(settings: CameraSettings) -> Self {
         Self {
+            raw_dir: settings.raw.as_ref().map(|r| r.dir.clone()),
             settings: Some(settings),
             tx: None,
-            outbox: Arc::new(Mutex::new(Outbox {
-                estimates: VecDeque::new(),
-                status: BackendStatus::Starting,
-                preview: None,
-                result: None,
-            })),
+            outbox: Arc::new(Mutex::new(Outbox::new())),
             thread: None,
             done: None,
             generation: 0,
             current: None,
             shut_down: false,
+            reference_request: 0,
+            clock: ShellClock::new(),
         }
     }
 
@@ -188,6 +242,7 @@ impl GazeBackend for CameraBackend {
 
     fn start(&mut self, waker: UiWaker, monitor: TargetMonitor, clock: ShellClock) {
         let Some(settings) = self.settings.take() else { return };
+        self.clock = clock;
         let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let outbox = Arc::clone(&self.outbox);
@@ -239,7 +294,14 @@ impl GazeBackend for CameraBackend {
             }
             None => None,
         };
-        let update = BackendUpdate { estimates: o.estimates.drain(..).collect(), status: o.status.clone(), preview: o.preview.take(), calibration_result: result };
+        let reference_ready = self.current.is_some_and(|g| o.reference == Some((g, self.reference_request)));
+        let update = BackendUpdate {
+            estimates: o.estimates.drain(..).collect(),
+            status: o.status.clone(),
+            preview: o.preview.take(),
+            calibration_result: result,
+            reference_ready,
+        };
         drop(o);
         if let Some(g) = commit {
             self.send(Cmd::Commit(g));
@@ -251,6 +313,24 @@ impl GazeBackend for CameraBackend {
         self.generation += 1;
         self.current = Some(self.generation);
         self.send(Cmd::Begin(self.generation));
+    }
+
+    fn begin_reference(&mut self) -> bool {
+        let Some(g) = self.current else { return false };
+        // A new request number: a reference captured for an earlier request no longer counts.
+        self.reference_request += 1;
+        self.send(Cmd::Reference(g, self.reference_request));
+        true
+    }
+
+    fn calibration_stage(&mut self, stage: &CalibrationStage) {
+        if self.raw_dir.is_some() {
+            self.send(Cmd::Stage(self.clock.now(), stage.clone()));
+        }
+    }
+
+    fn raw_recording(&self) -> Option<&Path> {
+        self.raw_dir.as_deref()
     }
 
     fn begin_target(&mut self, index: usize, pos: [f32; 2]) {
@@ -352,8 +432,13 @@ struct Worker {
     pipeline: Pipeline,
     debouncer: StatusDebouncer,
     recorder: Option<Recorder>,
+    raw: Option<RawRecorder>,
+    /// Run and request number of a head reference being captured.
+    reference_request: Option<(u64, u64)>,
     camera: Option<Camera>,
     camera_desc: String,
+    /// Delivered frame size of the open camera.
+    frame_size: Option<[u32; 2]>,
     faces: FaceSource,
     active: bool,
     next_open: f64,
@@ -372,6 +457,8 @@ impl Worker {
             pipeline: Pipeline::new(settings.pipeline.clone(), monitor),
             debouncer: StatusDebouncer::new(BackendStatus::Starting, settings.debounce),
             recorder: settings.recorder.clone().map(Recorder::new),
+            raw: settings.raw.clone().map(RawRecorder::new),
+            reference_request: None,
             settings,
             rx,
             outbox,
@@ -379,6 +466,7 @@ impl Worker {
             clock,
             camera: None,
             camera_desc: String::new(),
+            frame_size: None,
             faces: FaceSource::Pending,
             active: true,
             next_open: f64::NEG_INFINITY,
@@ -421,6 +509,10 @@ impl Worker {
         self.close_camera();
         if let Some(r) = &mut self.recorder {
             r.stop();
+        }
+        if let Some(r) = &mut self.raw {
+            // Part of the shell's shutdown budget; a writer still busy finishes on its own.
+            r.finish("the app is closing", Duration::from_millis(500));
         }
     }
 
@@ -496,6 +588,8 @@ impl Worker {
                 self.run = Some(g);
                 // An uncommitted fit of an earlier run is dropped by `begin_calibration` too.
                 self.unconfirmed = None;
+                self.reference_request = None;
+                lock(&self.outbox).reference = None;
                 self.pipeline.begin_calibration();
                 tracing::info!("calibration run {g} started");
                 if let Some(r) = &mut self.recorder {
@@ -507,6 +601,19 @@ impl Worker {
                         self.monitor[1],
                         self.pipeline.config()
                     ));
+                }
+                if let Some(r) = &mut self.raw {
+                    let header = raw_header(&self.camera_desc, self.frame_size, self.monitor, self.settings.request.capture_chroma);
+                    r.start(&header);
+                }
+            }
+            Cmd::Reference(g, n) if self.run == Some(g) => {
+                self.pipeline.begin_reference();
+                self.reference_request = Some((g, n));
+            }
+            Cmd::Stage(t, stage) => {
+                if let Some(r) = &mut self.raw {
+                    r.stage(t, &stage);
                 }
             }
             Cmd::BeginTarget(g, i, pos) if self.run == Some(g) => self.pipeline.begin_target(i, pos),
@@ -527,6 +634,9 @@ impl Worker {
                 if let Some(r) = &mut self.recorder {
                     r.calibration_ended(now);
                 }
+                if let Some(r) = &mut self.raw {
+                    r.stop(if result.is_ok() { "calibration finished (fit succeeded)" } else { "calibration finished (fit failed)" });
+                }
                 self.deliver(g, result);
             }
             Cmd::Commit(g) if self.unconfirmed.as_ref().is_some_and(|(r, _)| *r == g) => {
@@ -546,13 +656,16 @@ impl Worker {
                 if let Some(r) = &mut self.recorder {
                     r.calibration_ended(now);
                 }
+                if let Some(r) = &mut self.raw {
+                    r.stop("calibration cancelled");
+                }
             }
             Cmd::Cancel(g) if self.unconfirmed.as_ref().is_some_and(|(r, _)| *r == g) => {
                 self.unconfirmed = None;
                 self.pipeline.cancel_calibration();
                 tracing::warn!("calibration run {g} finished after the overlay stopped waiting for it; discarded, previous calibration kept");
             }
-            Cmd::BeginTarget(..) | Cmd::EndTarget(..) | Cmd::Finish(_) | Cmd::Commit(_) | Cmd::Cancel(_) => {}
+            Cmd::Reference(..) | Cmd::BeginTarget(..) | Cmd::EndTarget(..) | Cmd::Finish(_) | Cmd::Commit(_) | Cmd::Cancel(_) => {}
         }
         true
     }
@@ -575,6 +688,7 @@ impl Worker {
             Ok(cam) => {
                 let info = cam.info();
                 self.camera_desc = format!("{} ({})", info.device.name, info.format);
+                self.frame_size = Some([info.format.width, info.format.height]);
                 tracing::info!("camera open: {}", self.camera_desc);
                 self.pipeline.set_camera(&info.device.name);
                 self.camera = Some(cam);
@@ -654,7 +768,8 @@ impl Worker {
         }
         self.last_t = t;
         self.last_frame = now;
-        let face = if self.pipeline.needs_face(t) {
+        let face_checked = self.pipeline.needs_face(t);
+        let face = if face_checked {
             match &mut self.faces {
                 FaceSource::Ready(f) => f.find(&frame.image).unwrap_or_else(|e| {
                     tracing::debug!("face detection failed: {e}");
@@ -672,12 +787,34 @@ impl Worker {
         if let Some(r) = &mut self.recorder {
             r.record(&ev.record, &frame.image);
         }
-        if let Some(cam) = &self.camera {
-            cam.recycle(frame.image);
+        let mut image = Some(frame.image);
+        if let Some(r) = self.raw.as_mut().filter(|r| r.wants_frames())
+            && let Some(img) = image.take()
+        {
+            let raw = RawFrame {
+                record: ev.record.clone(),
+                arrival_t: self.clock.at(frame.arrived_at),
+                device_time_hns: frame.device_time_hns,
+                camera_dropped: frame.dropped,
+                face_checked,
+                image: img,
+                chroma: frame.chroma,
+            };
+            // Taken frames go to the disk; a refused one (queue full) comes back for reuse.
+            image = r.record(raw).map(|f| f.image);
         }
+        if let (Some(cam), Some(img)) = (&self.camera, image) {
+            cam.recycle(img);
+        }
+        let reference_ready = self.reference_request.filter(|_| self.pipeline.has_reference());
         let mut wake = false;
         {
             let mut o = lock(&self.outbox);
+            if let Some(r) = reference_ready {
+                o.reference = Some(r);
+                self.reference_request = None;
+                wake = true;
+            }
             if let Some(e) = ev.estimate {
                 o.estimates.push_back(e);
                 while o.estimates.len() > MAX_QUEUED_ESTIMATES {
@@ -783,6 +920,136 @@ mod tests {
         b.tx = None;
     }
 
+    /// The head-reference signal is per request: only the latest request of the current run
+    /// counts, and it is a level until the run ends.
+    #[test]
+    fn reference_ready_follows_the_latest_request() {
+        let mut b = CameraBackend::new(CameraSettings::from_config(&Config::default()));
+        let (tx, rx) = mpsc::channel();
+        b.tx = Some(tx);
+        assert!(!b.begin_reference(), "no run, nothing to wait for");
+        b.begin_calibration();
+        assert!(b.begin_reference());
+        assert!(!b.poll().reference_ready);
+        lock(&b.outbox).reference = Some((1, 1));
+        assert!(b.poll().reference_ready);
+        assert!(b.poll().reference_ready, "a level, not an event");
+        // Requested again: the old capture no longer counts.
+        assert!(b.begin_reference());
+        assert!(!b.poll().reference_ready);
+        lock(&b.outbox).reference = Some((1, 2));
+        assert!(b.poll().reference_ready);
+        // A new run: the previous run's reference never counts.
+        b.cancel_calibration();
+        assert!(!b.poll().reference_ready);
+        b.begin_calibration();
+        assert!(!b.poll().reference_ready);
+        let sent: Vec<String> = rx.try_iter().map(|c| format!("{c:?}")).collect();
+        assert_eq!(sent, ["Begin(1)", "Reference(1, 1)", "Reference(1, 2)", "Cancel(1)", "Begin(2)"]);
+        // Stage reports only matter (and are only sent) when raw recording is on.
+        b.calibration_stage(&CalibrationStage::Computing);
+        assert_eq!(rx.try_iter().count(), 0);
+        assert!(b.raw_recording().is_none());
+        b.tx = None;
+    }
+
+    #[test]
+    fn raw_recording_settings() {
+        let mut cfg = Config::default();
+        let plain = CameraSettings::from_config(&cfg);
+        assert!(!plain.request.capture_chroma && plain.raw.is_none() && plain.pipeline.abort_without_eyes);
+        cfg.debug.record_dir = Some(PathBuf::from("C:\\rec"));
+        cfg.debug.record_raw_dir = Some(PathBuf::from("D:\\raw"));
+        let s = CameraSettings::from_config(&cfg);
+        assert!(s.request.capture_chroma, "raw recording saves the colour planes");
+        assert!(!s.pipeline.abort_without_eyes, "and never stops a run early");
+        assert!(s.recorder.is_none(), "raw takes precedence over the normal recording");
+        let raw = s.raw.clone().unwrap();
+        assert_eq!((raw.dir, raw.max_bytes), (PathBuf::from("D:\\raw"), 2500u64 << 20));
+        let b = CameraBackend::new(s);
+        assert_eq!(b.raw_recording(), Some(Path::new("D:\\raw")));
+        // Without raw recording the normal one still works and stays luma-only.
+        cfg.debug.record_raw_dir = None;
+        let s = CameraSettings::from_config(&cfg);
+        assert!(s.recorder.is_some() && !s.request.capture_chroma);
+        let h = raw_header("Cam (1280x720 @ 30.00 fps)", Some([1279, 719]), [3840, 2160], true);
+        assert!(h.contains("frame size: 1279x719 (luma), 640x360 (each chroma plane") && h.contains("monitor: 3840x2160"), "{h}");
+    }
+
+    /// The worker in raw mode on synthetic frames: every frame of the run (luma and chroma) is
+    /// handed to the raw recorder, labelled by phase; nothing after the run ends.
+    #[test]
+    fn worker_saves_every_frame_of_a_run_in_raw_mode() {
+        use crate::pipeline_tests::{CAMERA, MONITOR, Sim};
+        use gaze_capture::ChromaPlanes;
+        use gaze_types::GrayImage;
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!("gaze-overlay-worker-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.debug.record_raw_dir = Some(dir.join("raw"));
+        let mut settings = CameraSettings::from_config(&cfg);
+        settings.calibration_path = dir.join("calibration.bin");
+        let (_tx, rx) = mpsc::channel();
+        let outbox = Arc::new(Mutex::new(Outbox::new()));
+        let clock = ShellClock::new();
+        let mut w = Worker::new(settings, rx, Arc::clone(&outbox), UiWaker::noop(), clock, MONITOR);
+        w.pipeline.set_camera(CAMERA);
+        w.camera_desc = "Synthetic Cam".into();
+        w.frame_size = Some([640, 480]);
+        let mut sim = Sim::new(5);
+        let mut seq = 0u64;
+        let mut feed = |w: &mut Worker, n: usize| {
+            for _ in 0..n {
+                let (image, _, _) = sim.next([0.5, 0.5]);
+                seq += 1;
+                let now = Instant::now();
+                let plane = || GrayImage { width: 320, height: 240, data: vec![128; 320 * 240] };
+                w.on_frame(Frame {
+                    image,
+                    timestamp: gaze_capture::seconds_since_epoch(now),
+                    captured_at: now,
+                    arrived_at: now,
+                    device_time_hns: Some(seq as i64 * 333_333),
+                    sequence: seq,
+                    dropped: 0,
+                    chroma: Some(ChromaPlanes { u: plane(), v: plane() }),
+                });
+            }
+        };
+        feed(&mut w, 3); // before the run: not recorded
+        assert!(w.handle(Cmd::Begin(1)));
+        let run_dir = w.raw.as_ref().and_then(|r| r.session_dir()).expect("recording").to_path_buf();
+        assert!(w.handle(Cmd::Stage(clock.now(), CalibrationStage::Intro {
+            targets: vec![[0.5, 0.5]],
+            intro_seconds: 4.0,
+            travel_seconds: 0.8,
+            collect_seconds: 1.0,
+            reference_timeout_seconds: 10.0,
+        })));
+        // Frames captured strictly after each stage report.
+        std::thread::sleep(Duration::from_millis(5));
+        feed(&mut w, 4);
+        assert!(w.handle(Cmd::Reference(1, 1)));
+        assert!(w.handle(Cmd::Stage(clock.now(), CalibrationStage::WaitReference { index: 0, pos: [0.5, 0.5] })));
+        std::thread::sleep(Duration::from_millis(5));
+        feed(&mut w, 4);
+        assert!(w.handle(Cmd::Cancel(1)));
+        feed(&mut w, 3); // after the run: not recorded
+        let summaries = w.raw.as_mut().unwrap().finish("test", Duration::from_secs(10));
+        let s = summaries.last().expect("writer finished");
+        assert_eq!((s.frames_written, s.frames_dropped), (8, 0), "{s:?}");
+        assert_eq!(s.stop_reason, "calibration cancelled");
+        let csv = std::fs::read_to_string(run_dir.join("frames.csv")).unwrap();
+        let phases: Vec<&str> = csv.lines().skip(1).map(|l| l.split(',').next().unwrap()).collect();
+        assert_eq!(phases, ["intro", "intro", "intro", "intro", "wait_reference", "wait_reference", "wait_reference", "wait_reference"]);
+        assert!(run_dir.join("frame-000004.pgm").exists() && run_dir.join("frame-000004.u.pgm").exists() && run_dir.join("frame-000011.v.pgm").exists());
+        assert!(!run_dir.join("frame-000003.pgm").exists() && !run_dir.join("frame-000012.pgm").exists());
+        let meta = std::fs::read_to_string(run_dir.join("metadata.txt")).unwrap();
+        assert!(meta.contains("camera: Synthetic Cam") && meta.contains("frame size: 640x480 (luma), 320x240"), "{meta}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The worker side of the same protocol, on synthetic video: a fit is activated and saved
     /// only on `Commit`; one that completes after the shell gave up (its compute timeout sends
     /// `Cancel`) is discarded and the previous calibration stays, in memory and on disk.
@@ -795,7 +1062,7 @@ mod tests {
         settings.calibration_path = dir.join("calibration.bin");
         let path = settings.calibration_path.clone();
         let (_tx, rx) = mpsc::channel();
-        let outbox = Arc::new(Mutex::new(Outbox { estimates: VecDeque::new(), status: BackendStatus::Starting, preview: None, result: None }));
+        let outbox = Arc::new(Mutex::new(Outbox::new()));
         let mut w = Worker::new(settings, rx, Arc::clone(&outbox), UiWaker::noop(), ShellClock::new(), MONITOR);
         w.pipeline.set_camera(CAMERA);
         let mut sim = Sim::new(11);

@@ -240,6 +240,30 @@ impl DensityBound {
     }
 }
 
+/// Colormap position (0..1) a steady, fully confident fixation of `fixation_seconds` reaches:
+/// the warm upper part of the colormap, with room above for longer fixations.
+pub const FIXATION_LEVEL: f32 = 0.75;
+
+/// Density → colormap position, `d / (d + scale)` (the composite shader does the same). Rises
+/// steeply for small densities (short glances show up in the cool colours), approaches 1 only
+/// asymptotically (a long stare never clips to a flat white blob), and is monotonic.
+pub fn tone_map(d: f32, scale: f32) -> f32 {
+    let d = d.max(0.0);
+    if !d.is_finite() {
+        return if d.is_nan() { 0.0 } else { 1.0 };
+    }
+    d / (d + scale.max(1e-6))
+}
+
+/// The `scale` of [`tone_map`] for which a fully confident gaze at the minimum sigma, held for
+/// `fixation_seconds` from an empty field, maps to [`FIXATION_LEVEL`]. That fixation's peak
+/// density is `intensity · (1 − e^{−T/τ})` (see the module docs).
+pub fn tone_scale(intensity: f32, decay_seconds: f32, fixation_seconds: f32) -> f32 {
+    let tau = decay_seconds.max(1e-3);
+    let d_ref = intensity.max(1e-6) * (1.0 - (-fixation_seconds.max(0.0) / tau).exp());
+    (d_ref * (1.0 - FIXATION_LEVEL) / FIXATION_LEVEL).max(1e-6)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +469,51 @@ mod tests {
         let s = settings();
         let v = simulate_center_density(60.0, 30.0, 30.0, &s);
         assert!((v - s.intensity).abs() < 0.05, "{v}");
+    }
+
+    #[test]
+    fn fixation_reaches_the_warm_end_and_glances_stay_cool() {
+        // The shipped defaults: tau 2.5 s, intensity 1, a 1 s reference fixation.
+        let s = SplatSettings { decay_seconds: 2.5, min_sigma: 0.035, max_sigma: 0.35, intensity: 1.0 };
+        let k = tone_scale(s.intensity, s.decay_seconds, 1.0);
+        assert!((k - 0.1099).abs() < 1e-3, "{k}");
+        for hz in [30.0, 60.0, 144.0] {
+            // A steady 1 s fixation at full confidence: the warm upper part, as designed.
+            let fix = tone_map(simulate_center_density(hz, 30.0, 1.0, &s), k);
+            assert!((fix - FIXATION_LEVEL).abs() < 0.02, "{hz} Hz: {fix}");
+            // A 0.2 s glance stays in the cool lower half (about 0.41 ideally; up to 0.48 when a
+            // 30 Hz display and camera round it up to seven samples).
+            let glance = tone_map(simulate_center_density(hz, 30.0, 0.2, &s), k);
+            assert!((0.15..0.5).contains(&glance), "{hz} Hz: {glance}");
+            // Staring for a long time gets hotter but never clips.
+            let stare = tone_map(simulate_center_density(hz, 30.0, 30.0, &s), k);
+            assert!((0.85..0.95).contains(&stare), "{hz} Hz: {stare}");
+        }
+        // Realistic tracking (confidence 0.85, sigma above the minimum) on a 1 s fixation is
+        // still well into the upper half.
+        let d = 0.85 * (0.035f32 / 0.04).powi(2) * (1.0 - (-1.0f32 / 2.5).exp());
+        assert!(tone_map(d, k) > 0.6, "{}", tone_map(d, k));
+        // The intensity cancels out: only the threshold ramp sees it.
+        let k2 = tone_scale(3.0, 2.5, 1.0);
+        assert!((tone_map(3.0 * 0.3297, k2) - FIXATION_LEVEL).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tone_map_is_monotonic_and_bounded() {
+        let k = 0.11;
+        let mut prev = -1.0;
+        for i in 0..2000 {
+            let v = tone_map(i as f32 * 0.01, k);
+            assert!(v > prev && v < 1.0, "{i}: {v}");
+            prev = v;
+        }
+        assert_eq!(tone_map(0.0, k), 0.0);
+        assert_eq!(tone_map(-1.0, k), 0.0);
+        assert_eq!(tone_map(f32::NAN, k), 0.0);
+        assert_eq!(tone_map(f32::INFINITY, k), 1.0);
+        for k in [tone_scale(1.0, 0.0, 0.0), tone_scale(f32::NAN, 2.5, 1.0), tone_scale(1.0, 2.5, f32::INFINITY)] {
+            assert!(k.is_finite() && k > 0.0, "{k}");
+        }
     }
 
     #[test]

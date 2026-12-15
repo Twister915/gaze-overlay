@@ -30,6 +30,8 @@ pub(crate) struct Sim {
     blink_prob: f32,
     /// Render no face at all (user away / camera covered).
     away: bool,
+    /// Render no face for this many more frames.
+    away_frames: u32,
 }
 
 impl Sim {
@@ -37,7 +39,7 @@ impl Sim {
         let scene = Scene::webcam_480p();
         let mut rng = Rng::new(seed);
         let phase = [0; 6].map(|_| rng.range(0.0, std::f32::consts::TAU));
-        Self { scene, base: FaceParams::default(), opts: scene.render_options(3.0), rng, t: 100.0, phase, blink_left: 0, blink_prob: 0.0, away: false }
+        Self { scene, base: FaceParams::default(), opts: scene.render_options(3.0), rng, t: 100.0, phase, blink_left: 0, blink_prob: 0.0, away: false, away_frames: 0 }
     }
 
     fn head(&self, target: [f32; 2]) -> HeadPose {
@@ -55,10 +57,11 @@ impl Sim {
     }
 
     /// The next frame (30 fps) looking at `target`, with the detector's box for it.
-    fn next(&mut self, target: [f32; 2]) -> (GrayImage, Option<FaceBox>, f64) {
+    pub(crate) fn next(&mut self, target: [f32; 2]) -> (GrayImage, Option<FaceBox>, f64) {
         let t = self.t;
         self.t += 1.0 / 30.0;
-        if self.away {
+        if self.away || self.away_frames > 0 {
+            self.away_frames = self.away_frames.saturating_sub(1);
             let [w, h] = self.scene.image_size;
             return (GrayImage { width: w, height: h, data: vec![90; (w * h) as usize] }, None, t);
         }
@@ -108,16 +111,33 @@ fn run_calibration(p: &mut Pipeline, sim: &mut Sim, seed: u64, cancel_at: impl F
 }
 
 /// Shows the intro and every dot of a run already begun (`begin_calibration`), feeding the
-/// pipeline the user's view. `Some(Ok(()))` = ready to fit, `Some(Err(_))` = early failure (run
-/// cancelled), `None` = cancelled by `cancel_at`.
-pub(crate) fn run_dots(p: &mut Pipeline, sim: &mut Sim, seed: u64, mut cancel_at: impl FnMut(&CalibrationFlow) -> bool) -> Option<Result<(), String>> {
+/// pipeline the user's view, with the first dot waiting for the head reference like the app.
+/// `Some(Ok(()))` = ready to fit, `Some(Err(_))` = early failure (run cancelled), `None` =
+/// cancelled by `cancel_at`.
+pub(crate) fn run_dots(p: &mut Pipeline, sim: &mut Sim, seed: u64, cancel_at: impl FnMut(&CalibrationFlow) -> bool) -> Option<Result<(), String>> {
+    run_dots_logged(p, sim, seed, cancel_at, &mut Vec::new())
+}
+
+/// [`run_dots`], also logging the flow phase of every frame.
+fn run_dots_logged(
+    p: &mut Pipeline,
+    sim: &mut Sim,
+    seed: u64,
+    mut cancel_at: impl FnMut(&CalibrationFlow) -> bool,
+    phases: &mut Vec<crate::calibration::Phase>,
+) -> Option<Result<(), String>> {
     let cfg = Config::default();
     let targets = calibration_targets(cfg.calibration.points, cfg.calibration.margin, seed);
     assert_eq!(targets.len(), 13);
-    let mut flow = CalibrationFlow::new(targets, CalibrationTimings::from_config(&cfg.calibration), sim.t);
+    let mut flow = CalibrationFlow::new(targets, CalibrationTimings::from_config(&cfg.calibration), sim.t)
+        .with_reference_wait(crate::messages::no_eyes(&p.config().preview_key), !p.config().abort_without_eyes);
     sim.blink_prob = 0.02;
     loop {
         let now = sim.t;
+        // What the app does on every poll: the backend's level signal ends the wait.
+        if flow.is_waiting_for_reference() && p.has_reference() {
+            assert!(flow.reference_ready(now));
+        }
         for a in flow.update(now) {
             match a {
                 CalibrationAction::BeginTarget { index, pos } => p.begin_target(index, pos),
@@ -128,9 +148,15 @@ pub(crate) fn run_dots(p: &mut Pipeline, sim: &mut Sim, seed: u64, mut cancel_at
                     }
                 }
                 CalibrationAction::Finish => return Some(Ok(())),
+                CalibrationAction::StartReference => p.begin_reference(),
+                CalibrationAction::CancelBackend => {
+                    p.cancel_calibration();
+                    return Some(Err(flow.result().cloned().expect("a reason").expect_err("a failure")));
+                }
                 CalibrationAction::Closed => unreachable!(),
             }
         }
+        phases.push(flow.phase());
         if cancel_at(&flow) {
             for a in flow.cancel(now) {
                 if let CalibrationAction::EndTarget { index } = a {
@@ -298,4 +324,76 @@ fn calibration_end_to_end_on_synthetic_video() {
     sim.away = false;
     assert!(p.is_calibrated());
     assert_accurate(&evaluate(&mut p, &mut sim, 4, 30), "after a failed fit");
+}
+
+/// The first dot holds until the head reference is captured (the first live run gave up after
+/// one second), gives up only after `reference_timeout_seconds`, and never gives up in
+/// raw-recording runs.
+#[test]
+fn first_dot_waits_for_the_head_reference() {
+    use crate::calibration::Phase;
+    let waited = |phases: &[Phase]| phases.iter().filter(|p| **p == Phase::WaitReference).count();
+    let fps = 30.0;
+    let timings = CalibrationTimings::from_config(&Config::default().calibration);
+    let mut sim = Sim::new(21);
+    let mut p = new_pipeline();
+    for _ in 0..30 {
+        sim.feed(&mut p, [0.5, 0.5]);
+    }
+
+    // (a) Face in view: the reference arrives quickly and the run completes.
+    p.begin_calibration();
+    let mut phases = Vec::new();
+    assert_eq!(run_dots_logged(&mut p, &mut sim, 1, |_| false, &mut phases), Some(Ok(())));
+    let w = waited(&phases);
+    eprintln!("reference wait with the face in view: {w} frames");
+    assert!((1..30).contains(&w), "{w} frames waiting");
+    assert!(p.finish_calibration().is_ok());
+    assert!(p.commit_calibration());
+
+    // (b) The face shows up 4 s into the wait: the dot is still there and the run completes.
+    let before_wait = ((timings.intro + timings.travel) * fps) as u32;
+    sim.away_frames = before_wait + 120;
+    p.begin_calibration();
+    phases.clear();
+    assert_eq!(run_dots_logged(&mut p, &mut sim, 2, |_| false, &mut phases), Some(Ok(())));
+    let w = waited(&phases);
+    eprintln!("reference wait with the face arriving late: {w} frames");
+    assert!((110..300).contains(&w), "{w} frames waiting");
+    let collected = |phases: &[Phase]| {
+        let mut dots: Vec<usize> = phases.iter().filter_map(|p| if let Phase::Collect(i) = p { Some(*i) } else { None }).collect();
+        dots.dedup();
+        dots.len()
+    };
+    assert_eq!(collected(&phases), 13);
+    assert!(p.finish_calibration().is_ok(), "a late reference is as good as an early one");
+    assert!(p.commit_calibration());
+
+    // (c) Never: the run gives up after the timeout with the no-eyes message; the previous
+    // calibration stays.
+    sim.away = true;
+    p.begin_calibration();
+    phases.clear();
+    let msg = run_dots_logged(&mut p, &mut sim, 3, |_| false, &mut phases).expect("ends").expect_err("no eyes");
+    assert!(msg.starts_with("Couldn't find your eyes") && msg.contains("Ctrl+Alt+P"), "{msg}");
+    let w = waited(&phases) as f64;
+    assert!((w - timings.reference_timeout * fps).abs() <= 2.0, "{w} frames waiting");
+    assert_eq!(collected(&phases), 0);
+    assert!(p.is_calibrated() && !p.is_calibrating());
+
+    // (d) Cancelled while waiting: nothing was collected, the previous calibration stays.
+    p.begin_calibration();
+    phases.clear();
+    assert_eq!(run_dots_logged(&mut p, &mut sim, 4, |f| f.is_waiting_for_reference(), &mut phases), None);
+    assert!(p.is_calibrated() && !p.is_calibrating());
+
+    // (e) Raw-recording runs show every dot without a reference; the fit fails at the end.
+    let mut raw = Pipeline::new(PipelineConfig { abort_without_eyes: false, ..PipelineConfig::default() }, MONITOR);
+    raw.set_camera(CAMERA);
+    raw.begin_calibration();
+    phases.clear();
+    assert_eq!(run_dots_logged(&mut raw, &mut sim, 5, |_| false, &mut phases), Some(Ok(())));
+    assert_eq!(collected(&phases), 13);
+    let err = raw.finish_calibration().expect_err("no eyes, no fit");
+    assert!(err.starts_with("Couldn't find your eyes"), "{err}");
 }

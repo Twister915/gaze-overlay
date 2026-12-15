@@ -47,11 +47,23 @@
 //! begin_calibration()
 //!   for each target i (first is the screen centre):
 //!       ... travel/settle phase: target moving, eyes settling, do NOT sample ...
+//!       [i == 0 only] begin_reference()   // the centre dot has settled: (re)capture the head
+//!                                         // reference; the dot waits until poll() reports
+//!                                         // BackendUpdate::reference_ready, then settles again
 //!       begin_target(i, pos)   // collect samples for target i from now
 //!       end_target(i)          // stop collecting for target i
 //! finish_calibration()         // fit the model; report the result via poll()
 //!   ... BackendUpdate::calibration_result = Some(Ok(summary) | Err(reason)) ...
 //! ```
+//!
+//! `begin_reference()` returns `false` when the backend has no such step (the default); the
+//! shell then does not wait. If the reference does not arrive within
+//! `calibration.reference_timeout_seconds` the shell shows [`crate::messages::no_eyes`] and
+//! calls `cancel_calibration()`, unless the backend keeps runs going regardless
+//! ([`GazeBackend::raw_recording`]), in which case every dot is shown in full anyway.
+//!
+//! Alongside these calls the shell reports every screen change through
+//! [`GazeBackend::calibration_stage`] (default: ignored), for backends that label recordings.
 //!
 //! `cancel_calibration()` may come at any point after `begin_calibration()`, including while a
 //! target is open (the shell calls `end_target` first) or while a result is being computed
@@ -318,12 +330,86 @@ pub struct BackendUpdate {
     pub preview: Option<PreviewFrame>,
     /// Result of the last `finish_calibration`, delivered exactly once.
     pub calibration_result: Option<Result<CalibrationSummary, String>>,
+    /// The head reference requested by the latest [`GazeBackend::begin_reference`] of the
+    /// current run has been captured. A level, not an event: keep reporting `true` until the run
+    /// ends or the reference is requested again.
+    pub reference_ready: bool,
 }
 
 impl BackendUpdate {
     /// An update carrying only a status.
     pub fn status(status: BackendStatus) -> Self {
-        Self { estimates: Vec::new(), status, preview: None, calibration_result: None }
+        Self { estimates: Vec::new(), status, preview: None, calibration_result: None, reference_ready: false }
+    }
+}
+
+/// What the calibration screen shows, reported through [`GazeBackend::calibration_stage`]
+/// whenever it changes. Positions are normalized to the target monitor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CalibrationStage {
+    /// The instructions card. Carries the run's plan.
+    Intro {
+        /// Dot positions in presentation order.
+        targets: Vec<[f32; 2]>,
+        /// Seconds the instructions are shown.
+        intro_seconds: f64,
+        /// Seconds each dot moves/settles before collecting.
+        travel_seconds: f64,
+        /// Seconds each dot collects.
+        collect_seconds: f64,
+        /// Longest wait for the head reference at the first dot.
+        reference_timeout_seconds: f64,
+    },
+    /// Dot `index` is moving to `pos` and settling (no samples).
+    Travel {
+        /// Dot index.
+        index: usize,
+        /// Where it is going.
+        pos: [f32; 2],
+    },
+    /// The first dot waits for the head reference.
+    WaitReference {
+        /// Dot index (0).
+        index: usize,
+        /// Its position.
+        pos: [f32; 2],
+    },
+    /// Dot `index` collects samples.
+    Collect {
+        /// Dot index.
+        index: usize,
+        /// Its position.
+        pos: [f32; 2],
+    },
+    /// Waiting for the fit.
+    Computing,
+    /// The result card (success or failure).
+    Result,
+    /// The calibration screen closed (finished or cancelled).
+    Closed,
+}
+
+impl CalibrationStage {
+    /// Short label for logs and CSV files: `intro`, `travel`, `wait_reference`, `collect`,
+    /// `computing`, `result` or `closed`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Intro { .. } => "intro",
+            Self::Travel { .. } => "travel",
+            Self::WaitReference { .. } => "wait_reference",
+            Self::Collect { .. } => "collect",
+            Self::Computing => "computing",
+            Self::Result => "result",
+            Self::Closed => "closed",
+        }
+    }
+
+    /// The dot shown, if any.
+    pub fn target(&self) -> Option<(usize, [f32; 2])> {
+        match *self {
+            Self::Travel { index, pos } | Self::WaitReference { index, pos } | Self::Collect { index, pos } => Some((index, pos)),
+            _ => None,
+        }
     }
 }
 
@@ -426,6 +512,26 @@ pub trait GazeBackend: Send {
     /// A calibration run starts (intro text is showing).
     fn begin_calibration(&mut self);
 
+    /// The first (centre) dot has settled: (re)start capturing the head reference and report
+    /// [`BackendUpdate::reference_ready`] once it is captured. Returns `false` if this backend
+    /// has no such step (the default), so the shell does not wait.
+    fn begin_reference(&mut self) -> bool {
+        false
+    }
+
+    /// The calibration screen changed (see [`CalibrationStage`]). Purely informational; the
+    /// protocol calls above are what matter. Default: ignored.
+    fn calibration_stage(&mut self, stage: &CalibrationStage) {
+        let _ = stage;
+    }
+
+    /// The folder raw camera recordings go to, when raw recording is on. Calibration runs then
+    /// never stop early: every dot is shown in full even without a head reference. Default:
+    /// `None`.
+    fn raw_recording(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Start collecting samples for target `index` at normalized `pos`.
     fn begin_target(&mut self, index: usize, pos: [f32; 2]);
 
@@ -488,6 +594,29 @@ impl GazeBackend for UnavailableBackend {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn calibration_stage_labels_and_targets() {
+        let intro = CalibrationStage::Intro { targets: vec![[0.5, 0.5]], intro_seconds: 4.0, travel_seconds: 0.8, collect_seconds: 1.0, reference_timeout_seconds: 10.0 };
+        let cases = [
+            (intro, "intro", None),
+            (CalibrationStage::Travel { index: 2, pos: [0.1, 0.9] }, "travel", Some((2, [0.1, 0.9]))),
+            (CalibrationStage::WaitReference { index: 0, pos: [0.5, 0.5] }, "wait_reference", Some((0, [0.5, 0.5]))),
+            (CalibrationStage::Collect { index: 3, pos: [0.9, 0.1] }, "collect", Some((3, [0.9, 0.1]))),
+            (CalibrationStage::Computing, "computing", None),
+            (CalibrationStage::Result, "result", None),
+            (CalibrationStage::Closed, "closed", None),
+        ];
+        for (stage, label, target) in cases {
+            assert_eq!((stage.label(), stage.target()), (label, target), "{stage:?}");
+        }
+        // The protocol additions default to "no head reference, no raw recording".
+        let mut b = UnavailableBackend::new("test");
+        assert!(!b.begin_reference());
+        b.calibration_stage(&CalibrationStage::Computing);
+        assert!(b.raw_recording().is_none());
+        assert!(!BackendUpdate::status(BackendStatus::Tracking).reference_ready);
+    }
 
     #[test]
     fn waker_coalesces_until_acknowledged() {

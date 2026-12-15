@@ -77,7 +77,8 @@ fn offscreen_heatmap_render_pixels() {
         time: 0.0,
         heat_update: Some(HeatInput { decay: 1.0, splats: &[splat] }),
         heat_visible: true,
-        composite: CompositeSettings { opacity: 1.0, threshold: 0.06, softness: 0.12, saturation: 1.0 },
+        // Tone-mapping scale 0.1: the peak of ~1 maps to ~0.91, near the top of the colormap.
+        composite: CompositeSettings { opacity: 1.0, threshold: 0.06, softness: 0.12, saturation: 0.1 },
         ui: &ui,
     };
     let mut enc = device.create_command_encoder(&Default::default());

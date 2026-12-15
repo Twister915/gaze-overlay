@@ -4,6 +4,8 @@
 //!   the best format for gaze tracking (≥ 1280x720 up to 1920x1080, ≥ 30 fps, decoding MJPG to
 //!   NV12 through the reader's video processing when needed) and delivers luminance-only
 //!   [`GrayImage`] frames ([`Frame`]) with monotonic timestamps. Frames are never mirrored.
+//!   On request ([`CameraRequest::capture_chroma`]) frames also carry the half-resolution colour
+//!   planes ([`ChromaPlanes`]).
 //! * **Face detection** — `Windows.Media.FaceAnalysis.FaceDetector` ([`FaceFinder`]): returns a
 //!   coarse [`FaceBox`] for the user's face in full-resolution pixel coordinates.
 //! * **Diagnostics** — [`write_pgm`] and [`capture_diagnostics`] (for a `--camera-test` flag).
@@ -88,11 +90,11 @@ mod format;
 
 pub use camera::{Camera, CameraInfo, CameraRequest, CaptureFormat, Frame, StopHandle};
 pub use clock::{clock_epoch, now_seconds, seconds_since_epoch};
-pub use convert::{bgr24_to_gray, bgra_to_gray, nv12_to_gray, uyvy_to_gray, yuy2_to_gray};
+pub use convert::{ChromaPlanes, bgr24_to_gray, bgra_to_gray, chroma_size, nv12_to_chroma, nv12_to_gray, uyvy_to_gray, yuy2_to_gray};
 pub use device::{CameraDevice, DeviceSelector, list_cameras, select_device};
 pub use diag::{
-    DiagnosticsOptions, DiagnosticsReport, FaceDetectionStatus, TimingStats, capture_diagnostics, encode_pgm,
-    mean_brightness, write_pgm,
+    DiagnosticsOptions, DiagnosticsReport, FaceDetectionStatus, FormatGroup, TimingStats, capture_diagnostics, count_skipped,
+    encode_pgm, group_formats, mean_brightness, rate_from_samples, summarize_formats, write_pgm,
 };
 pub use error::{CAMERA_PRIVACY_SETTING, CaptureError, ConvertError};
 pub use face::{

@@ -31,6 +31,9 @@ pub struct Cli {
     pub config: Option<PathBuf>,
     /// `--record <DIR>`: record calibrations for offline diagnosis (overrides `[debug] record_dir`).
     pub record: Option<PathBuf>,
+    /// `--record-raw <DIR>`: save every camera frame (luma and chroma) of each calibration run
+    /// into DIR (overrides `[debug] record_raw_dir`; takes precedence over `--record`).
+    pub record_raw: Option<PathBuf>,
     /// `--save-frame <FILE>`: with `--camera-test`, save the first frame (and the last one with a
     /// face, `-face` suffix) as PGM.
     pub save_frame: Option<PathBuf>,
@@ -48,10 +51,13 @@ OPTIONS:
     --config <PATH>     Use this config file instead of %APPDATA%\\gaze-overlay\\config.toml
     --list-monitors     Print monitor indices for [overlay] monitor = N, then exit
     --list-cameras      Print available cameras, then exit
-    --camera-test       Run a 2-second camera + face-detection check, then exit
+    --camera-test       Run a ~5-second camera + face-detection check, then exit
     --save-frame <FILE> With --camera-test: also save a camera frame as FILE (PGM image)
     --record <DIR>      Record each calibration and the 30 s after it into DIR
                         (CSV + PGM frames) for offline diagnosis
+    --record-raw <DIR>  Save EVERY camera frame of each calibration run (gray + colour
+                        planes, CSV, metadata) into a new folder in DIR; the run never
+                        stops early. Capped at 2.5 GB per run. For offline replay.
     -h, --help          Print this help
     -V, --version       Print the version
 
@@ -88,18 +94,19 @@ where
     let mut it = args.into_iter().map(Into::into);
     while let Some(arg) = it.next() {
         if let Some((flag, value)) = arg.split_once('=')
-            && matches!(flag, "--record" | "--save-frame")
+            && matches!(flag, "--record" | "--record-raw" | "--save-frame")
         {
             let p = path_arg(flag, Some(value.to_string()))?;
-            if flag == "--record" {
-                cli.record = Some(p);
-            } else {
-                cli.save_frame = Some(p);
+            match flag {
+                "--record" => cli.record = Some(p),
+                "--record-raw" => cli.record_raw = Some(p),
+                _ => cli.save_frame = Some(p),
             }
             continue;
         }
         match arg.as_str() {
             "--record" => cli.record = Some(path_arg("--record", it.next())?),
+            "--record-raw" => cli.record_raw = Some(path_arg("--record-raw", it.next())?),
             "--save-frame" => cli.save_frame = Some(path_arg("--save-frame", it.next())?),
             "-h" | "--help" | "/?" => set_command(&mut cli, Command::Help, &arg)?,
             "-V" | "--version" => set_command(&mut cli, Command::Version, &arg)?,
@@ -159,6 +166,13 @@ mod tests {
         assert!(parse_args(["--record"]).is_err());
         assert!(parse_args(["--record", "--simulate"]).is_err());
         assert!(parse_args(["--save-frame="]).is_err());
+        let c = parse_args(["--record-raw", "D:\\raw frames"]).unwrap();
+        assert_eq!((c.command, c.record_raw, c.record), (Command::Run, Some(PathBuf::from("D:\\raw frames")), None));
+        assert_eq!(parse_args(["--record-raw=D:\\r"]).unwrap().record_raw, Some(PathBuf::from("D:\\r")));
+        assert!(parse_args(["--record-raw"]).is_err());
+        assert!(parse_args(["--record-raw", "--simulate"]).is_err());
+        assert!(parse_args(["--record-raw="]).is_err());
+        assert!(HELP.contains("--record-raw <DIR>"));
     }
 
     #[test]

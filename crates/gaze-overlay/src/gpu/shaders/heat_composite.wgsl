@@ -95,7 +95,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (ramp <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    let v = clamp(d / params.saturation, 0.0, 1.0);
+    // Tone map (heatmap::tone_map): steep for short glances, never clips for long stares.
+    let v = clamp(d / (d + params.saturation), 0.0, 1.0);
     let rgb = lut_color(v);
     let n = (hash2(in.pos.xy) - 0.5) * params.dither;
     let a = clamp(params.opacity * ramp * mix(0.55, 1.0, v) + n, 0.0, 1.0);

@@ -26,12 +26,12 @@ use std::time::Duration;
 
 use gaze_types::GazeEstimate;
 
-use crate::backend::{BackendStatus, BackendUpdate, GazeBackend, PreviewMarker, ShellClock, UiWaker};
+use crate::backend::{BackendStatus, BackendUpdate, CalibrationStage, GazeBackend, PreviewMarker, ShellClock, UiWaker};
 use crate::calibration::{CalibrationAction, CalibrationFlow, CalibrationTimings, Phase, calibration_targets};
 use crate::config::{Config, LoadedConfig};
 use crate::gpu::renderer::{FrameStatus, GpuError, GpuOptions, Renderer};
 use crate::gpu::scene::{CompositeSettings, FrameInput, HeatInput};
-use crate::heatmap::{DensityBound, SampleClock, SplatParams, SplatSettings, decay_factor, splat_from_estimate};
+use crate::heatmap::{DensityBound, SampleClock, SplatParams, SplatSettings, decay_factor, splat_from_estimate, tone_scale};
 use crate::hotkey::Hotkey;
 use crate::platform::hotkeys::{HotkeyRegistry, ids};
 use crate::platform::monitor::{self, MonitorInfo};
@@ -175,6 +175,10 @@ pub struct App {
     calibration: Option<CalibrationFlow>,
     calibration_runs: u64,
     awaiting_result: bool,
+    /// Stage last reported to the backend (`calibration_stage`).
+    stage_sent: Option<CalibrationStage>,
+    /// "Recording raw frames to ..." while raw recording is on.
+    recording_notice: Option<String>,
 
     pending: Vec<SplatParams>,
     sample_clock: SampleClock,
@@ -255,6 +259,8 @@ impl App {
             calibration: None,
             calibration_runs: 0,
             awaiting_result: false,
+            stage_sent: None,
+            recording_notice: None,
             pending: Vec::new(),
             sample_clock: SampleClock::default(),
             bound: DensityBound::default(),
@@ -307,6 +313,18 @@ impl App {
         if simulate {
             app.banners.push("Simulation: gaze follows the mouse", BannerKind::Info, now, BANNER_INFO, Some("mode"));
         }
+        if let Some(dir) = app.backend.raw_recording() {
+            let notice = format!("Recording raw frames to {}", dir.display());
+            tracing::info!("raw recording on: every camera frame of each calibration run goes to a new folder in {}", dir.display());
+            app.banners.push(
+                format!("Raw recording on: calibration runs save every camera frame to {}", dir.display()),
+                BannerKind::Warning,
+                now,
+                BANNER_ERROR,
+                Some("raw"),
+            );
+            app.recording_notice = Some(notice);
+        }
 
         let target = app.monitor.target();
         let waker = app.waker.clone();
@@ -318,6 +336,12 @@ impl App {
 
     fn now(&self) -> f64 {
         self.clock.now()
+    }
+
+    /// The overlay monitor's work area (without the taskbar) in overlay pixels.
+    fn work_area(&self) -> [f32; 4] {
+        let (r, w) = (self.monitor.rect, self.monitor.work);
+        ui::local_work_area([r.left, r.top, r.right, r.bottom], [w.left, w.top, w.right, w.bottom])
     }
 
     fn gpu_options(&self) -> GpuOptions {
@@ -634,9 +658,15 @@ impl App {
         self.calibration_runs += 1;
         let c = &self.cfg.calibration;
         let targets = calibration_targets(c.points, c.margin, self.calibration_runs);
+        // The first dot waits for the backend's head reference; a raw recording keeps going
+        // without one (every dot is shown, for the data).
+        let no_eyes = crate::messages::no_eyes(&self.cfg.hotkeys.toggle_preview.to_string());
+        let persistent = self.backend.raw_recording().is_some();
         self.backend.begin_calibration();
-        self.calibration = Some(CalibrationFlow::new(targets, CalibrationTimings::from_config(c), now));
+        self.calibration = Some(CalibrationFlow::new(targets, CalibrationTimings::from_config(c), now).with_reference_wait(no_eyes, persistent));
         self.awaiting_result = false;
+        self.stage_sent = None;
+        self.report_stage();
         if let Err(e) = self.hotkeys.register(ids::CANCEL, Hotkey::ESCAPE) {
             tracing::warn!("Esc hotkey unavailable during calibration ({e}); use {} to cancel", self.cfg.hotkeys.calibrate);
         }
@@ -686,6 +716,7 @@ impl App {
         }
         self.awaiting_result = false;
         self.calibration = None;
+        self.report_stage();
         self.sync_active();
         self.update_tooltip();
         self.dirty = true;
@@ -700,8 +731,39 @@ impl App {
                     self.awaiting_result = true;
                     self.backend.finish_calibration();
                 }
+                CalibrationAction::StartReference => {
+                    if !self.backend.begin_reference() {
+                        // A backend without a head reference: nothing to wait for.
+                        let now = self.now();
+                        if let Some(flow) = &mut self.calibration {
+                            flow.reference_ready(now);
+                        }
+                    }
+                }
+                CalibrationAction::CancelBackend => {
+                    // The first dot gave up waiting for the eyes: the run is over.
+                    if let Some(Err(e)) = self.calibration.as_ref().and_then(|f| f.result()) {
+                        tracing::warn!("calibration: {e}");
+                    }
+                    self.backend.cancel_calibration();
+                }
                 CalibrationAction::Closed => self.hotkeys.unregister(ids::CANCEL),
             }
+        }
+        self.report_stage();
+    }
+
+    /// Tells the backend when the calibration screen changes (raw recordings label frames
+    /// with it). Once per change.
+    fn report_stage(&mut self) {
+        let stage = self.calibration.as_ref().map_or(CalibrationStage::Closed, CalibrationFlow::stage);
+        if self.stage_sent.as_ref() != Some(&stage) {
+            if stage == CalibrationStage::Closed && self.stage_sent.is_none() {
+                // Nothing was ever reported: nothing to close.
+                return;
+            }
+            self.backend.calibration_stage(&stage);
+            self.stage_sent = (stage != CalibrationStage::Closed).then_some(stage);
         }
     }
 
@@ -732,6 +794,7 @@ impl App {
         }
         if finished {
             self.calibration = None;
+            self.report_stage();
             self.sync_active();
             self.update_tooltip();
             self.dirty = true;
@@ -746,12 +809,21 @@ impl App {
             self.dirty = true;
         }
         self.check_pending_calibration(now);
+        if u.reference_ready
+            && let Some(flow) = &mut self.calibration
+            && flow.is_waiting_for_reference()
+            && flow.reference_ready(now)
+        {
+            tracing::info!("calibration: eyes found, starting the first dot");
+            self.report_stage();
+            self.dirty = true;
+        }
         if let Some(r) = u.calibration_result {
             let mut early_fail = Vec::new();
             let delivered = match &mut self.calibration {
                 Some(flow) if self.awaiting_result => flow.deliver_result(r.clone(), now),
                 // The backend gave up while dots were still shown (e.g. eyes never found).
-                Some(flow) if !self.awaiting_result && matches!(flow.phase(), Phase::Intro | Phase::Travel(_) | Phase::Collect(_)) => {
+                Some(flow) if !self.awaiting_result && matches!(flow.phase(), Phase::Intro | Phase::Travel(_) | Phase::WaitReference | Phase::Collect(_)) => {
                     match &r {
                         Err(e) => {
                             early_fail = flow.fail(e.clone(), now);
@@ -906,6 +978,7 @@ impl App {
     }
 
     fn render(&mut self, now: f64, heat_live: bool, ring: bool) {
+        let work_area = self.work_area();
         let Some(g) = &mut self.gpu else { return };
         self.dirty = false;
         self.banner_rev_drawn = self.banners.revision();
@@ -934,6 +1007,9 @@ impl App {
             cancel_hint: &cancel_hint,
             gaze_ring: if ring { self.last_gaze.as_ref().map(|(e, _)| e.pos) } else { None },
             preview: self.preview_enabled.then_some(PreviewUi { image_size: preview_size, markers: &self.preview_markers, status: &status_text }),
+            work_area,
+            preview_height: self.cfg.overlay.preview_height,
+            recording: self.recording_notice.as_deref(),
         };
         let items = {
             let mut m = g.renderer.text_measurer();
@@ -944,7 +1020,12 @@ impl App {
             time: now as f32,
             heat_update: heat_update.map(|decay| HeatInput { decay, splats: &self.pending }),
             heat_visible: self.heat_enabled && self.calibration.is_none() && self.bound.may_exceed(h.threshold),
-            composite: CompositeSettings { opacity: self.cfg.overlay.opacity, threshold: h.threshold, softness: h.softness, saturation: h.intensity },
+            composite: CompositeSettings {
+                opacity: self.cfg.overlay.opacity,
+                threshold: h.threshold,
+                softness: h.softness,
+                saturation: tone_scale(h.intensity, h.decay_seconds, h.fixation_seconds),
+            },
             ui: &items,
         };
         let status = g.renderer.render(&frame);

@@ -267,6 +267,13 @@ pub struct UiState<'a> {
     pub gaze_ring: Option<[f32; 2]>,
     /// Camera preview, if enabled.
     pub preview: Option<PreviewUi<'a>>,
+    /// The monitor's work area in overlay pixels (see [`local_work_area`]); the preview stays
+    /// inside it, clear of the taskbar.
+    pub work_area: [f32; 4],
+    /// Preview height as a fraction of the monitor height.
+    pub preview_height: f32,
+    /// Raw recording notice (where frames go), shown during calibration.
+    pub recording: Option<&'a str>,
 }
 
 impl UiState<'_> {
@@ -279,6 +286,8 @@ impl UiState<'_> {
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const PANEL: [f32; 4] = [0.05, 0.05, 0.07, 0.82];
 const ACCENT: [f32; 4] = [0.35, 0.85, 1.0, 0.95];
+/// Period of the first dot's pulse while it waits for the eyes (s).
+const WAIT_PULSE_SECONDS: f64 = 1.6;
 
 fn with_alpha(c: [f32; 4], a: f32) -> [f32; 4] {
     [c[0], c[1], c[2], c[3] * a.clamp(0.0, 1.0)]
@@ -314,17 +323,49 @@ pub fn stack_layout(screen_w: f32, top: f32, sizes: &[(f32, f32)], spacing: f32)
         .collect()
 }
 
-/// Bottom-right preview panel for an image of `img` size (4:3 if unknown).
-pub fn preview_rect(screen: [f32; 2], scale: f32, img: Option<(u32, u32)>) -> [f32; 4] {
+/// The monitor's work area (`work`, excluding the taskbar and docked bars) in overlay-local
+/// pixels, given the monitor rectangle `rect`; both are `[left, top, right, bottom]` in
+/// virtual-desktop pixels. Falls back to the whole overlay when the work area is missing or
+/// does not overlap it.
+pub fn local_work_area(rect: [i32; 4], work: [i32; 4]) -> [f32; 4] {
+    let full = [0.0, 0.0, (rect[2] as f32 - rect[0] as f32).max(0.0), (rect[3] as f32 - rect[1] as f32).max(0.0)];
+    let x0 = work[0].max(rect[0]);
+    let y0 = work[1].max(rect[1]);
+    let x1 = work[2].min(rect[2]);
+    let y1 = work[3].min(rect[3]);
+    if x1 - x0 < 64 || y1 - y0 < 64 {
+        return full;
+    }
+    [(x0 - rect[0]) as f32, (y0 - rect[1]) as f32, (x1 - rect[0]) as f32, (y1 - rect[1]) as f32]
+}
+
+/// Widest the preview gets, as a fraction of the work-area width.
+pub const PREVIEW_MAX_WIDTH: f32 = 0.45;
+/// Gap between the preview image and its readout line (logical pixels).
+pub const PREVIEW_TEXT_GAP: f32 = 6.0;
+
+/// The preview image rectangle: bottom-right of the work area `area` (overlay-local pixels,
+/// see [`local_work_area`]), `height_frac` of the monitor height `screen_h` tall at the
+/// image's aspect (4:3 until a frame arrives), at most [`PREVIEW_MAX_WIDTH`] of the work area
+/// wide, and with `text_h` pixels kept free below it (plus the margin) for the readout.
+pub fn preview_rect(area: [f32; 4], screen_h: f32, scale: f32, height_frac: f32, img: Option<(u32, u32)>, text_h: f32) -> [f32; 4] {
     let margin = (24.0 * scale).round();
-    let w = (320.0 * scale).min(screen[0] * 0.3).max(64.0).round();
+    let gap = (PREVIEW_TEXT_GAP * scale).round();
     let aspect = match img {
-        Some((iw, ih)) if iw > 0 && ih > 0 => ih as f32 / iw as f32,
-        _ => 0.75,
+        Some((iw, ih)) if iw > 0 && ih > 0 => iw as f32 / ih as f32,
+        _ => 4.0 / 3.0,
     };
-    let h = (w * aspect).min(screen[1] * 0.5).round();
-    let x1 = screen[0] - margin;
-    let y1 = screen[1] - margin - (28.0 * scale).round(); // leave room for the status line
+    let area_w = (area[2] - area[0]).max(1.0);
+    let area_h = (area[3] - area[1]).max(1.0);
+    let frac = if height_frac.is_finite() { height_frac.clamp(0.05, 0.9) } else { 0.25 };
+    let text_h = if text_h.is_finite() { text_h.max(0.0) } else { 0.0 };
+    let mut h = frac * screen_h.max(1.0);
+    // Never wider than allowed, and the image plus its readout always fit the work area.
+    h = h.min(area_w * PREVIEW_MAX_WIDTH / aspect).min(area_h - 2.0 * margin - gap - text_h).max(32.0);
+    let w = (h * aspect).round();
+    let h = h.round();
+    let x1 = area[2] - margin;
+    let y1 = (area[3] - margin - gap - text_h).round();
     [x1 - w, y1 - h, x1, y1]
 }
 
@@ -357,8 +398,28 @@ pub fn build(state: &UiState<'_>, text: &mut dyn TextMeasurer) -> Vec<DrawItem> 
         build_calibration(state, view, text, &mut out);
     }
 
+    if calibrating && let Some(r) = state.recording {
+        build_recording_notice(state, r, text, &mut out);
+    }
+
     build_banners(state, text, &mut out);
     out
+}
+
+/// A small red-edged tag in the top-left corner of the work area: frames are being saved, and
+/// where. Compact, so it stays clear of the corner dot and of the centred banners.
+fn build_recording_notice(state: &UiState<'_>, notice: &str, text: &mut dyn TextMeasurer, out: &mut Vec<DrawItem>) {
+    let pad_x = state.px(10.0);
+    let pad_y = state.px(5.0);
+    let margin = state.px(10.0);
+    let key = TextKey::new(notice, state.px(14.0), false, (state.screen[0] * 0.3).max(200.0));
+    let Some((w, h)) = text.measure(&key).filter(|&(w, h)| w > 0 && h > 0) else { return };
+    let x0 = state.work_area[0] + margin;
+    let y0 = state.work_area[1] + margin;
+    let rect = [x0, y0, x0 + w as f32 + 2.0 * pad_x, y0 + h as f32 + 2.0 * pad_y];
+    out.push(DrawItem::Shape(Shape::round_rect(rect, state.px(8.0), PANEL)));
+    out.push(DrawItem::Shape(Shape::outline(rect, state.px(8.0), state.px(1.5), [1.0, 0.3, 0.25, 0.95])));
+    out.push(DrawItem::Text { key, pos: [x0 + pad_x, y0 + pad_y], color: WHITE });
 }
 
 fn text_item(text: &mut dyn TextMeasurer, key: TextKey, center_x: f32, top: f32, color: [f32; 4]) -> Option<(DrawItem, (u32, u32))> {
@@ -480,11 +541,27 @@ fn build_calibration(state: &UiState<'_>, view: &CalibrationView<'_>, text: &mut
             );
             card(state, text, "Calibration", &body, fade, center, out);
         }
-        CalibrationView::Target { index, total, pos, collecting, progress, travel } => {
+        CalibrationView::Target { index, total, pos, collecting, progress, travel, waiting } => {
             backdrop(1.0, out);
             let c = [(pos[0] * w).round(), (pos[1] * h).round()];
             let r0 = state.px(34.0);
             let r_end = state.px(9.0);
+            if *waiting {
+                // Holding until the eyes are found: a slow pulse, and no progress arc (it isn't
+                // filling yet).
+                let phase = (state.now * std::f64::consts::TAU / WAIT_PULSE_SECONDS).sin() as f32;
+                let a = 0.55 + 0.3 * phase;
+                let r = r0 + state.px(4.0) * phase;
+                out.push(DrawItem::Shape(Shape::ring(c, r, state.px(3.0), [1.0, 1.0, 1.0, a], 1.0, 0.0)));
+                out.push(DrawItem::Shape(Shape::disc(c, state.px(8.0), [0.0, 0.0, 0.0, 0.55])));
+                out.push(DrawItem::Shape(Shape::disc(c, state.px(5.0), WHITE)));
+                let label = format!("Finding your eyes... keep looking at the dot   ·   {} to cancel", state.cancel_hint);
+                let key = TextKey::new(label, state.px(17.0), false, w * 0.8);
+                if let Some((item, _)) = text_item(text, key, center[0], h - state.px(64.0), [1.0, 1.0, 1.0, 0.85]) {
+                    out.push(item);
+                }
+                return;
+            }
             if *collecting {
                 let k = ease_in_out(*progress);
                 let r = r0 + (r_end - r0) * k;
@@ -521,7 +598,16 @@ fn build_calibration(state: &UiState<'_>, view: &CalibrationView<'_>, text: &mut
 }
 
 fn build_preview(state: &UiState<'_>, p: &PreviewUi<'_>, text: &mut dyn TextMeasurer, out: &mut Vec<DrawItem>) {
-    let rect = preview_rect(state.screen, state.scale, p.image_size);
+    let layout = |text_h: f32| preview_rect(state.work_area, state.screen[1], state.scale, state.preview_height, p.image_size, text_h);
+    let status_key = |width: f32| TextKey::new(p.status, state.px(15.0), false, width);
+    // The readout wraps at the image width; reserve its height below the image (measured at
+    // the width without it, then again at the final width in case that is narrower).
+    let mut rect = layout(0.0);
+    let mut text_h = 0.0;
+    for _ in 0..2 {
+        text_h = text.measure(&status_key(rect[2] - rect[0])).map_or(0.0, |(_, h)| h as f32);
+        rect = layout(text_h);
+    }
     let border = state.px(2.0);
     let frame = [rect[0] - border, rect[1] - border, rect[2] + border, rect[3] + border];
     out.push(DrawItem::Shape(Shape::round_rect(frame, state.px(6.0), PANEL)));
@@ -553,8 +639,9 @@ fn build_preview(state: &UiState<'_>, p: &PreviewUi<'_>, text: &mut dyn TextMeas
             }
         }
     }
-    let key = TextKey::new(p.status, state.px(15.0), false, rect[2] - rect[0]);
-    if let Some((item, _)) = text_item(text, key, 0.5 * (rect[0] + rect[2]), rect[3] + state.px(6.0), [1.0, 1.0, 1.0, 0.85]) {
+    if text_h > 0.0
+        && let Some((item, _)) = text_item(text, status_key(rect[2] - rect[0]), 0.5 * (rect[0] + rect[2]), rect[3] + state.px(PREVIEW_TEXT_GAP), [1.0, 1.0, 1.0, 0.85])
+    {
         out.push(item);
     }
 }
@@ -588,6 +675,9 @@ pub(crate) mod tests {
             cancel_hint: "Esc",
             gaze_ring: None,
             preview: None,
+            work_area: [0.0, 0.0, 1920.0, 1080.0],
+            preview_height: 0.25,
+            recording: None,
         }
     }
 
@@ -632,14 +722,30 @@ pub(crate) mod tests {
 
     #[test]
     fn preview_rect_and_mapping() {
-        let r = preview_rect([1920.0, 1080.0], 1.0, Some((160, 120)));
+        // 1080p, taskbar 48 px at the bottom: a quarter of the monitor height, above the taskbar,
+        // with the readout line's 20 px (+ gap) kept free.
+        let area = [0.0, 0.0, 1920.0, 1032.0];
+        let r = preview_rect(area, 1080.0, 1.0, 0.25, Some((640, 480)), 20.0);
         assert_eq!(r[2], 1920.0 - 24.0);
-        assert!((r[2] - r[0] - 320.0).abs() < 0.5);
-        assert!((r[3] - r[1] - 240.0).abs() < 0.5);
-        assert!(r[3] <= 1080.0 - 24.0);
-        // HiDPI scales, but never exceeds 30% of the width.
-        let r2 = preview_rect([1280.0, 720.0], 2.0, None);
-        assert!(r2[2] - r2[0] <= 1280.0 * 0.3 + 0.5);
+        assert_eq!((r[2] - r[0], r[3] - r[1]), (360.0, 270.0));
+        assert_eq!(r[3], 1032.0 - 24.0 - 6.0 - 20.0);
+        // Configurable size; widescreen images keep their aspect.
+        let r = preview_rect(area, 1080.0, 1.0, 0.4, Some((1280, 720)), 20.0);
+        assert_eq!((r[2] - r[0], r[3] - r[1]), ((432.0f32 * 16.0 / 9.0).round(), 432.0));
+        // Never wider than PREVIEW_MAX_WIDTH of the work area, never taller than it allows.
+        let r = preview_rect([0.0, 0.0, 1280.0, 300.0], 720.0, 2.0, 0.6, None, 40.0);
+        assert!(r[2] - r[0] <= 1280.0 * PREVIEW_MAX_WIDTH + 0.5, "{r:?}");
+        assert!(r[1] >= 0.0 && r[3] + 12.0 + 40.0 <= 300.0 - 48.0 + 0.5, "{r:?}");
+        // Taskbar on the left: the work area starts at x = 60, the panel stays right-aligned.
+        let left_bar = local_work_area([1920, 0, 3840, 1080], [1980, 0, 3840, 1080]);
+        assert_eq!(left_bar, [60.0, 0.0, 1920.0, 1080.0]);
+        // Taskbar on top: the panel is still at the bottom, inside the work area.
+        let top_bar = local_work_area([0, 0, 2560, 1440], [0, 48, 2560, 1440]);
+        let r = preview_rect(top_bar, 1440.0, 1.0, 0.25, None, 20.0);
+        assert!(r[1] > 48.0 && r[3] <= 1440.0 - 24.0, "{r:?}");
+        // A missing or nonsense work area falls back to the whole overlay.
+        assert_eq!(local_work_area([0, 0, 1920, 1080], [0, 0, 0, 0]), [0.0, 0.0, 1920.0, 1080.0]);
+        assert_eq!(local_work_area([0, 0, 1920, 1080], [5000, 0, 6000, 1080]), [0.0, 0.0, 1920.0, 1080.0]);
         assert_eq!(map_to_preview([100.0, 200.0, 420.0, 440.0], (160, 120), [80.0, 60.0]), [260.0, 320.0]);
         assert_eq!(map_to_preview([100.0, 200.0, 420.0, 440.0], (160, 120), [0.0, 0.0]), [100.0, 200.0]);
     }
@@ -674,7 +780,7 @@ pub(crate) mod tests {
 
     #[test]
     fn calibration_target_draws_backdrop_and_target() {
-        let view = CalibrationView::Target { index: 2, total: 13, pos: [0.25, 0.75], collecting: true, progress: 0.5, travel: 1.0 };
+        let view = CalibrationView::Target { index: 2, total: 13, pos: [0.25, 0.75], collecting: true, progress: 0.5, travel: 1.0, waiting: false };
         let mut s = state(&[]);
         s.calibration = Some(view);
         s.gaze_ring = Some([0.5, 0.5]);
@@ -786,6 +892,75 @@ pub(crate) mod tests {
         let items = build(&s, &mut FakeText);
         assert!(!items.iter().any(|i| matches!(i, DrawItem::Preview { .. })));
         assert!(items.iter().any(|i| matches!(i, DrawItem::Text { key, .. } if key.text.starts_with("Waiting"))));
+    }
+
+    /// The live-run bug: the panel and its readout sat under the taskbar. Everything drawn for
+    /// the preview, including a long wrapped readout, now stays inside the work area.
+    #[test]
+    fn preview_and_readout_stay_inside_the_work_area() {
+        let long = "Tracking · face 0.92 · pupils L 0.81 R 0.77 · anchor ok · 30.0 fps · 2.1 ms per frame · head yaw 4.2 pitch -1.0";
+        for (work, scale) in [([0.0, 0.0, 1920.0, 1032.0], 1.0), ([0.0, 0.0, 3840.0, 2088.0], 2.0), ([0.0, 0.0, 1280.0, 400.0], 1.0)] {
+            let mut s = state(&[]);
+            s.screen = [work[2], work[3] + 48.0 * scale];
+            s.scale = scale;
+            s.work_area = work;
+            s.preview = Some(PreviewUi { image_size: Some((640, 480)), markers: &[], status: long });
+            let items = build(&s, &mut FakeText);
+            let mut seen_text = false;
+            for item in &items {
+                let r = match item {
+                    DrawItem::Shape(sh) => sh.rect,
+                    DrawItem::Preview { rect, .. } => *rect,
+                    DrawItem::Text { key, pos, .. } => {
+                        seen_text = true;
+                        let (w, h) = FakeText.measure(key).unwrap();
+                        [pos[0], pos[1], pos[0] + w as f32, pos[1] + h as f32]
+                    }
+                };
+                assert!(r[0] >= work[0] && r[1] >= work[1] && r[2] <= work[2] && r[3] <= work[3], "{item:?} outside {work:?}");
+            }
+            assert!(seen_text, "the readout is drawn");
+        }
+        // Larger than the old fixed 320x240 at the default size on 1080p and above.
+        let r = preview_rect([0.0, 0.0, 1920.0, 1032.0], 1080.0, 1.0, 0.25, Some((640, 480)), 20.0);
+        assert!(r[2] - r[0] > 320.0 && r[3] - r[1] > 240.0, "{r:?}");
+    }
+
+    #[test]
+    fn first_dot_waits_without_filling() {
+        let mut s = state(&[]);
+        s.calibration = Some(CalibrationView::Target { index: 0, total: 13, pos: [0.5, 0.5], collecting: false, progress: 0.0, travel: 1.0, waiting: true });
+        let mut radii = Vec::new();
+        for now in [10.0, 10.4, 10.8, 11.2] {
+            s.now = now;
+            let items = build(&s, &mut FakeText);
+            let rings: Vec<&Shape> = items.iter().filter_map(|i| if let DrawItem::Shape(s) = i { (s.kind == ShapeKind::Ring).then_some(s) } else { None }).collect();
+            // One full ring, no progress arc.
+            assert_eq!(rings.len(), 1);
+            assert_eq!(rings[0].progress, 1.0);
+            radii.push(rings[0].radius);
+            assert!(items.iter().any(|i| matches!(i, DrawItem::Text { key, .. } if key.text.starts_with("Finding your eyes") && key.text.contains("Esc to cancel"))));
+            assert!(!items.iter().any(|i| matches!(i, DrawItem::Text { key, .. } if key.text.starts_with("Point"))));
+        }
+        assert!(radii.iter().any(|&r| (r - radii[0]).abs() > 1.0), "it pulses: {radii:?}");
+    }
+
+    #[test]
+    fn raw_recording_notice_only_while_calibrating() {
+        let mut s = state(&[]);
+        s.work_area = [0.0, 40.0, 1920.0, 1080.0];
+        s.recording = Some("Recording raw frames to D:\\raw");
+        assert!(build(&s, &mut FakeText).is_empty(), "not between runs");
+        s.calibration = Some(CalibrationView::Intro { t: 0.5 });
+        let items = build(&s, &mut FakeText);
+        let pos = items
+            .iter()
+            .find_map(|i| match i {
+                DrawItem::Text { key, pos, .. } if key.text.starts_with("Recording raw frames to D:\\raw") => Some(*pos),
+                _ => None,
+            })
+            .expect("notice");
+        assert!(pos[0] < 100.0 && pos[1] >= 40.0 && pos[1] < 100.0, "{pos:?}");
     }
 
     #[test]

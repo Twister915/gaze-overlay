@@ -42,7 +42,8 @@ pub struct CompositeSettings {
     pub threshold: f32,
     /// Width of the soft ramp above the threshold.
     pub softness: f32,
-    /// Density mapped to the top of the colormap.
+    /// Tone-mapping scale: density `d` is drawn at colormap position `d / (d + saturation)`
+    /// (see [`crate::heatmap::tone_map`] and [`crate::heatmap::tone_scale`]).
     pub saturation: f32,
 }
 

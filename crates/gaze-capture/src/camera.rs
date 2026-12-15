@@ -22,7 +22,7 @@ use windows::core::Interface;
 
 use crate::clock::{TimestampMapper, backdate, clock_epoch, seconds_since_epoch};
 use crate::com::{ComApartment, MfRuntime};
-use crate::convert::{LumaLayout, PlaneLayout, luma_into};
+use crate::convert::{ChromaPlanes, LumaLayout, PlaneLayout, chroma_size, luma_into, nv12_chroma_into, nv12_uv_plane, packed422_chroma_into};
 use crate::device::{CameraDevice, DeviceSelector, enumerate, select_device};
 use crate::error::{CaptureError, ConvertError, win_err};
 use crate::format::{CapturePreference, NativeFormat, VideoSubtype, output_candidates, rank_formats};
@@ -53,6 +53,9 @@ pub struct CameraRequest {
     /// How long [`Camera::open`] waits for the device to start and deliver its first frame
     /// (some webcams need 1-3 s for auto-exposure before the first frame).
     pub open_timeout: Duration,
+    /// Also deliver the colour planes ([`Frame::chroma`]) where the output format has them
+    /// (NV12/NV21, YUY2/UYVY). Off by default: luma-only capture pays nothing for it.
+    pub capture_chroma: bool,
 }
 
 impl Default for CameraRequest {
@@ -61,6 +64,7 @@ impl Default for CameraRequest {
             device: DeviceSelector::First,
             preference: CapturePreference::default(),
             open_timeout: Duration::from_secs(10),
+            capture_chroma: false,
         }
     }
 }
@@ -137,6 +141,11 @@ pub struct Frame {
     /// Frames that arrived and were discarded (overwritten unread) since the previous
     /// [`Camera::next_frame`] / [`Camera::try_frame`] call returned a frame.
     pub dropped: u64,
+    /// Colour planes at 4:2:0 resolution, same visible area as `image`. Only when
+    /// [`CameraRequest::capture_chroma`] is set and the output format carries chroma: NV12/NV21
+    /// (de-interleaved UV plane) and YUY2/UYVY (row pairs averaged). `None` for RGB/L8/I420/YV12
+    /// outputs, an odd display-aperture offset, or a frame whose chroma could not be read.
+    pub chroma: Option<ChromaPlanes>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -603,6 +612,28 @@ struct Session {
     mapper: TimestampMapper,
     sequence: u64,
     conversion_failures: u32,
+    /// [`CameraRequest::capture_chroma`].
+    chroma: bool,
+    /// Chroma frames that could not be read (logged on the first and every 100th).
+    chroma_failures: u64,
+}
+
+/// The visible area's chroma from a locked buffer. `coded` locates the coded frame's top-left
+/// pixel (before the aperture crop). `Ok(None)` for formats without usable chroma.
+fn chroma_from(f: &OutputFormat, bytes: &[u8], coded: PlaneLayout) -> Result<Option<ChromaPlanes>, ConvertError> {
+    let (mut u, mut v) = (Vec::new(), Vec::new());
+    match (f.subtype, f.layout) {
+        (VideoSubtype::Nv12 | VideoSubtype::Nv21, LumaLayout::Planar8) => {
+            let uv = nv12_uv_plane(coded, f.coded_height, f.crop_x, f.crop_y)?;
+            nv12_chroma_into(bytes, f.width, f.height, uv, f.subtype == VideoSubtype::Nv21, &mut u, &mut v)?;
+        }
+        (_, LumaLayout::Yuyv | LumaLayout::Uyvy) => {
+            packed422_chroma_into(f.layout, bytes, f.width, f.height, visible_plane(coded, f)?, &mut u, &mut v)?;
+        }
+        _ => return Ok(None),
+    }
+    let (cw, ch) = chroma_size(f.width, f.height);
+    Ok(Some(ChromaPlanes { u: GrayImage { width: cw, height: ch, data: u }, v: GrayImage { width: cw, height: ch, data: v } }))
 }
 
 impl Session {
@@ -679,6 +710,8 @@ impl Session {
             mapper: TimestampMapper::default(),
             sequence: 0,
             conversion_failures: 0,
+            chroma: request.capture_chroma,
+            chroma_failures: 0,
         };
 
         // The first ReadSample starts the device; failures to start show up here.
@@ -760,19 +793,22 @@ impl Session {
         };
 
         self.sequence += 1;
-        if let Err(e) = self.sample_to_luma(&sample, buf) {
-            self.conversion_failures += 1;
-            if self.conversion_failures == 1 || self.conversion_failures.is_multiple_of(10) {
-                warn!("frame {} could not be converted ({e}); skipping", self.sequence);
+        let chroma = match self.sample_to_luma(&sample, buf) {
+            Ok(c) => c,
+            Err(e) => {
+                self.conversion_failures += 1;
+                if self.conversion_failures == 1 || self.conversion_failures.is_multiple_of(10) {
+                    warn!("frame {} could not be converted ({e}); skipping", self.sequence);
+                }
+                if self.conversion_failures >= MAX_CONVERSION_FAILURES {
+                    return Err(CaptureError::UnsupportedFormat(format!(
+                        "{} consecutive frames failed to convert from {}: {e}",
+                        self.conversion_failures, self.out.subtype
+                    )));
+                }
+                return Ok(None);
             }
-            if self.conversion_failures >= MAX_CONVERSION_FAILURES {
-                return Err(CaptureError::UnsupportedFormat(format!(
-                    "{} consecutive frames failed to convert from {}: {e}",
-                    self.conversion_failures, self.out.subtype
-                )));
-            }
-            return Ok(None);
-        }
+        };
         self.conversion_failures = 0;
 
         let arrival_s = seconds_since_epoch(arrived_at);
@@ -786,6 +822,7 @@ impl Session {
             device_time_hns: Some(timestamp),
             sequence: self.sequence,
             dropped: 0,
+            chroma,
         }))
     }
 
@@ -807,7 +844,38 @@ impl Session {
         Ok(())
     }
 
-    fn sample_to_luma(&self, sample: &IMFSample, out: &mut Vec<u8>) -> Result<(), CaptureError> {
+    /// Luma into `out`; also the chroma planes when requested (a chroma problem only drops the
+    /// chroma of this frame, never the frame).
+    fn sample_to_luma(&mut self, sample: &IMFSample, out: &mut Vec<u8>) -> Result<Option<ChromaPlanes>, CaptureError> {
+        let f = self.out;
+        let want_chroma = self.chroma;
+        let mut chroma_failures = self.chroma_failures;
+        let mut chroma = |bytes: &[u8], coded: PlaneLayout| -> Option<ChromaPlanes> {
+            if !want_chroma {
+                return None;
+            }
+            match chroma_from(&f, bytes, coded) {
+                Ok(c) => c,
+                Err(e) => {
+                    chroma_failures += 1;
+                    if chroma_failures == 1 || chroma_failures.is_multiple_of(100) {
+                        warn!("chroma of a {} frame could not be read ({e}); {chroma_failures} so far", f.subtype);
+                    }
+                    None
+                }
+            }
+        };
+        let result = self.sample_planes(sample, out, &mut chroma);
+        self.chroma_failures = chroma_failures;
+        result
+    }
+
+    fn sample_planes(
+        &self,
+        sample: &IMFSample,
+        out: &mut Vec<u8>,
+        chroma: &mut dyn FnMut(&[u8], PlaneLayout) -> Option<ChromaPlanes>,
+    ) -> Result<Option<ChromaPlanes>, CaptureError> {
         let f = self.out;
         // SAFETY: returns an AddRef'd buffer (the sample's own buffer if it has exactly one).
         let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(win_err("getting the frame buffer"))?;
@@ -826,13 +894,13 @@ impl Session {
                 if start.is_null() || (scan0 as usize) < (start as usize) {
                     return Err(ConvertError::InvalidOffset { offset: 0, stride: pitch as isize }.into());
                 }
-                let plane = PlaneLayout { offset: scan0 as usize - start as usize, stride: pitch as isize };
-                let plane = visible_plane(plane, &f)?;
+                let coded = PlaneLayout { offset: scan0 as usize - start as usize, stride: pitch as isize };
+                let plane = visible_plane(coded, &f)?;
                 // SAFETY: while locked, MF guarantees [start, start + len) is readable; `_unlock`
                 // outlives every use of the slice.
                 let bytes = unsafe { std::slice::from_raw_parts(start, len as usize) };
                 luma_into(f.layout, bytes, f.width, f.height, plane, out)?;
-                return Ok(());
+                return Ok(chroma(bytes, coded));
             }
             debug!("Lock2DSize failed; falling back to a contiguous lock");
         }
@@ -848,13 +916,13 @@ impl Session {
         }
         let stride = f.default_stride.map(|s| s as isize).unwrap_or_else(|| fallback_stride(&f));
         // The bottom-up offset depends on the coded (buffer) height, not the visible one.
-        let plane = PlaneLayout::from_stride(stride, f.coded_height)
+        let coded = PlaneLayout::from_stride(stride, f.coded_height)
             .ok_or(ConvertError::InvalidDimensions { width: f.coded_width, height: f.coded_height })?;
-        let plane = visible_plane(plane, &f)?;
+        let plane = visible_plane(coded, &f)?;
         // SAFETY: while locked, [ptr, ptr + cur_len) holds the valid data; `_unlock` outlives the slice.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
         luma_into(f.layout, bytes, f.width, f.height, plane, out)?;
-        Ok(())
+        Ok(chroma(bytes, coded))
     }
 }
 
@@ -1205,7 +1273,49 @@ mod tests {
             device_time_hns: None,
             sequence: seq,
             dropped: 0,
+            chroma: None,
         }
+    }
+
+    #[test]
+    fn chroma_follows_the_aperture_crop() {
+        // Coded NV12 4x4 (stride 4) with UV pairs (U = 100 + 10r + x, V = 200 + 10r + x); visible
+        // 2x2 at (2, 2) -> the chroma sample of UV row 1, pair 1.
+        let mut bytes = vec![7u8; 16];
+        for r in 0..2u8 {
+            for x in 0..2u8 {
+                bytes.extend([100 + 10 * r + x, 200 + 10 * r + x]);
+            }
+        }
+        let f = out_format(LumaLayout::Planar8, Some(Aperture { x: 2, y: 2, width: 2, height: 2 }), 4, 4);
+        let c = chroma_from(&f, &bytes, PlaneLayout { offset: 0, stride: 4 }).unwrap().unwrap();
+        assert_eq!((c.u.width, c.u.height, c.u.data.clone(), c.v.data.clone()), (1, 1, vec![111], vec![211]));
+        // Whole frame.
+        let f = out_format(LumaLayout::Planar8, None, 4, 4);
+        let c = chroma_from(&f, &bytes, PlaneLayout { offset: 0, stride: 4 }).unwrap().unwrap();
+        assert_eq!(c.u.data, vec![100, 101, 110, 111]);
+        // An odd crop offset cannot be honoured for chroma: an error (the frame keeps its luma).
+        let f = out_format(LumaLayout::Planar8, Some(Aperture { x: 1, y: 0, width: 2, height: 2 }), 4, 4);
+        assert!(chroma_from(&f, &bytes, PlaneLayout { offset: 0, stride: 4 }).is_err());
+        // A buffer holding only the luma rows: an error, not a panic.
+        let f = out_format(LumaLayout::Planar8, None, 4, 4);
+        assert!(chroma_from(&f, &bytes[..16], PlaneLayout { offset: 0, stride: 4 }).is_err());
+        // RGB outputs have no chroma to give.
+        let f = TypeInfo { subtype: VideoSubtype::Rgb32, width: 2, height: 2, fps_num: 30, fps_den: 1, stride: None, aperture: None }
+            .output(LumaLayout::Bgrx32);
+        assert_eq!(chroma_from(&f, &[0; 16], PlaneLayout { offset: 0, stride: 8 }).unwrap(), None);
+    }
+
+    #[test]
+    fn mailbox_reclaims_luma_buffers_of_frames_with_chroma() {
+        let shared = Arc::new(Shared::default());
+        let cam = camera_without_device(Arc::clone(&shared));
+        let mut f = frame(1);
+        f.chroma = Some(ChromaPlanes { u: GrayImage::new(1, 1), v: GrayImage::new(1, 1) });
+        assert!(shared.publish(f).is_none());
+        assert_eq!(shared.publish(frame(2)).map(|v| v.len()), Some(4));
+        assert_eq!(cam.try_frame().unwrap().unwrap().sequence, 2);
+        shared.finish();
     }
 
     fn camera_without_device(shared: Arc<Shared>) -> Camera {
@@ -1378,7 +1488,13 @@ mod tests {
     /// on a synthetic H.264 file instead of a camera. CPU-only; no device, no window.
     #[test]
     fn source_reader_pipeline_on_synthetic_h264_file() {
-        synthetic_pipeline(320, 240, 30);
+        synthetic_pipeline(320, 240, 30, false);
+    }
+
+    /// Same, with chroma requested: the encoded UV is a flat 128 (no colour).
+    #[test]
+    fn source_reader_pipeline_delivers_chroma_when_asked() {
+        synthetic_pipeline(320, 180, 6, true);
     }
 
     /// 1080 is not a multiple of the decoder's 16-row macroblocks: the decoder pads its output
@@ -1386,17 +1502,17 @@ mod tests {
     /// at the visible size, with the bottom quadrants in the right place.
     #[test]
     fn source_reader_pipeline_with_macroblock_padded_height() {
-        synthetic_pipeline(320, 180, 12);
+        synthetic_pipeline(320, 180, 12, false);
     }
 
-    fn synthetic_pipeline(w: u32, h: u32, n: u32) {
+    fn synthetic_pipeline(w: u32, h: u32, n: u32, chroma: bool) {
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Media::MediaFoundation::MFCreateSourceReaderFromURL;
         use windows::core::PCWSTR;
 
         let _com = ComApartment::init_mta().unwrap();
         let _mf = MfRuntime::start().unwrap();
-        let path = std::env::temp_dir().join(format!("gaze-capture-synth-{}-{w}x{h}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("gaze-capture-synth-{}-{w}x{h}-{chroma}.mp4", std::process::id()));
         if let Err(e) = write_test_video(&path, w, h, n) {
             let _ = std::fs::remove_file(&path);
             eprintln!("skipping: cannot encode H.264 on this system: {e}");
@@ -1413,7 +1529,7 @@ mod tests {
             reader,
             None,
             &device,
-            &CameraRequest::default(),
+            &CameraRequest { capture_chroma: chroma, ..CameraRequest::default() },
             Plan::Preferred,
             &shared,
             &mut spare,
@@ -1439,6 +1555,15 @@ mod tests {
         let mut last_ts = f64::NEG_INFINITY;
         for f in &frames {
             assert_eq!((f.image.width, f.image.height), (w, h));
+            match (&f.chroma, chroma) {
+                (None, false) => {}
+                (Some(c), true) => {
+                    assert_eq!((c.u.width, c.u.height, c.v.width, c.v.height), (w / 2, h / 2, w / 2, h / 2));
+                    let mean = |p: &GrayImage| p.data.iter().map(|&v| u32::from(v)).sum::<u32>() / p.data.len() as u32;
+                    assert!(mean(&c.u).abs_diff(128) <= 3 && mean(&c.v).abs_diff(128) <= 3, "{} {}", mean(&c.u), mean(&c.v));
+                }
+                (c, _) => panic!("chroma requested: {chroma}, got {:?}", c.as_ref().map(|c| (c.u.width, c.u.height))),
+            }
             assert!(f.timestamp > last_ts);
             last_ts = f.timestamp;
             // Index by sequence: the MP4 round trip gives the first two decoded frames the same

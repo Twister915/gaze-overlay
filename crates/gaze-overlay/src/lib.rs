@@ -11,8 +11,8 @@
 //! * [`backend`] — the [`GazeBackend`] seam and its data types.
 //! * [`camera_backend`] — the real backend: webcam + face detector + [`pipeline`] on a worker thread.
 //! * [`pipeline`] — pure frame-in/events-out tracking and calibration core (unit-tested).
-//! * [`saved`], [`status`], [`messages`], [`recorder`] — calibration file, status debouncing,
-//!   user-facing texts, session recording.
+//! * [`saved`], [`status`], [`messages`], [`recorder`], [`raw_recorder`] — calibration file,
+//!   status debouncing, user-facing texts, session recording, raw (every-frame) recording.
 //! * [`simulate`] — `--simulate` backend (mouse-driven).
 //! * [`calibration`] — pure calibration state machine and target layout.
 //! * [`heatmap`] — covariance → Gaussian splats, decay, density bound.
@@ -37,6 +37,7 @@ pub mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
 pub mod platform;
+pub mod raw_recorder;
 pub mod recorder;
 pub mod saved;
 pub mod simulate;
@@ -47,8 +48,8 @@ pub mod ui;
 use std::process::ExitCode;
 
 pub use backend::{
-    BackendStatus, BackendUpdate, CalibrationGrade, CalibrationSummary, GazeBackend, MarkerColor, PreviewFrame, PreviewMarker,
-    ShellClock, TargetMonitor, UiWaker, UnavailableBackend,
+    BackendStatus, BackendUpdate, CalibrationGrade, CalibrationStage, CalibrationSummary, GazeBackend, MarkerColor, PreviewFrame,
+    PreviewMarker, ShellClock, TargetMonitor, UiWaker, UnavailableBackend,
 };
 pub use camera_backend::{CameraBackend, CameraSettings};
 pub use config::Config;
@@ -169,6 +170,13 @@ pub fn run(integration: &dyn Integration) -> ExitCode {
     if let Some(dir) = &cli.record {
         tracing::info!("recording calibrations to {}", dir.display());
         loaded.config.debug.record_dir = Some(dir.clone());
+    }
+    if let Some(dir) = &cli.record_raw {
+        tracing::info!("raw recording of calibrations to {}", dir.display());
+        loaded.config.debug.record_raw_dir = Some(dir.clone());
+    }
+    if cli.simulate && loaded.config.debug.record_raw_dir.is_some() {
+        tracing::warn!("raw recording needs the camera; it is off with --simulate");
     }
 
     match cli.command {

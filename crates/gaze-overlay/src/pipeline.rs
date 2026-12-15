@@ -56,6 +56,9 @@ pub struct PipelineConfig {
     pub preview_max: [u32; 2],
     /// Hotkey text for "shows the camera" in the no-eyes message.
     pub preview_key: String,
+    /// End a run early ([`messages::no_eyes`]) when the first dot closes without a head
+    /// reference. Off for raw recording, where every dot is shown regardless.
+    pub abort_without_eyes: bool,
 }
 
 impl Default for PipelineConfig {
@@ -97,8 +100,11 @@ impl PipelineConfig {
             covariance_scale: t.covariance_scale,
             face_interval: 1.0 / f64::from(t.face_detect_hz.max(0.1)),
             preview_interval: 0.1,
-            preview_max: [320, 240],
+            // The panel is up to a quarter of a 4K screen tall; 640x480 keeps it sharp there
+            // without shipping full frames to the UI thread.
+            preview_max: [640, 480],
             preview_key: cfg.hotkeys.toggle_preview.to_string(),
+            abort_without_eyes: true,
         }
     }
 }
@@ -451,6 +457,23 @@ impl Pipeline {
         self.session = Some(Session { builder: None, capture_started: false, target: None, shown: 0, failure: None });
     }
 
+    /// The first dot has settled: (re)start the head-reference capture now, while the user
+    /// fixates it. The shell then waits for [`Self::has_reference`] before collecting. Without
+    /// this call the capture restarts at `begin_target(0)` instead.
+    pub fn begin_reference(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        self.tracker.begin_reference_capture();
+        s.capture_started = true;
+        s.builder = None;
+        tracing::info!("calibration: capturing the head reference at the first dot");
+    }
+
+    /// True once the running calibration has its head reference (from [`Self::begin_reference`]
+    /// or the first dot).
+    pub fn has_reference(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.capture_started && s.builder.is_some())
+    }
+
     /// Dot `index` at `pos` has settled: collect until `end_target`.
     pub fn begin_target(&mut self, index: usize, pos: [f32; 2]) {
         let Some(s) = &mut self.session else { return };
@@ -471,8 +494,11 @@ impl Pipeline {
             s.target = None;
         }
         if s.failure.is_none() && s.capture_started && s.builder.is_none() {
-            let msg = messages::no_eyes(&self.cfg.preview_key);
             tracing::warn!("calibration: no head reference by the end of dot {index}");
+            if !self.cfg.abort_without_eyes {
+                return None; // keep showing dots; the fit fails at the end if it never comes
+            }
+            let msg = messages::no_eyes(&self.cfg.preview_key);
             s.failure = Some(msg.clone());
             return Some(msg);
         }
@@ -584,7 +610,8 @@ fn nested_error(b: &CalibrationBuilder, fit_seconds: f64, used: usize) -> Option
     }
     let started = Instant::now();
     let e = b.nested_loto_error().filter(|e| e.is_finite());
-    tracing::info!("nested calibration error computed in {:.2} s", started.elapsed().as_secs_f64());    e
+    tracing::info!("nested calibration error computed in {:.2} s", started.elapsed().as_secs_f64());
+    e
 }
 
 /// Axis-aligned bounds of a rotated rectangle.
