@@ -206,12 +206,17 @@ impl FaceFinder {
         let (dmax_w, dmax_h) = self.info.default_max_face;
         let wanted = (self.options.min_face_fraction.max(0.0) * w.min(h) as f32).round() as u32;
         let side = wanted.max(dmin_w).max(dmin_h);
-        if side > dmin_w.max(dmin_h) && side < dmax_w.min(dmax_h) {
-            if let Err(e) = self.detector.SetMinDetectableFaceSize(BitmapSize { Width: side, Height: side }) {
-                warn!("could not set the minimum face size to {side}: {e}");
-            } else {
-                debug!("minimum detectable face size {side}px at {w}x{h}");
-            }
+        // The setting persists on the detector: when this size does not call for a larger
+        // minimum, restore the default instead of keeping one chosen for an earlier size.
+        let min = if side > dmin_w.max(dmin_h) && side < dmax_w.min(dmax_h) {
+            BitmapSize { Width: side, Height: side }
+        } else {
+            BitmapSize { Width: dmin_w, Height: dmin_h }
+        };
+        if let Err(e) = self.detector.SetMinDetectableFaceSize(min) {
+            warn!("could not set the minimum face size to {}x{}: {e}", min.Width, min.Height);
+        } else {
+            debug!("minimum detectable face size {}x{} at {w}x{h}", min.Width, min.Height);
         }
         self.bitmap = Some((bmp.clone(), w, h));
         Ok(bmp)

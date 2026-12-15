@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample,
     IMFSourceReader, MF_E_NO_MORE_TYPES, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
+    MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_CURRENT_TYPE_INDEX, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FLAG, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED, MF_SOURCE_READERF_STREAMTICK,
@@ -316,7 +316,9 @@ impl Camera {
     /// be slow; after several seconds of timeouts, reopen), the sticky stream error, or
     /// [`CaptureError::Stopped`].
     pub fn next_frame(&self, timeout: Duration) -> Result<Frame, CaptureError> {
-        let deadline = Instant::now() + timeout;
+        // `None`: the deadline is not representable (e.g. `Duration::MAX`), so wait without one.
+        // (`Instant + Duration` would panic on overflow.)
+        let deadline = Instant::now().checked_add(timeout);
         let mut st = self.shared.lock();
         loop {
             if self.shared.stop_requested() {
@@ -331,11 +333,16 @@ impl Camera {
             if st.finished {
                 return Err(CaptureError::Stopped);
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(CaptureError::Timeout { what: "a camera frame", after: timeout });
-            }
-            st = self.shared.cond.wait_timeout(st, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+            st = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(CaptureError::Timeout { what: "a camera frame", after: timeout });
+                    }
+                    self.shared.cond.wait_timeout(st, deadline - now).unwrap_or_else(PoisonError::into_inner).0
+                }
+                None => self.shared.cond.wait(st).unwrap_or_else(PoisonError::into_inner),
+            };
         }
     }
 
@@ -401,11 +408,26 @@ impl Drop for Camera {
 // ---------------------------------------------------------------------------------------------
 // Capture thread.
 
+/// Marks the capture thread finished when dropped — also while a panic unwinds out of the
+/// capture code (after the MF objects were released by unwinding), so consumers get a terminal
+/// error instead of timing out forever and `Drop` does not wait for a thread that is gone.
+struct FinishOnExit<'a>(&'a Shared);
+
+impl Drop for FinishOnExit<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.fail(CaptureError::Internal("the capture thread panicked".into()));
+        }
+        self.0.finish();
+    }
+}
+
 fn worker_main(
     request: CameraRequest,
     shared: Arc<Shared>,
     ready: mpsc::SyncSender<Result<CameraInfo, CaptureError>>,
 ) {
+    let _finish = FinishOnExit(&shared);
     let mut ready = Some(ready);
     if let Err(e) = worker_body(&request, &shared, &mut ready) {
         match ready.take() {
@@ -420,7 +442,6 @@ fn worker_main(
             }
         }
     }
-    shared.finish();
 }
 
 fn worker_body(
@@ -516,11 +537,62 @@ impl Drop for DeviceSource {
 struct OutputFormat {
     subtype: VideoSubtype,
     layout: LumaLayout,
+    /// Visible size (the frames we deliver): the display aperture if the type has one.
     width: u32,
     height: u32,
     fps_num: u32,
     fps_den: u32,
     default_stride: Option<i32>,
+    /// Size of the buffer's pixel grid (`MF_MT_FRAME_SIZE`); larger than the visible size when a
+    /// decoder pads to whole macroblocks (e.g. 1920x1088 for 1080p).
+    coded_width: u32,
+    coded_height: u32,
+    /// Top-left pixel of the visible area inside the coded frame.
+    crop_x: u32,
+    crop_y: u32,
+}
+
+/// The visible area of a frame (`MFVideoArea` with integer offsets), validated against the
+/// coded frame size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Aperture {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Aperture {
+    /// Parses a serialized `MFVideoArea` (`MFOffset` x, `MFOffset` y, `SIZE`; 16 bytes). Returns
+    /// `None` unless it is non-empty and lies inside `frame_w x frame_h`. Fractional offsets are
+    /// ignored (they are sub-pixel).
+    fn parse(blob: &[u8], frame_w: u32, frame_h: u32) -> Option<Self> {
+        let [_, _, xl, xh, _, _, yl, yh, w0, w1, w2, w3, h0, h1, h2, h3] = *blob else { return None };
+        let x = u32::try_from(i16::from_le_bytes([xl, xh])).ok()?;
+        let y = u32::try_from(i16::from_le_bytes([yl, yh])).ok()?;
+        let width = u32::try_from(i32::from_le_bytes([w0, w1, w2, w3])).ok()?;
+        let height = u32::try_from(i32::from_le_bytes([h0, h1, h2, h3])).ok()?;
+        let fits = |o: u32, len: u32, max: u32| len > 0 && o.checked_add(len).is_some_and(|end| end <= max);
+        (fits(x, width, frame_w) && fits(y, height, frame_h)).then_some(Self { x, y, width, height })
+    }
+}
+
+/// Moves `plane` (the coded frame's top-left pixel) to the visible area's top-left pixel.
+fn visible_plane(plane: PlaneLayout, f: &OutputFormat) -> Result<PlaneLayout, ConvertError> {
+    if f.crop_x == 0 && f.crop_y == 0 {
+        return Ok(plane);
+    }
+    let bad = ConvertError::InvalidOffset { offset: plane.offset, stride: plane.stride };
+    let bytes_per_pixel = f.layout.row_bytes(1).unwrap_or(1);
+    let dx = isize::try_from(f.crop_x as usize * bytes_per_pixel).map_err(|_| bad.clone())?;
+    let dy = isize::try_from(f.crop_y).ok().and_then(|y| y.checked_mul(plane.stride)).ok_or(bad.clone())?;
+    let offset = isize::try_from(plane.offset)
+        .ok()
+        .and_then(|o| o.checked_add(dy))
+        .and_then(|o| o.checked_add(dx))
+        .and_then(|o| usize::try_from(o).ok())
+        .ok_or(bad)?;
+    Ok(PlaneLayout { offset, stride: plane.stride })
 }
 
 struct Session {
@@ -755,6 +827,7 @@ impl Session {
                     return Err(ConvertError::InvalidOffset { offset: 0, stride: pitch as isize }.into());
                 }
                 let plane = PlaneLayout { offset: scan0 as usize - start as usize, stride: pitch as isize };
+                let plane = visible_plane(plane, &f)?;
                 // SAFETY: while locked, MF guarantees [start, start + len) is readable; `_unlock`
                 // outlives every use of the slice.
                 let bytes = unsafe { std::slice::from_raw_parts(start, len as usize) };
@@ -774,8 +847,10 @@ impl Session {
             return Err(ConvertError::BufferTooSmall { needed: 1, actual: 0 }.into());
         }
         let stride = f.default_stride.map(|s| s as isize).unwrap_or_else(|| fallback_stride(&f));
-        let plane = PlaneLayout::from_stride(stride, f.height)
-            .ok_or(ConvertError::InvalidDimensions { width: f.width, height: f.height })?;
+        // The bottom-up offset depends on the coded (buffer) height, not the visible one.
+        let plane = PlaneLayout::from_stride(stride, f.coded_height)
+            .ok_or(ConvertError::InvalidDimensions { width: f.coded_width, height: f.coded_height })?;
+        let plane = visible_plane(plane, &f)?;
         // SAFETY: while locked, [ptr, ptr + cur_len) holds the valid data; `_unlock` outlives the slice.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
         luma_into(f.layout, bytes, f.width, f.height, plane, out)?;
@@ -812,9 +887,9 @@ impl Drop for Unlock<'_> {
 /// Default stride when the media type lacks `MF_MT_DEFAULT_STRIDE`.
 fn fallback_stride(f: &OutputFormat) -> isize {
     // SAFETY: pure computation in mfplat; no pointers besides the out-param handled by the wrapper.
-    match unsafe { MFGetStrideForBitmapInfoHeader(f.subtype.code(), f.width) } {
+    match unsafe { MFGetStrideForBitmapInfoHeader(f.subtype.code(), f.coded_width) } {
         Ok(s) if s != 0 => s as isize,
-        _ => f.layout.row_bytes(f.width).unwrap_or(0) as isize,
+        _ => f.layout.row_bytes(f.coded_width).unwrap_or(0) as isize,
     }
 }
 
@@ -847,18 +922,32 @@ struct TypeInfo {
     fps_num: u32,
     fps_den: u32,
     stride: Option<i32>,
+    /// Visible area, if the type declares one smaller than the frame (decoder padding).
+    aperture: Option<Aperture>,
 }
 
 impl TypeInfo {
     fn output(&self, layout: LumaLayout) -> OutputFormat {
+        // A packed 4:2:2 row can only be entered at a macropixel boundary (even x).
+        let usable = |a: &Aperture| a.x % 2 == 0 || !matches!(layout, LumaLayout::Yuyv | LumaLayout::Uyvy);
+        let visible = self.aperture.filter(usable).unwrap_or(Aperture {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        });
         OutputFormat {
             subtype: self.subtype,
             layout,
-            width: self.width,
-            height: self.height,
+            width: visible.width,
+            height: visible.height,
             fps_num: self.fps_num,
             fps_den: self.fps_den,
             default_stride: self.stride,
+            coded_width: self.width,
+            coded_height: self.height,
+            crop_x: visible.x,
+            crop_y: visible.y,
         }
     }
 
@@ -892,13 +981,23 @@ fn type_info(mt: &IMFMediaType) -> Result<TypeInfo, CaptureError> {
         let rate = mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
         // MF_MT_DEFAULT_STRIDE is stored as UINT32 but is a signed INT32.
         let stride = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok().map(|s| s as i32);
+        let (width, height) = (hi32(size), lo32(size));
+        // Display area, in the order of Microsoft's GetVideoDisplayArea helper (pan-scan is not
+        // used for capture): decoders pad 1080 to 1088 rows and mark the valid rows this way.
+        let aperture = [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE].iter().find_map(|key| {
+            let mut blob = [0u8; 16];
+            let mut len = 0u32;
+            mt.GetBlob(key, &mut blob, Some(&mut len)).ok()?;
+            Aperture::parse(blob.get(..len as usize)?, width, height)
+        });
         Ok(TypeInfo {
             subtype: VideoSubtype::from_guid(&subtype),
-            width: hi32(size),
-            height: lo32(size),
+            width,
+            height,
             fps_num: hi32(rate),
             fps_den: lo32(rate),
             stride,
+            aperture,
         })
     }
 }
@@ -1031,6 +1130,62 @@ mod tests {
         assert_eq!(CURRENT_TYPE, 0xFFFF_FFFF);
     }
 
+    fn area(x: i16, y: i16, w: i32, h: i32) -> Vec<u8> {
+        let mut v = Vec::new();
+        for part in [0u16.to_le_bytes(), x.to_le_bytes(), 0u16.to_le_bytes(), y.to_le_bytes()] {
+            v.extend(part);
+        }
+        v.extend(w.to_le_bytes());
+        v.extend(h.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn aperture_parsing() {
+        assert_eq!(std::mem::size_of::<windows::Win32::Media::MediaFoundation::MFVideoArea>(), 16);
+        let a = Aperture::parse(&area(0, 0, 1920, 1080), 1920, 1088);
+        assert_eq!(a, Some(Aperture { x: 0, y: 0, width: 1920, height: 1080 }));
+        assert_eq!(Aperture::parse(&area(2, 4, 10, 10), 12, 14), Some(Aperture { x: 2, y: 4, width: 10, height: 10 }));
+        assert_eq!(Aperture::parse(&area(0, 0, 1920, 1090), 1920, 1088), None); // outside the frame
+        assert_eq!(Aperture::parse(&area(-1, 0, 10, 10), 20, 20), None);
+        assert_eq!(Aperture::parse(&area(0, 0, 0, 10), 20, 20), None);
+        assert_eq!(Aperture::parse(&area(0, 0, -5, 10), 20, 20), None);
+        assert_eq!(Aperture::parse(&area(0, 0, 10, 10)[..12], 20, 20), None);
+    }
+
+    fn out_format(layout: LumaLayout, aperture: Option<Aperture>, w: u32, h: u32) -> OutputFormat {
+        TypeInfo { subtype: VideoSubtype::Nv12, width: w, height: h, fps_num: 30, fps_den: 1, stride: None, aperture }
+            .output(layout)
+    }
+
+    #[test]
+    fn display_aperture_crops_frames() {
+        // 4x4 coded frame, visible 2x2 at (1, 2); pixel value = 10 * row + column.
+        let coded: Vec<u8> = (0..4).flat_map(|y| (0..4).map(move |x| (10 * y + x) as u8)).collect();
+        let f = out_format(LumaLayout::Planar8, Some(Aperture { x: 1, y: 2, width: 2, height: 2 }), 4, 4);
+        assert_eq!((f.width, f.height, f.coded_width, f.coded_height), (2, 2, 4, 4));
+        let mut out = Vec::new();
+        let top_down = visible_plane(PlaneLayout { offset: 0, stride: 4 }, &f).unwrap();
+        luma_into(f.layout, &coded, f.width, f.height, top_down, &mut out).unwrap();
+        assert_eq!(out, vec![21, 22, 31, 32]);
+        // Same image stored bottom-up: the coded top row is the last memory row.
+        let bottom_up: Vec<u8> = coded.chunks(4).rev().flatten().copied().collect();
+        let plane = visible_plane(PlaneLayout::from_stride(-4, f.coded_height).unwrap(), &f).unwrap();
+        luma_into(f.layout, &bottom_up, f.width, f.height, plane, &mut out).unwrap();
+        assert_eq!(out, vec![21, 22, 31, 32]);
+        // Padding-only aperture (the common decoder case) is a plain height change.
+        let f = out_format(LumaLayout::Planar8, Some(Aperture { x: 0, y: 0, width: 4, height: 3 }), 4, 4);
+        let plane = visible_plane(PlaneLayout { offset: 0, stride: 4 }, &f).unwrap();
+        luma_into(f.layout, &coded, f.width, f.height, plane, &mut out).unwrap();
+        assert_eq!(out, (0..3).flat_map(|y| (0..4).map(move |x| (10 * y + x) as u8)).collect::<Vec<_>>());
+        // Odd x cannot start a YUY2 macropixel: the whole frame is used instead.
+        let f = out_format(LumaLayout::Yuyv, Some(Aperture { x: 1, y: 0, width: 2, height: 2 }), 4, 4);
+        assert_eq!((f.width, f.height, f.crop_x), (4, 4, 0));
+        // A crop that would start before the buffer is an error, not a wrap-around.
+        let f = out_format(LumaLayout::Planar8, Some(Aperture { x: 0, y: 2, width: 4, height: 2 }), 4, 4);
+        assert!(visible_plane(PlaneLayout { offset: 4, stride: -4 }, &f).is_err());
+    }
+
     #[test]
     fn mid_stream_windows_errors_become_device_lost() {
         let e = mid_stream(CaptureError::Windows { context: "x", hresult: 0x8000_4005, message: "E_FAIL".into() });
@@ -1122,6 +1277,45 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(5));
     }
 
+    #[test]
+    fn next_frame_accepts_unbounded_timeout() {
+        // `Instant::now() + Duration::MAX` panics; an "infinite" wait must not.
+        let shared = Arc::new(Shared::default());
+        let cam = camera_without_device(Arc::clone(&shared));
+        shared.publish(frame(1));
+        assert_eq!(cam.next_frame(Duration::MAX).unwrap().sequence, 1);
+        let stop = cam.stop_handle();
+        let waiter = thread::spawn(move || {
+            let r = cam.next_frame(Duration::MAX);
+            shared.finish();
+            r
+        });
+        thread::sleep(Duration::from_millis(50));
+        stop.stop();
+        assert!(matches!(waiter.join().unwrap(), Err(CaptureError::Stopped)));
+    }
+
+    #[test]
+    fn capture_thread_panic_is_reported_and_finishes() {
+        let shared = Arc::new(Shared::default());
+        let cam = camera_without_device(Arc::clone(&shared));
+        let worker = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let _finish = FinishOnExit(&shared);
+                panic!("simulated capture-thread bug");
+            })
+        };
+        assert!(worker.join().is_err());
+        assert!(matches!(cam.next_frame(Duration::from_secs(5)), Err(CaptureError::Internal(_))));
+        assert!(shared.lock().finished);
+        // A normal exit only marks the thread finished.
+        let shared = Shared::default();
+        drop(FinishOnExit(&shared));
+        let st = shared.lock();
+        assert!(st.finished && st.terminal.is_none());
+    }
+
     /// Writes `frames` NV12 frames of `w x h` as H.264 MP4 with the MF sink writer (software
     /// encoder). Frame `i`: luma `30 + 4i`, +20 in the right half, +40 in the bottom half.
     fn write_test_video(path: &std::path::Path, w: u32, h: u32, frames: u32) -> windows::core::Result<()> {
@@ -1184,14 +1378,25 @@ mod tests {
     /// on a synthetic H.264 file instead of a camera. CPU-only; no device, no window.
     #[test]
     fn source_reader_pipeline_on_synthetic_h264_file() {
+        synthetic_pipeline(320, 240, 30);
+    }
+
+    /// 1080 is not a multiple of the decoder's 16-row macroblocks: the decoder pads its output
+    /// (1088 rows for 1080p) and signals the visible area separately. Frames must still come out
+    /// at the visible size, with the bottom quadrants in the right place.
+    #[test]
+    fn source_reader_pipeline_with_macroblock_padded_height() {
+        synthetic_pipeline(320, 180, 12);
+    }
+
+    fn synthetic_pipeline(w: u32, h: u32, n: u32) {
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Media::MediaFoundation::MFCreateSourceReaderFromURL;
         use windows::core::PCWSTR;
 
         let _com = ComApartment::init_mta().unwrap();
         let _mf = MfRuntime::start().unwrap();
-        let path = std::env::temp_dir().join(format!("gaze-capture-synth-{}.mp4", std::process::id()));
-        let (w, h, n) = (320u32, 240u32, 30u32);
+        let path = std::env::temp_dir().join(format!("gaze-capture-synth-{}-{w}x{h}.mp4", std::process::id()));
         if let Err(e) = write_test_video(&path, w, h, n) {
             let _ = std::fs::remove_file(&path);
             eprintln!("skipping: cannot encode H.264 on this system: {e}");
