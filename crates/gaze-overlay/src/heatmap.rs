@@ -9,16 +9,22 @@
 //! Gaussian whose shape comes from the estimate's covariance. A splat's weight is
 //!
 //! ```text
-//! w = intensity · confidence · (Δt_sample / τ) · (σ_min² / (σ₁·σ₂))
+//! w = intensity · confidence · (Δt_sample / τ) · (σ_min² / (σ₁·σ₂))^γ
 //! ```
 //!
 //! * `Δt_sample` is the time the sample stands for (gap to the previous sample, capped), so the
 //!   result does not depend on the camera rate or the render rate;
 //! * dividing by `τ` makes a steady, fully-confident gaze converge to a peak of `intensity`
 //!   (`Σ (Δt/τ)·e^{-kΔt/τ} → 1`);
-//! * the last factor keeps the splat's *integral* proportional to the confidence: a wide,
-//!   uncertain covariance spreads the same probability mass thinner. A splat at the minimum
-//!   sigma has peak factor 1.
+//! * the last factor dims uncertain estimates, with `γ = [heatmap] uncertainty_dimming`. A
+//!   splat at the minimum sigma has peak factor 1 whatever `γ`. With `γ = 1` the splat's
+//!   *integral* stays proportional to the confidence (a wide covariance spreads the same mass
+//!   thinner), which at the landmark tracker's honest covariance (σ ≈ 0.14 × 0.13 of the screen
+//!   height) leaves 7% of the peak: the heat barely crossed the visibility threshold. The
+//!   default `γ ≈ 1/3` keeps the blob's SIZE as the statement of uncertainty and its
+//!   BRIGHTNESS as the statement of where and how long: a wider blob is only gently dimmer
+//!   (peak factor 0.41 at that covariance, 0.22 at `max_sigma`), so its integral grows as
+//!   `(σ₁σ₂)^{1−γ}`. `γ = 0` does not dim at all.
 //!
 //! Distances are measured in an isotropic "aspect space" `(x·aspect, y)` where `aspect =
 //! width/height`, so `min_sigma`/`max_sigma` are fractions of the screen *height* and circles
@@ -44,6 +50,21 @@ pub struct SplatSettings {
     pub max_sigma: f32,
     /// Steady-state peak density for a constant, fully confident gaze at `min_sigma`.
     pub intensity: f32,
+    /// Exponent `γ` of the dimming of wide (uncertain) splats, 0..=1 (see the module docs).
+    pub uncertainty_dimming: f32,
+}
+
+/// Default `[heatmap] uncertainty_dimming`: at the landmark tracker's live covariance a 1 s
+/// fixation reaches about 0.55 of the colour map and a long stare about 0.8 (see the tests).
+pub const DEFAULT_UNCERTAINTY_DIMMING: f32 = 0.33;
+
+/// Peak factor of a splat with principal sigmas `s1`, `s2` (aspect space):
+/// `(σ_min² / (σ₁σ₂))^γ`, at most 1.
+pub fn uncertainty_factor(s1: f32, s2: f32, min_sigma: f32, dimming: f32) -> f32 {
+    let min_sigma = min_sigma.max(1e-3);
+    let ratio = ((min_sigma * min_sigma) / (s1 * s2).max(1e-12)).min(1.0);
+    let gamma = if dimming.is_finite() { dimming.clamp(0.0, 1.0) } else { 1.0 };
+    ratio.powf(gamma)
 }
 
 /// One Gaussian splat ready for the GPU, in aspect space.
@@ -148,8 +169,7 @@ pub fn splat_from_estimate(est: &GazeEstimate, aspect: f32, settings: &SplatSett
     }
     let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
     let (inv_cov, s1, s2) = covariance_to_shape(est.cov, aspect, settings.min_sigma, settings.max_sigma);
-    let min_sigma = settings.min_sigma.max(1e-3);
-    let area_factor = ((min_sigma * min_sigma) / (s1 * s2)).min(1.0);
+    let area_factor = uncertainty_factor(s1, s2, settings.min_sigma, settings.uncertainty_dimming);
     let tau = settings.decay_seconds.max(1e-3);
     let weight = settings.intensity.max(0.0) * conf * (sample_dt / tau) * area_factor;
     (weight.is_finite() && weight > 0.0).then_some(SplatParams {
@@ -264,6 +284,21 @@ pub fn tone_scale(intensity: f32, decay_seconds: f32, fixation_seconds: f32) -> 
     (d_ref * (1.0 - FIXATION_LEVEL) / FIXATION_LEVEL).max(1e-6)
 }
 
+/// Alpha the composite shader draws for density `d` (CPU reference of `heat_composite.wgsl`,
+/// without its ±0.5 LSB dither): `opacity · smoothstep(threshold, threshold + softness, d) ·
+/// mix(0.55, 1, tone_map(d, saturation))`. Zero below the threshold, so the faint skirt of a
+/// wide blob never covers the game; `opacity` scales it linearly.
+pub fn composite_alpha(d: f32, threshold: f32, softness: f32, opacity: f32, saturation: f32) -> f32 {
+    let (t0, t1) = (threshold, threshold + softness.max(1e-4));
+    let x = ((d - t0) / (t1 - t0)).clamp(0.0, 1.0);
+    let ramp = x * x * (3.0 - 2.0 * x);
+    if ramp <= 0.0 {
+        return 0.0;
+    }
+    let v = tone_map(d, saturation.max(1e-4)).clamp(0.0, 1.0);
+    (opacity.clamp(0.0, 1.0) * ramp * (0.55 + 0.45 * v)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +309,7 @@ mod tests {
             min_sigma: 0.03,
             max_sigma: 0.4,
             intensity: 1.0,
+            uncertainty_dimming: DEFAULT_UNCERTAINTY_DIMMING,
         }
     }
 
@@ -381,8 +417,9 @@ mod tests {
     }
 
     #[test]
-    fn wide_covariance_spreads_mass() {
-        let s = settings();
+    fn wide_covariance_is_dimmed_by_the_configured_exponent() {
+        // γ = 1 (the behaviour before `uncertainty_dimming`): the same mass spread thinner.
+        let s = SplatSettings { uncertainty_dimming: 1.0, ..settings() };
         let narrow = splat_from_estimate(&est([0.5, 0.5], [[0.0; 2]; 2], 1.0), 1.0, &s, 0.05).unwrap();
         let wide = splat_from_estimate(&est([0.5, 0.5], [[0.06 * 0.06, 0.0], [0.0, 0.06 * 0.06]], 1.0), 1.0, &s, 0.05).unwrap();
         assert!(approx(wide.weight * 4.0, narrow.weight, 1e-4));
@@ -390,6 +427,19 @@ mod tests {
         let int_n = narrow.weight * 0.03 * 0.03;
         let int_w = wide.weight * 0.06 * 0.06;
         assert!(approx(int_n, int_w, 1e-4));
+        // The default: twice the sigma is only 4^-0.33 = 0.63 as bright at the centre, and its
+        // integral grows.
+        let s = settings();
+        let narrow = splat_from_estimate(&est([0.5, 0.5], [[0.0; 2]; 2], 1.0), 1.0, &s, 0.05).unwrap();
+        let wide = splat_from_estimate(&est([0.5, 0.5], [[0.06 * 0.06, 0.0], [0.0, 0.06 * 0.06]], 1.0), 1.0, &s, 0.05).unwrap();
+        assert!(approx(wide.weight / narrow.weight, 0.25f32.powf(DEFAULT_UNCERTAINTY_DIMMING), 1e-4));
+        assert!(wide.weight * 0.06 * 0.06 > narrow.weight * 0.03 * 0.03);
+        // γ = 0: no dimming at all; out-of-range values are clamped.
+        for (g, expected) in [(0.0, 1.0), (-3.0, 1.0), (7.0, 0.25), (f32::NAN, 0.25)] {
+            assert!(approx(uncertainty_factor(0.06, 0.06, 0.03, g), expected, 1e-5), "{g}");
+        }
+        // A splat at (or clamped to) the minimum sigma is never dimmed.
+        assert_eq!(uncertainty_factor(0.03, 0.03, 0.03, 1.0), 1.0);
     }
 
     #[test]
@@ -430,6 +480,12 @@ mod tests {
     /// Simulates the GPU accumulation at the gaze point for a constant 30 Hz gaze stream,
     /// rendered at different frame rates. The density must not depend on the frame rate.
     fn simulate_center_density(render_hz: f64, camera_hz: f64, seconds: f64, s: &SplatSettings) -> f32 {
+        simulate_density(render_hz, camera_hz, seconds, s, [[0.0; 2]; 2], 1.0)
+    }
+
+    /// [`simulate_center_density`] for a gaze with covariance `cov` (normalized units) on a
+    /// screen of `aspect`, evaluated at the gaze point.
+    fn simulate_density(render_hz: f64, camera_hz: f64, seconds: f64, s: &SplatSettings, cov: [[f32; 2]; 2], aspect: f32) -> f32 {
         let mut clock = SampleClock::default();
         let mut d = 0.0f32;
         let mut next_sample = 0.0f64;
@@ -439,12 +495,12 @@ mod tests {
         while t < seconds {
             t += frame_dt;
             while next_sample <= t {
-                let e = GazeEstimate { pos: [0.5, 0.5], cov: [[0.0; 2]; 2], confidence: 1.0, timestamp: next_sample };
+                let e = GazeEstimate { pos: [0.5, 0.5], cov, confidence: 1.0, timestamp: next_sample };
                 let dt = clock.sample_dt(e.timestamp);
-                pending.push(splat_from_estimate(&e, 1.0, s, dt).unwrap());
+                pending.push(splat_from_estimate(&e, aspect, s, dt).unwrap());
                 next_sample += 1.0 / camera_hz;
             }
-            d = d * decay_factor(frame_dt, s.decay_seconds) + pending.drain(..).map(|sp| eval_splat(&sp, [0.5, 0.5])).sum::<f32>();
+            d = d * decay_factor(frame_dt, s.decay_seconds) + pending.drain(..).map(|sp| eval_splat(&sp, [0.5 * aspect, 0.5])).sum::<f32>();
         }
         d
     }
@@ -474,7 +530,7 @@ mod tests {
     #[test]
     fn fixation_reaches_the_warm_end_and_glances_stay_cool() {
         // The shipped defaults: tau 2.5 s, intensity 1, a 1 s reference fixation.
-        let s = SplatSettings { decay_seconds: 2.5, min_sigma: 0.035, max_sigma: 0.35, intensity: 1.0 };
+        let s = shipped();
         let k = tone_scale(s.intensity, s.decay_seconds, 1.0);
         assert!((k - 0.1099).abs() < 1e-3, "{k}");
         for hz in [30.0, 60.0, 144.0] {
@@ -489,13 +545,92 @@ mod tests {
             let stare = tone_map(simulate_center_density(hz, 30.0, 30.0, &s), k);
             assert!((0.85..0.95).contains(&stare), "{hz} Hz: {stare}");
         }
-        // Realistic tracking (confidence 0.85, sigma above the minimum) on a 1 s fixation is
-        // still well into the upper half.
-        let d = 0.85 * (0.035f32 / 0.04).powi(2) * (1.0 - (-1.0f32 / 2.5).exp());
-        assert!(tone_map(d, k) > 0.6, "{}", tone_map(d, k));
+        // Realistic classical tracking (confidence 0.85, sigma a little above the minimum) on a
+        // 1 s fixation is still well into the upper half (0.70; it was 0.66 with γ = 1).
+        let d = 0.85 * uncertainty_factor(0.04, 0.04, 0.035, s.uncertainty_dimming) * (1.0 - (-1.0f32 / 2.5).exp());
+        assert!(tone_map(d, k) > 0.68, "{}", tone_map(d, k));
         // The intensity cancels out: only the threshold ramp sees it.
         let k2 = tone_scale(3.0, 2.5, 1.0);
         assert!((tone_map(3.0 * 0.3297, k2) - FIXATION_LEVEL).abs() < 1e-3);
+    }
+
+    /// The shipped `[heatmap]` defaults (see `config.rs`).
+    fn shipped() -> SplatSettings {
+        SplatSettings { decay_seconds: 2.5, min_sigma: 0.035, max_sigma: 0.35, intensity: 1.0, uncertainty_dimming: DEFAULT_UNCERTAINTY_DIMMING }
+    }
+
+    /// 16:9, as in the owner's set-up.
+    const ASPECT: f32 = 16.0 / 9.0;
+    /// The landmark tracker's honest covariance in the first live session: σ 0.08 of the width
+    /// by 0.126 of the height (0.142 x 0.126 in aspect space).
+    const LIVE_COV: [[f32; 2]; 2] = [[0.08 * 0.08, 0.0], [0.0, 0.126 * 0.126]];
+    /// Wider than `max_sigma` on both axes: clamped to it.
+    const MAX_COV: [[f32; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]];
+    const MIN_COV: [[f32; 2]; 2] = [[0.0; 2]; 2];
+
+    /// Colour-map position at the gaze point after `seconds` of a steady, fully confident gaze.
+    fn level(s: &SplatSettings, cov: [[f32; 2]; 2], seconds: f64) -> f32 {
+        let k = tone_scale(s.intensity, s.decay_seconds, 1.0);
+        tone_map(simulate_density(60.0, 30.0, seconds, s, cov, ASPECT), k)
+    }
+
+    /// Brightness says where and for how long; size says how sure. The three reference cases:
+    /// minimum sigma, the live landmark covariance and `max_sigma`.
+    #[test]
+    fn brightness_follows_dwell_time_not_uncertainty() {
+        let s = shipped();
+        let cases = [("min sigma", MIN_COV), ("live", LIVE_COV), ("max sigma", MAX_COV)];
+        let mut levels = Vec::new();
+        for (name, cov) in cases {
+            let dwell = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 30.0].map(|t| level(&s, cov, t));
+            // Monotonic in dwell time, never clipping.
+            for w in dwell.windows(2) {
+                assert!(w[1] > w[0], "{name}: {dwell:?}");
+            }
+            assert!(dwell[6] < 0.95, "{name}: {dwell:?}");
+            levels.push((name, dwell[3], dwell[6]));
+        }
+        let [(_, fix_min, stare_min), (_, fix_live, stare_live), (_, fix_max, stare_max)] = levels[..] else { unreachable!() };
+        // Minimum sigma: as designed before (the reference of the tone map).
+        assert!((fix_min - FIXATION_LEVEL).abs() < 0.02 && (0.85..0.95).contains(&stare_min), "{levels:?}");
+        // The live covariance: a 1 s fixation in the middle of the colour map, a stare near 0.8.
+        assert!((0.5..0.6).contains(&fix_live) && (0.75..0.85).contains(&stare_live), "{levels:?}");
+        // max_sigma: dimmer still, but clearly visible.
+        assert!((0.35..0.45).contains(&fix_max) && (0.6..0.72).contains(&stare_max), "{levels:?}");
+        // Brightness decreases with uncertainty, gently.
+        assert!(fix_min > fix_live && fix_live > fix_max && stare_min > stare_live && stare_live > stare_max, "{levels:?}");
+        assert!(fix_max > 0.5 * fix_min, "{levels:?}");
+
+        // Before `uncertainty_dimming` (γ = 1) the live covariance gave 0.17 for a 1 s fixation
+        // and 0.38 for a stare.
+        let old = SplatSettings { uncertainty_dimming: 1.0, ..s };
+        let (fix_old, stare_old) = (level(&old, LIVE_COV, 1.0), level(&old, LIVE_COV, 30.0));
+        assert!((0.15..0.2).contains(&fix_old) && (0.35..0.42).contains(&stare_old), "{fix_old} {stare_old}");
+        // γ = 0 makes uncertainty invisible in the brightness.
+        let flat = SplatSettings { uncertainty_dimming: 0.0, ..s };
+        assert!((level(&flat, LIVE_COV, 1.0) - fix_min).abs() < 0.01);
+        println!("levels (1 s, 30 s): {levels:?}; gamma 1 at live: {fix_old:.3} {stare_old:.3}");
+    }
+
+    /// The live blob over a game at the default opacity: soft-edged, transparent by two sigma.
+    #[test]
+    fn live_blob_footprint_leaves_the_game_readable() {
+        let s = shipped();
+        let k = tone_scale(s.intensity, s.decay_seconds, 1.0);
+        let (threshold, softness, opacity) = (0.06, 0.12, 0.75);
+        for (what, seconds) in [("1 s fixation", 1.0), ("long stare", 30.0)] {
+            let peak = simulate_density(60.0, 30.0, seconds, &s, LIVE_COV, ASPECT);
+            // Along a principal axis, density falls as exp(-r²/2) in units of that axis' sigma.
+            let alpha = |r: f32| composite_alpha(peak * (-0.5 * r * r).exp(), threshold, softness, opacity, k);
+            let (a0, a1, a2) = (alpha(0.0), alpha(1.0), alpha(2.0));
+            println!("{what}: density {peak:.3}, alpha at 0/1/2 sigma {a0:.3} / {a1:.3} / {a2:.3}");
+            assert!(a0 > 0.25 && a0 <= opacity, "{what}: {a0}");
+            assert!(a1 < a0 && a2 < 0.01, "{what}: {a0} {a1} {a2}");
+            // Opacity scales the whole blob linearly.
+            let half = composite_alpha(peak, threshold, softness, opacity / 2.0, k);
+            assert!(approx(half * 2.0, a0, 1e-5));
+        }
+        assert_eq!(composite_alpha(0.05, threshold, softness, 1.0, k), 0.0, "nothing below the threshold");
     }
 
     #[test]

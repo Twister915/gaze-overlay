@@ -220,6 +220,17 @@ pub trait GazeEngine: Send {
     /// Keeps the reference and calibration.
     fn reset(&mut self);
 
+    /// Changes the temporal smoothing at once (settings window). Default: ignored.
+    fn set_temporal(&mut self, temporal: gaze_core::TemporalConfig) {
+        let _ = temporal;
+    }
+
+    /// The number of runs in a serialized pool ([`Self::pool_bytes`]). Default: not pooling.
+    fn pool_len(&self, bytes: &[u8]) -> Option<usize> {
+        let _ = bytes;
+        None
+    }
+
     /// Whether calibration runs are pooled: each accepted run is added to the earlier ones
     /// (same context), kept with [`Self::pool_bytes`] / [`Self::load_pool`]. Default: no, every
     /// calibration replaces the previous one.
@@ -320,7 +331,10 @@ pub struct ModelSearch {
 /// folder, then under each of the [`MODEL_SEARCH_LEVELS`] folders above the executable's (the
 /// repository layout of a development build). The first for which `exists` holds is `found`.
 pub fn find_model(configured: Option<&Path>, exe_dir: Option<&Path>, current_dir: Option<&Path>, exists: impl Fn(&Path) -> bool) -> ModelSearch {
-    let rel = configured.unwrap_or(Path::new(DEFAULT_LANDMARK_MODEL));
+    // Rebuilt from its components, so the path uses the platform separator throughout (the
+    // default is written with `/`, which Windows accepts but shows mixed in the log).
+    let rel: PathBuf = configured.unwrap_or(Path::new(DEFAULT_LANDMARK_MODEL)).components().collect();
+    let rel = rel.as_path();
     let tried: Vec<PathBuf> = if rel.is_absolute() {
         vec![rel.to_path_buf()]
     } else {
@@ -455,6 +469,11 @@ mod tests {
         let s = find_model(None, Some(exe), Some(cwd), none);
         assert_eq!(s.tried, [exe.join(m), cwd.join(m), Path::new("C:\\").join(m)]);
         assert_eq!(s.found, None);
+        // One separator throughout, as the log shows it.
+        assert!(m.contains('/'), "the constant uses `/`");
+        assert_eq!(s.tried[0].display().to_string(), format!("C:\\app\\{}", m.replace('/', "\\")));
+        let s = find_model(Some(Path::new("sub/dir/m.onnx")), Some(exe), None, none);
+        assert_eq!(s.tried[0].display().to_string(), "C:\\app\\sub\\dir\\m.onnx");
         let s = find_model(None, Some(exe), Some(cwd), |p| p.starts_with(cwd));
         assert_eq!(s.found, Some(cwd.join(m)));
         let s = find_model(None, Some(exe), Some(cwd), |_| true);

@@ -220,6 +220,55 @@ pub struct Pipeline {
     pool_file: Option<Saved>,
     /// The context the engine's in-memory pool belongs to (`None`: not set up yet).
     pool_ctx: Option<CalibrationContext>,
+    /// After a calibration is installed: the first estimates' covariance, for one log line.
+    blob_log: Option<BlobLog>,
+}
+
+/// Estimates averaged for the "gaze blob" log line after a calibration is installed.
+pub const BLOB_LOG_ESTIMATES: u32 = 30;
+
+/// Running sum of estimate covariances.
+#[derive(Debug, Clone, Copy, Default)]
+struct BlobLog {
+    n: u32,
+    sum: [[f64; 2]; 2],
+}
+
+impl BlobLog {
+    /// Adds one covariance; true once [`BLOB_LOG_ESTIMATES`] are in.
+    fn add(&mut self, cov: [[f32; 2]; 2]) -> bool {
+        if cov.iter().flatten().all(|v| v.is_finite()) {
+            for (s, c) in self.sum.iter_mut().flatten().zip(cov.iter().flatten()) {
+                *s += f64::from(*c);
+            }
+            self.n += 1;
+        }
+        self.n >= BLOB_LOG_ESTIMATES
+    }
+
+    fn mean(&self) -> [[f32; 2]; 2] {
+        let n = f64::from(self.n.max(1));
+        self.sum.map(|r| r.map(|v| (v / n) as f32))
+    }
+}
+
+/// The log line describing the heatmap blob a calibration implies: the estimate covariance
+/// `cov` (normalized units, already scaled by `[tracking] covariance_scale`) as one sigma along
+/// its principal axes, in pixels of a `monitor` sized screen and as fractions of the screen
+/// height (the unit of `[heatmap] min_sigma`/`max_sigma`).
+pub fn describe_blob(cov: [[f32; 2]; 2], monitor: [u32; 2], covariance_scale: f32) -> String {
+    let (w, h) = (monitor[0].max(1) as f32, monitor[1].max(1) as f32);
+    let sxy = 0.5 * (cov[0][1] + cov[1][0]);
+    let Some(e) = crate::heatmap::eigen_sym2(cov[0][0] * w * w, sxy * w * h, cov[1][1] * h * h) else {
+        return "calibration installed: the gaze estimates carry no usable covariance".to_string();
+    };
+    let (s1, s2) = (e.l1.max(0.0).sqrt(), e.l2.max(0.0).sqrt());
+    let deg = e.angle.to_degrees().rem_euclid(180.0);
+    format!(
+        "calibration installed: gaze blob sigma {s1:.0} x {s2:.0} px ({:.3} x {:.3} of the screen height, major axis at {deg:.0} deg from horizontal; mean of the first {BLOB_LOG_ESTIMATES} estimates, covariance_scale {covariance_scale})",
+        s1 / h,
+        s2 / h,
+    )
 }
 
 impl Pipeline {
@@ -253,6 +302,7 @@ impl Pipeline {
             capture_info: None,
             pool_file: None,
             pool_ctx: None,
+            blob_log: None,
         }
     }
 
@@ -402,6 +452,34 @@ impl Pipeline {
         self.active
     }
 
+    /// The calibration runs combined in the calibration in use (trackers that pool runs; the
+    /// saved pool counts when it belongs to the calibration in use).
+    pub fn calibration_runs(&self) -> Option<usize> {
+        let saved = self.saved.as_ref().filter(|_| self.active)?;
+        let pool = self.pool_file.as_ref().filter(|p| p.ctx == saved.ctx)?;
+        self.engine.pool_len(&pool.blob)
+    }
+
+    /// Settings window: smoothing, confidence gate, blob size, face-detection rate and hotkey
+    /// names take effect at once.
+    pub fn set_tuning(&mut self, t: &crate::backend::LiveTuning) {
+        let temporal = TemporalConfig::with_smoothing(t.smoothing);
+        self.cfg.tracker.temporal = temporal;
+        self.engine.set_temporal(temporal);
+        self.cfg.min_confidence = t.min_confidence;
+        self.cfg.covariance_scale = t.covariance_scale;
+        self.cfg.face_interval = 1.0 / f64::from(t.face_detect_hz.max(0.1));
+        self.cfg.preview_key = t.preview_key.clone();
+        self.cfg.calibrate_key = t.calibrate_key.clone();
+        tracing::debug!(
+            "tracking settings changed: smoothing {}, min_confidence {}, covariance_scale {}, face_detect_hz {}",
+            t.smoothing,
+            t.min_confidence,
+            t.covariance_scale,
+            t.face_detect_hz
+        );
+    }
+
     /// The installed calibration's bytes (tests).
     #[cfg(test)]
     pub(crate) fn installed_calibration_bytes(&self) -> Option<Vec<u8>> {
@@ -435,6 +513,7 @@ impl Pipeline {
                         tracing::info!("using the saved calibration ({})", s.ctx);
                         self.active = true;
                         self.mismatch_logged = None;
+                        self.blob_log = Some(BlobLog::default());
                     }
                     Err(e) => tracing::warn!("the saved calibration ({}) could not be installed: {e}", s.ctx),
                 }
@@ -442,6 +521,7 @@ impl Pipeline {
         } else if !wanted && self.active {
             self.engine.clear_calibration();
             self.active = false;
+            self.blob_log = None;
         }
         if !wanted
             && let (Some(s), Some(c)) = (&self.saved, &ctx)
@@ -543,6 +623,12 @@ impl Pipeline {
         } else {
             None
         };
+        if let (Some(log), Some(e)) = (&mut self.blob_log, &estimate)
+            && log.add(e.cov)
+        {
+            tracing::info!("{}", describe_blob(log.mean(), self.monitor_size, self.cfg.covariance_scale));
+            self.blob_log = None;
+        }
         let status = match out.failure {
             Some(message) => BackendStatus::Error(message),
             None => raw_status(out.state, self.active || self.session.is_some()),
@@ -763,6 +849,25 @@ mod tests {
     use gaze_core::RotRect;
 
     #[test]
+    fn blob_log_line() {
+        // The live landmark covariance on 2560x1440: 0.08 of the width by 0.126 of the height.
+        let cov = [[0.08f32 * 0.08, 0.0], [0.0, 0.126 * 0.126]];
+        let line = describe_blob(cov, [2560, 1440], 1.0);
+        assert!(line.starts_with("calibration installed: gaze blob sigma 205 x 181 px (0.142 x 0.126 of the screen height, major axis at 0 deg"), "{line}");
+        // Rotated 90 degrees: the major axis is vertical.
+        let tall = describe_blob([[0.01 * 0.01, 0.0], [0.0, 0.1 * 0.1]], [1000, 1000], 2.0);
+        assert!(tall.contains("100 x 10 px (0.100 x 0.010") && tall.contains("at 90 deg") && tall.ends_with("covariance_scale 2)"), "{tall}");
+        assert!(describe_blob([[f32::NAN; 2]; 2], [1, 1], 1.0).contains("no usable covariance"));
+        let mut log = BlobLog::default();
+        for i in 0..BLOB_LOG_ESTIMATES {
+            assert_eq!(log.add(if i % 2 == 0 { [[1.0, 0.0], [0.0, 3.0]] } else { [[3.0, 0.0], [0.0, 1.0]] }), i + 1 == BLOB_LOG_ESTIMATES);
+        }
+        assert!(!log.add([[f32::NAN; 2]; 2]) || log.n == BLOB_LOG_ESTIMATES);
+        let m = log.mean();
+        assert!((m[0][0] - 2.0).abs() < 1e-6 && (m[1][1] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn pool_follows_the_context() {
         let ctx = |camera: &str, monitor: [u32; 2]| CalibrationContext { engine: EngineKind::Landmarks, camera: camera.into(), frame_size: [1920, 1080], monitor_size: monitor };
         let here = ctx("cam", [2560, 1440]);
@@ -834,6 +939,29 @@ mod tests {
         assert_eq!((b.x, b.y, b.w, b.h), (6.0, 18.0, 8.0, 4.0));
         let b = rot_rect_bounds(&RotRect { center: [0.0, 0.0], half_size: [4.0, 2.0], angle: std::f32::consts::FRAC_PI_2 });
         assert!((b.w - 4.0).abs() < 1e-4 && (b.h - 8.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn live_tuning_reaches_the_running_pipeline() {
+        let mut p = Pipeline::new(PipelineConfig::default(), [1920, 1080]);
+        let t = crate::backend::LiveTuning {
+            smoothing: 0.8,
+            min_confidence: 0.4,
+            covariance_scale: 2.5,
+            face_detect_hz: 4.0,
+            preview_key: "Ctrl+F1".into(),
+            calibrate_key: "Ctrl+F2".into(),
+        };
+        p.set_tuning(&t);
+        let c = p.config();
+        assert_eq!(c.tracker.temporal, TemporalConfig::with_smoothing(0.8));
+        assert_eq!((c.min_confidence, c.covariance_scale, c.face_interval), (0.4, 2.5, 0.25));
+        assert_eq!((c.preview_key.as_str(), c.calibrate_key.as_str()), ("Ctrl+F1", "Ctrl+F2"));
+        // The same values as the config gives at start-up.
+        let mut cfg = crate::config::Config::default();
+        cfg.tracking.smoothing = 0.8;
+        assert_eq!(crate::backend::LiveTuning::from_config(&cfg).smoothing, 0.8);
+        assert_eq!(p.calibration_runs(), None, "nothing installed");
     }
 
     #[test]

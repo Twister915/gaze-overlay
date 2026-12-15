@@ -68,7 +68,7 @@ fn offscreen_heatmap_render_pixels() {
         texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
-    let settings = SplatSettings { decay_seconds: 2.0, min_sigma: 0.08, max_sigma: 0.3, intensity: 1.0 };
+    let settings = SplatSettings { decay_seconds: 2.0, min_sigma: 0.08, max_sigma: 0.3, intensity: 1.0, uncertainty_dimming: 1.0 };
     let est = GazeEstimate { pos: [0.5, 0.5], cov: [[0.0, 0.0], [0.0, 0.0]], confidence: 1.0, timestamp: 0.0 };
     // Weight of one 2-second sample = intensity: the peak should be ~1.
     let splat = splat_from_estimate(&est, w as f32 / h as f32, &settings, 2.0).unwrap();

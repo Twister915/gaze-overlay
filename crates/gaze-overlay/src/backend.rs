@@ -367,6 +367,60 @@ impl BackendUpdate {
     }
 }
 
+/// What the settings window shows about the running backend ([`GazeBackend::info`]). `None`
+/// fields are not known (yet).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BackendInfo {
+    /// The camera's name.
+    pub camera: Option<String>,
+    /// The capture mode in use, e.g. `"1920x1080 NV12 at 30 fps"`.
+    pub mode: Option<String>,
+    /// The frame rate the camera actually delivers.
+    pub fps: Option<f64>,
+    /// The tracker in use, e.g. `"landmarks"` or `"classical (fallback)"`.
+    pub tracker: Option<String>,
+    /// Why the tracker in use is not the one asked for.
+    pub tracker_note: Option<String>,
+    /// A calibration is in use.
+    pub calibrated: Option<bool>,
+    /// Calibration runs combined in it (trackers that pool runs).
+    pub runs: Option<usize>,
+    /// The tracker combines calibration runs ("Add another run").
+    pub keeps_runs: bool,
+}
+
+/// The settings a running backend takes without a restart ([`GazeBackend::set_tuning`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveTuning {
+    /// `[tracking] smoothing`.
+    pub smoothing: f32,
+    /// `[tracking] min_confidence`.
+    pub min_confidence: f32,
+    /// `[tracking] covariance_scale`.
+    pub covariance_scale: f32,
+    /// `[tracking] face_detect_hz`.
+    pub face_detect_hz: f32,
+    /// Hotkey text in messages: camera preview.
+    pub preview_key: String,
+    /// Hotkey text in messages: calibrate.
+    pub calibrate_key: String,
+}
+
+impl LiveTuning {
+    /// From the config.
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        let t = &cfg.tracking;
+        Self {
+            smoothing: t.smoothing,
+            min_confidence: t.min_confidence,
+            covariance_scale: t.covariance_scale,
+            face_detect_hz: t.face_detect_hz,
+            preview_key: cfg.hotkeys.toggle_preview.to_string(),
+            calibrate_key: cfg.hotkeys.calibrate.to_string(),
+        }
+    }
+}
+
 /// What the calibration screen shows, reported through [`GazeBackend::calibration_stage`]
 /// whenever it changes. Positions are normalized to the target monitor.
 #[derive(Debug, Clone, PartialEq)]
@@ -575,6 +629,18 @@ pub trait GazeBackend: Send {
     /// tracker in use (files included). A run in progress is cancelled. Default: nothing to
     /// forget.
     fn reset_calibration(&mut self) {}
+
+    /// Settings that changed while running (settings window): apply them without a restart.
+    /// Default: ignored (the shell restarts the backend for everything else).
+    fn set_tuning(&mut self, tuning: &LiveTuning) {
+        let _ = tuning;
+    }
+
+    /// For the settings window: camera, mode, measured rate, tracker, calibration. Cheap (a
+    /// copy of what the worker last published). Default: nothing known.
+    fn info(&self) -> BackendInfo {
+        BackendInfo::default()
+    }
 
     /// Stop threads and release the camera. Called once at exit; must not take long (< 1 s).
     fn shutdown(&mut self) {}

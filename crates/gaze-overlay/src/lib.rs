@@ -30,6 +30,7 @@ pub mod camera_backend;
 pub mod cli;
 pub mod colormap;
 pub mod config;
+pub mod config_edit;
 pub mod engine;
 pub mod engine_classical;
 pub mod engine_landmarks;
@@ -49,6 +50,8 @@ pub mod platform;
 pub mod raw_recorder;
 pub mod recorder;
 pub mod saved;
+pub mod settings_layout;
+pub mod settings_model;
 pub mod simulate;
 pub mod status;
 pub mod toml_lite;
@@ -79,6 +82,38 @@ pub trait Integration {
     /// `--camera-test`: run a diagnostic and print results to stdout. `save_frame`: also save
     /// a frame as PGM there.
     fn camera_test(&self, config: &Config, save_frame: Option<&std::path::Path>) -> ExitCode;
+
+    /// The settings window's "Test camera": a job that opens the configured camera, measures
+    /// it for a few seconds and returns a short report (or why it failed). The shell runs it on
+    /// its own thread while the backend is stopped, so the camera is free. Default: none.
+    fn camera_test_job(&self, config: &Config) -> CameraTestJob {
+        let _ = config;
+        Box::new(|| Err("Camera test is not available here.".to_string()))
+    }
+}
+
+/// See [`Integration::camera_test_job`].
+pub type CameraTestJob = Box<dyn FnOnce() -> Result<String, String> + Send>;
+
+/// The settings window's short camera test report.
+fn camera_test_summary(r: &gaze_capture::DiagnosticsReport) -> String {
+    let mut s = format!(
+        "{}: {}, opened in {:.1} s.\r\nMeasured {:.1} fps ({} frames skipped by the camera). Brightness {:.0} of 255.",
+        r.camera.device.name,
+        r.camera.format,
+        r.open_time.as_secs_f64(),
+        r.measured_fps,
+        r.frames_skipped,
+        r.mean_brightness
+    );
+    match &r.face_detection {
+        gaze_capture::FaceDetectionStatus::Available(_) => {
+            s.push_str(&format!(" Face found in {} of {} checks.", r.frames_with_face, r.frames_checked_for_face));
+        }
+        gaze_capture::FaceDetectionStatus::Unavailable(e) => s.push_str(&format!(" Face detection unavailable: {e}.")),
+        gaze_capture::FaceDetectionStatus::Skipped => {}
+    }
+    s
 }
 
 /// The product: webcam backend by default, the mouse simulator with `--simulate`.
@@ -122,6 +157,30 @@ impl Integration for DefaultIntegration {
             }
         }
     }
+
+    fn camera_test_job(&self, config: &Config) -> CameraTestJob {
+        let request = camera_backend::camera_request(&config.camera);
+        Box::new(move || {
+            let options = gaze_capture::DiagnosticsOptions {
+                request: gaze_capture::CameraRequest { open_timeout: std::time::Duration::from_secs(10), ..request },
+                frames: 30,
+                warmup: std::time::Duration::from_secs(1),
+                measure_for: std::time::Duration::from_secs(2),
+                ..gaze_capture::DiagnosticsOptions::default()
+            };
+            match gaze_capture::capture_diagnostics(&options) {
+                Ok(report) => {
+                    tracing::info!("camera test (settings window):\n{report}");
+                    Ok(camera_test_summary(&report))
+                }
+                Err(e) => {
+                    let (status, _) = messages::camera_error_status(&e);
+                    tracing::warn!("camera test (settings window) failed: {e}");
+                    Err(format!("Camera test failed: {e}\r\n{}", status.describe()))
+                }
+            }
+        })
+    }
 }
 
 static ALLOCATOR_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
@@ -130,6 +189,11 @@ static ALLOCATOR_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::
 /// `#[global_allocator]` of the binary). Call before [`run`]; without it the log says "system".
 pub fn set_allocator_name(name: &'static str) {
     let _ = ALLOCATOR_NAME.set(name);
+}
+
+/// The allocator named with [`set_allocator_name`] ("system" without one).
+pub fn allocator_name() -> &'static str {
+    ALLOCATOR_NAME.get().copied().unwrap_or("system")
 }
 
 /// Shows what the command-line parser returned instead of a command line: help or version text
@@ -225,19 +289,23 @@ pub fn run(integration: &dyn Integration) -> ExitCode {
     let log_path = logging::init(&log_dir, console);
     logging::install_panic_hook(platform::tray::emergency_remove);
     tracing::info!("gaze-overlay {} starting (simulate={})", env!("CARGO_PKG_VERSION"), cli.simulate);
-    tracing::info!("memory allocator: {}", ALLOCATOR_NAME.get().copied().unwrap_or("system"));
+    tracing::info!("memory allocator: {}", allocator_name());
 
     let mut loaded = config::load_or_create(&config_path);
     for note in &loaded.notes {
         tracing::info!("{note}");
     }
+    // Command-line settings: in force for this session, never written to config.toml.
+    let mut overrides = Vec::new();
     if let Some(dir) = &cli.record {
         tracing::info!("recording calibrations to {}", dir.display());
         loaded.config.debug.record_dir = Some(dir.clone());
+        overrides.push(config_edit::KeyEdit::set("debug", "record_dir", config::toml_string(&dir.display().to_string()), "\"\""));
     }
     if let Some(dir) = &cli.record_raw {
         tracing::info!("raw recording of calibrations to {}", dir.display());
         loaded.config.debug.record_raw_dir = Some(dir.clone());
+        overrides.push(config_edit::KeyEdit::set("debug", "record_raw_dir", config::toml_string(&dir.display().to_string()), "\"\""));
     }
     if cli.simulate && loaded.config.debug.record_raw_dir.is_some() {
         tracing::warn!("raw recording needs the camera; it is off with --simulate");
@@ -279,16 +347,17 @@ pub fn run(integration: &dyn Integration) -> ExitCode {
         Err(e) => {
             tracing::warn!("single-instance check failed ({e}); continuing");
             // Hold nothing; better to run than to refuse.
-            return run_app(integration, cli.simulate, console, loaded, log_path);
+            let info = app::StartupInfo { loaded, overrides, simulate: cli.simulate, console, log_path };
+            return run_app(integration, info);
         }
     };
-    run_app(integration, cli.simulate, console, loaded, log_path)
+    let info = app::StartupInfo { loaded, overrides, simulate: cli.simulate, console, log_path };
+    run_app(integration, info)
 }
 
-fn run_app(integration: &dyn Integration, simulate: bool, console: bool, loaded: config::LoadedConfig, log_path: Option<std::path::PathBuf>) -> ExitCode {
-    let backend = integration.make_backend(simulate, &loaded.config);
-    let info = app::StartupInfo { loaded, simulate, console, log_path };
-    match app::App::new(info, backend) {
+fn run_app(integration: &dyn Integration, info: app::StartupInfo) -> ExitCode {
+    let console = info.console;
+    match app::App::new(info, integration) {
         Ok(app) => app.run(),
         Err(e) => fatal(&format!("cannot start the overlay: {e}"), console),
     }

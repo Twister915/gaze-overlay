@@ -22,7 +22,7 @@
 //! synchronously sending messages) harmless and keeps the wndproc panic-free.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,10 +31,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetLayeredWindowAttributes,
     SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUERYENDSESSION, WM_QUIT,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUERYENDSESSION, WM_QUIT,
     WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
+use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::core::{PCWSTR, w};
 
 use super::monitor::RectI;
@@ -52,8 +53,14 @@ const CLASS_NAME: PCWSTR = w!("GazeOverlayWindowClass");
 pub enum WinEvent {
     /// `WM_HOTKEY` with this id.
     Hotkey(i32),
-    /// The tray icon was clicked (show the menu).
+    /// The tray icon was right-clicked (show the menu).
     TrayActivate,
+    /// The tray icon was left-clicked: the menu, unless a double-click follows.
+    TrayClick,
+    /// The tray icon was double-clicked (open the settings).
+    TrayDoubleClick,
+    /// The tray notification was clicked (open the settings).
+    BalloonClick,
     /// Display configuration or resolution changed.
     DisplayChanged,
     /// The overlay's DPI changed.
@@ -71,6 +78,8 @@ thread_local! {
 }
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// The last tray message was a double-click (its button-up is not a click).
+static AFTER_DOUBLE_CLICK: AtomicBool = AtomicBool::new(false);
 
 fn push_event(ev: WinEvent) {
     EVENTS.with(|q| {
@@ -98,8 +107,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_TRAY => {
             let m = (lparam.0 & 0xFFFF) as u32;
-            if m == WM_RBUTTONUP || m == WM_LBUTTONUP || m == WM_CONTEXTMENU {
+            // A double-click arrives as down, up, double-click, up: the second up is not a click.
+            if m == WM_LBUTTONDBLCLK {
+                AFTER_DOUBLE_CLICK.store(true, Ordering::Relaxed);
+                push_event(WinEvent::TrayDoubleClick);
+            } else if m == WM_LBUTTONUP {
+                if !AFTER_DOUBLE_CLICK.swap(false, Ordering::Relaxed) {
+                    push_event(WinEvent::TrayClick);
+                }
+            } else if m == WM_RBUTTONUP || m == WM_CONTEXTMENU {
                 push_event(WinEvent::TrayActivate);
+            } else if m == NIN_BALLOONUSERCLICK {
+                push_event(WinEvent::BalloonClick);
             }
             LRESULT(0)
         }
@@ -324,6 +343,10 @@ pub fn pump_messages() -> bool {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
                 return false;
+            }
+            // Keyboard navigation of the settings window (it dispatches what it handles).
+            if super::settings_window::pre_translate(&msg) {
+                continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);

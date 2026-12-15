@@ -6,10 +6,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
 };
-use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics, HICON,
-    ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY,
+    ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
 use windows::core::{HSTRING, PCWSTR};
@@ -70,6 +72,23 @@ impl TrayIcon {
         // SAFETY: as in `add`; deleting a non-existent icon just fails.
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &d) };
         self.add();
+    }
+
+    /// Shows a notification from the icon (no sound). Clicking it sends
+    /// `NIN_BALLOONUSERCLICK` to the window.
+    pub fn notify(&mut self, title: &str, text: &str) {
+        if !self.added {
+            return;
+        }
+        let mut d = self.data();
+        d.uFlags = NIF_INFO;
+        d.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        super::copy_to_wide_buf(title, &mut d.szInfoTitle);
+        super::copy_to_wide_buf(text, &mut d.szInfo);
+        // SAFETY: as in `add`, modifying our own icon.
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool() {
+            tracing::debug!("could not show the tray notification");
+        }
     }
 
     /// Updates the tooltip (max 127 characters).
@@ -161,7 +180,8 @@ pub fn icon_pixels(size: u32) -> Vec<u32> {
     out
 }
 
-fn create_icon() -> windows::core::Result<HICON> {
+/// The app icon (tray, settings window), at the small-icon size. The caller destroys it.
+pub(crate) fn create_icon() -> windows::core::Result<HICON> {
     // SAFETY: plain query.
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as u32;
     let pixels = icon_pixels(size);
@@ -223,6 +243,8 @@ pub struct MenuState {
 /// A tray menu choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuCommand {
+    /// Open the settings window.
+    Settings,
     /// Start (or cancel) calibration.
     Calibrate,
     /// Forget the calibration and every calibration run (e.g. after moving the camera).
@@ -238,7 +260,8 @@ pub enum MenuCommand {
 }
 
 impl MenuCommand {
-    const ALL: [Self; 6] = [Self::Calibrate, Self::ResetCalibration, Self::ToggleHeatmap, Self::TogglePreview, Self::OpenConfigFolder, Self::Quit];
+    const ALL: [Self; 7] =
+        [Self::Settings, Self::Calibrate, Self::ResetCalibration, Self::ToggleHeatmap, Self::TogglePreview, Self::OpenConfigFolder, Self::Quit];
 
     fn id(self) -> usize {
         self as usize + 1
@@ -258,6 +281,9 @@ pub fn show_menu(hwnd: HWND, s: &MenuState) -> Option<MenuCommand> {
             let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, flags, cmd.id(), &HSTRING::from(text));
         };
+        item(MenuCommand::Settings, "Settings…".to_string(), false);
+        let _ = SetMenuDefaultItem(menu, MenuCommand::Settings.id() as u32, 0);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let cal = if s.calibrating { "Cancel calibration" } else { "Calibrate" };
         item(MenuCommand::Calibrate, format!("{cal}\t{}", s.calibrate_key), false);
         item(MenuCommand::ResetCalibration, "Reset calibration".to_string(), false);

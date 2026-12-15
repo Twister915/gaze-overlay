@@ -23,7 +23,8 @@ use gaze_capture::{Camera, CameraRequest, CapturePreference, CaptureError, Devic
 use gaze_types::{FaceBox, GazeEstimate};
 
 use crate::backend::{
-    BackendStatus, BackendUpdate, CalibrationStage, CalibrationSummary, GazeBackend, PreviewFrame, ShellClock, TargetMonitor, UiWaker,
+    BackendInfo, BackendStatus, BackendUpdate, CalibrationStage, CalibrationSummary, GazeBackend, LiveTuning, PreviewFrame, ShellClock,
+    TargetMonitor, UiWaker,
 };
 use crate::config::{CameraConfig, Config, EngineSetting};
 use crate::engine;
@@ -171,6 +172,8 @@ enum Cmd {
     Cancel(u64),
     /// "Reset calibration" (tray menu).
     ResetCalibration,
+    /// Settings changed while running.
+    Tuning(LiveTuning),
     Shutdown,
 }
 
@@ -184,11 +187,21 @@ struct Outbox {
     reference: Option<(u64, u64)>,
     /// A one-time message for the user (the tracker fallback).
     notice: Option<String>,
+    /// For the settings window.
+    info: BackendInfo,
 }
 
 impl Outbox {
     fn new() -> Self {
-        Self { estimates: VecDeque::new(), status: BackendStatus::Starting, preview: None, result: None, reference: None, notice: None }
+        Self {
+            estimates: VecDeque::new(),
+            status: BackendStatus::Starting,
+            preview: None,
+            result: None,
+            reference: None,
+            notice: None,
+            info: BackendInfo::default(),
+        }
     }
 }
 
@@ -376,6 +389,14 @@ impl GazeBackend for CameraBackend {
         self.send(Cmd::ResetCalibration);
     }
 
+    fn set_tuning(&mut self, tuning: &LiveTuning) {
+        self.send(Cmd::Tuning(tuning.clone()));
+    }
+
+    fn info(&self) -> BackendInfo {
+        lock(&self.outbox).info.clone()
+    }
+
     fn shutdown(&mut self) {
         if self.shut_down {
             return;
@@ -451,6 +472,11 @@ struct Worker {
     reference_request: Option<(u64, u64)>,
     camera: Option<Camera>,
     camera_desc: String,
+    /// For the settings window: the camera's name and mode (kept while it is closed).
+    camera_name: Option<String>,
+    camera_mode: Option<String>,
+    /// Why the tracker in use is not the one asked for.
+    tracker_note: Option<String>,
     /// Delivered frame size of the open camera.
     frame_size: Option<[u32; 2]>,
     /// The frame rate the camera actually delivers.
@@ -484,6 +510,9 @@ impl Worker {
             clock,
             camera: None,
             camera_desc: String::new(),
+            camera_name: None,
+            camera_mode: None,
+            tracker_note: None,
             frame_size: None,
             rate: FrameRateMonitor::new(),
             capture_info: String::new(),
@@ -505,6 +534,7 @@ impl Worker {
         }
         self.choose_engine();
         self.load_saved();
+        self.publish_info();
         loop {
             let wait = if self.camera.is_some() {
                 Duration::ZERO
@@ -552,9 +582,28 @@ impl Worker {
         }
         self.pipeline = Pipeline::with_engine(self.settings.pipeline.clone(), choice.engine, self.monitor);
         self.pipeline.set_engine_label(choice.label);
+        self.tracker_note = choice.banner.clone();
         if let Some(text) = choice.banner {
             lock(&self.outbox).notice = Some(text);
             self.waker.wake();
+        }
+    }
+
+    /// What the settings window shows ([`GazeBackend::info`]); after anything it shows changed.
+    fn publish_info(&mut self) {
+        let info = BackendInfo {
+            camera: self.camera_name.clone(),
+            mode: self.camera_mode.clone(),
+            fps: self.camera.as_ref().and(self.rate.rate()),
+            tracker: Some(self.pipeline.engine_label().to_string()),
+            tracker_note: self.tracker_note.clone(),
+            calibrated: Some(self.pipeline.is_calibrated()),
+            runs: self.pipeline.calibration_runs(),
+            keeps_runs: self.pipeline.engine_keeps_runs(),
+        };
+        let mut o = lock(&self.outbox);
+        if o.info != info {
+            o.info = info;
         }
     }
 
@@ -636,6 +685,7 @@ impl Worker {
             if !self.handle(c) {
                 return false;
             }
+            self.publish_info();
             next = match self.rx.try_recv() {
                 Ok(c) => Some(c),
                 Err(TryRecvError::Empty) => None,
@@ -764,6 +814,7 @@ impl Worker {
                 }
                 self.reset_calibration();
             }
+            Cmd::Tuning(t) => self.pipeline.set_tuning(&t),
             Cmd::Reference(..) | Cmd::BeginTarget(..) | Cmd::EndTarget(..) | Cmd::Finish(_) | Cmd::Commit(_) | Cmd::Cancel(_) => {}
         }
         true
@@ -789,6 +840,8 @@ impl Worker {
             Ok(cam) => {
                 let info = cam.info();
                 self.camera_desc = format!("{} ({})", info.device.name, info.format);
+                self.camera_name = Some(info.device.name.clone());
+                self.camera_mode = Some(info.format.to_string());
                 self.frame_size = Some([info.format.width, info.format.height]);
                 self.rate.reset();
                 self.set_capture_info(None);
@@ -798,6 +851,7 @@ impl Worker {
                 self.last_frame = self.clock.now();
                 self.last_error = None;
                 self.ensure_face_finder();
+                self.publish_info();
             }
             Err(e) => self.camera_failed(&e, "open"),
         }
@@ -842,6 +896,7 @@ impl Worker {
         if let Some(cam) = self.camera.take() {
             drop(cam);
             tracing::info!("camera closed");
+            self.publish_info();
         }
     }
 
@@ -872,6 +927,7 @@ impl Worker {
         if text != self.capture_info {
             self.pipeline.set_capture_info((!text.is_empty()).then(|| text.clone()));
             self.capture_info = text;
+            self.publish_info();
         }
     }
 

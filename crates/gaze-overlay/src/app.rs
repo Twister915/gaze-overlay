@@ -26,9 +26,15 @@ use std::time::Duration;
 
 use gaze_types::GazeEstimate;
 
-use crate::backend::{BackendStatus, BackendUpdate, CalibrationStage, GazeBackend, PreviewMarker, ShellClock, UiWaker};
+mod settings_ui;
+
+use crate::Integration;
+use crate::backend::{BackendStatus, BackendUpdate, CalibrationStage, CalibrationSummary, GazeBackend, PreviewMarker, ShellClock, UiWaker};
 use crate::calibration::{CalibrationAction, CalibrationFlow, CalibrationTimings, Phase, calibration_targets};
 use crate::config::{Config, LoadedConfig};
+use crate::config_edit::KeyEdit;
+use crate::platform::settings_window;
+use crate::settings_model::SettingsModel;
 use crate::gpu::renderer::{FrameStatus, GpuError, GpuOptions, Renderer};
 use crate::gpu::scene::{CompositeSettings, FrameInput, HeatInput};
 use crate::heatmap::{DensityBound, SampleClock, SplatParams, SplatSettings, decay_factor, splat_from_estimate, tone_scale};
@@ -123,6 +129,8 @@ pub fn tooltip_text(simulate: bool, status: &BackendStatus, heat: bool, calibrat
 pub struct StartupInfo {
     /// Loaded configuration (with warnings/errors to surface).
     pub loaded: LoadedConfig,
+    /// Command-line settings (`--record`, `--record-raw`): in force, never written to the file.
+    pub overrides: Vec<KeyEdit>,
     /// `--simulate`.
     pub simulate: bool,
     /// A console is attached.
@@ -138,11 +146,22 @@ struct Gpu {
 }
 
 /// The running application.
-pub struct App {
+pub struct App<'a> {
     cfg: Config,
     config_path: PathBuf,
-    simulate: bool,
+    log_path: Option<PathBuf>,
     clock: ShellClock,
+    /// Makes backends (restarts after settings changes) and runs the camera test.
+    integration: &'a dyn Integration,
+    /// The settings in force and edits not yet written (the settings window edits these).
+    settings: SettingsModel,
+    /// The settings window and its state.
+    ui: settings_ui::SettingsUi,
+    /// The last calibration result this session (settings window).
+    last_calibration: Option<CalibrationSummary>,
+    /// A left click on the tray icon shows the menu at this time, unless a double-click
+    /// (settings) came first.
+    tray_click_at: Option<f64>,
 
     backend: Box<dyn GazeBackend>,
     waker: UiWaker,
@@ -198,12 +217,19 @@ pub struct App {
     quit: bool,
 }
 
-impl App {
+impl<'a> App<'a> {
     /// Creates windows, renderer, tray and hotkeys and starts the backend. On error returns a
     /// message for the user (the caller shows it).
-    pub fn new(info: StartupInfo, backend: Box<dyn GazeBackend>) -> Result<Self, String> {
-        let StartupInfo { loaded, simulate, console: has_console, log_path } = info;
-        let cfg = loaded.config.clone();
+    pub fn new(info: StartupInfo, integration: &'a dyn Integration) -> Result<Self, String> {
+        let StartupInfo { loaded, overrides, simulate, console: has_console, log_path } = info;
+        // The settings window edits the file as it is on disk (the template if there is none).
+        let text = std::fs::read_to_string(&loaded.path).unwrap_or_else(|_| crate::config::default_config_text());
+        let settings = SettingsModel::new(text, overrides, simulate);
+        if settings.config() != &loaded.config {
+            tracing::warn!("settings: the file changed while starting; using what it holds now");
+        }
+        let cfg = settings.config().clone();
+        let backend = integration.make_backend(simulate, &cfg);
         let clock = ShellClock::new();
 
         let monitors = monitor::enumerate_monitors();
@@ -234,8 +260,13 @@ impl App {
 
         let mut app = Self {
             config_path: loaded.path.clone(),
-            simulate,
+            log_path: log_path.clone(),
             clock,
+            integration,
+            settings,
+            ui: settings_ui::SettingsUi::default(),
+            last_calibration: None,
+            tray_click_at: None,
             backend,
             waker,
             gpu: None,
@@ -302,6 +333,14 @@ impl App {
         }
         if loaded.created {
             tracing::info!("created default config at {}", loaded.path.display());
+            // First launch: say where the app is, without showing or focusing any window.
+            let text = format!(
+                "gaze-overlay runs in the notification area. Double-click its icon for settings; press {} to calibrate.",
+                app.cfg.hotkeys.calibrate
+            );
+            if let Some(t) = &mut app.tray {
+                t.notify("gaze-overlay is running", &text);
+            }
         }
         if let Some(w) = mon_warning {
             tracing::warn!("{w}");
@@ -438,6 +477,9 @@ impl App {
         self.visible = false;
     }
 
+    /// Registers the four hotkeys from the config. While the settings window's Hotkeys page is
+    /// in use they are only tried (registered and released at once), so pressing one there
+    /// reaches the hotkey box instead of triggering it; the outcome is shown on that page.
     fn register_hotkeys(&mut self) {
         let now = self.now();
         let keys: [(i32, Hotkey, &str); 4] = [
@@ -446,27 +488,36 @@ impl App {
             (ids::TOGGLE_PREVIEW, self.cfg.hotkeys.toggle_preview, "toggle_preview"),
             (ids::QUIT, self.cfg.hotkeys.quit, "quit"),
         ];
+        let suspended = self.ui.hotkeys_suspended;
         let mut failed = Vec::new();
-        for (id, key, name) in keys {
-            if let Err(e) = self.hotkeys.register(id, key) {
-                tracing::warn!("hotkey {name} = {key} is unavailable ({e}); use the tray menu or change [hotkeys] {name}");
-                failed.push(format!("{key}"));
+        for (i, (id, key, name)) in keys.into_iter().enumerate() {
+            match self.hotkeys.register(id, key) {
+                Ok(()) => self.ui.hotkey_errors[i] = None,
+                Err(e) => {
+                    tracing::warn!("hotkey {name} = {key} is unavailable ({e}); use the tray menu or change it in the settings");
+                    failed.push(format!("{key}"));
+                    self.ui.hotkey_errors[i] = Some(e);
+                }
+            }
+            if suspended {
+                self.hotkeys.unregister(id);
             }
         }
-        if !failed.is_empty() {
+        if !failed.is_empty() && !suspended {
             self.banners.push(
-                format!("Hotkey {} is taken by another app - use the tray menu or edit config.toml", failed.join(", ")),
+                format!("Hotkey {} is taken by another app - use the tray menu, or change it in Settings", failed.join(", ")),
                 BannerKind::Warning,
                 now,
                 BANNER_WARN,
                 Some("hotkeys"),
             );
+            self.dirty = true;
         }
     }
 
     fn tooltip(&self) -> String {
         tooltip_text(
-            self.simulate,
+            self.settings.demo(),
             &self.status,
             self.heat_enabled,
             self.calibration.is_some(),
@@ -501,6 +552,9 @@ impl App {
             for ev in window::take_events() {
                 self.handle_event(ev);
             }
+            for ev in settings_window::take_events() {
+                self.handle_ui_event(ev);
+            }
             if self.quit {
                 break;
             }
@@ -511,8 +565,13 @@ impl App {
             self.advance_calibration(now);
             self.banners.prune(now);
             self.try_recover_gpu(now);
+            let settings_deadline = self.settings_tick(now);
 
             let timeout = self.frame(now);
+            let timeout = match (timeout, compute_timeout(now, None, &[settings_deadline, self.tray_click_at])) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             timer::wait(self.timer.as_ref(), timeout);
         }
         self.shutdown();
@@ -529,8 +588,24 @@ impl App {
                 ids::CANCEL => self.cancel_calibration(),
                 _ => {}
             },
-            WinEvent::TrayActivate => self.show_tray_menu(),
-            WinEvent::DisplayChanged | WinEvent::DpiChanged => self.refit(),
+            WinEvent::TrayActivate => {
+                self.tray_click_at = None;
+                self.show_tray_menu();
+            }
+            WinEvent::TrayClick => {
+                // SAFETY: plain query.
+                let dbl = f64::from(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }) / 1000.0;
+                self.tray_click_at = Some(self.now() + dbl.clamp(0.1, 1.0));
+            }
+            WinEvent::TrayDoubleClick | WinEvent::BalloonClick => {
+                self.tray_click_at = None;
+                self.open_settings();
+            }
+            WinEvent::DisplayChanged | WinEvent::DpiChanged => {
+                self.refit();
+                self.ui.monitors_stale = true;
+                self.refresh_settings();
+            }
             WinEvent::CloseRequested | WinEvent::EndSession => self.quit = true,
             WinEvent::TaskbarCreated => {
                 if let Some(t) = &mut self.tray {
@@ -551,6 +626,7 @@ impl App {
             quit_key: self.cfg.hotkeys.quit.to_string(),
         };
         match crate::platform::tray::show_menu(self.control.hwnd(), &s) {
+            Some(MenuCommand::Settings) => self.open_settings(),
             Some(MenuCommand::Calibrate) => self.toggle_calibration(),
             Some(MenuCommand::ResetCalibration) => self.reset_calibration(),
             Some(MenuCommand::ToggleHeatmap) => self.toggle_heatmap(),
@@ -610,6 +686,7 @@ impl App {
         self.sync_active();
         self.update_tooltip();
         self.dirty = true;
+        self.refresh_settings();
     }
 
     fn toggle_preview(&mut self) {
@@ -624,6 +701,7 @@ impl App {
         }
         self.sync_active();
         self.dirty = true;
+        self.refresh_settings();
     }
 
     fn toggle_calibration(&mut self) {
@@ -861,7 +939,10 @@ impl App {
             };
             let early = delivered && !self.awaiting_result;
             match (&r, delivered) {
-                (Ok(s), true) => tracing::info!("calibration result: mean error {:.4} ({}), {}/{} points", s.mean_error, s.grade.label(), s.points_used, s.points_total),
+                (Ok(s), true) => {
+                    tracing::info!("calibration result: mean error {:.4} ({}), {}/{} points", s.mean_error, s.grade.label(), s.points_used, s.points_total);
+                    self.last_calibration = Some(s.clone());
+                }
                 (Err(e), true) => tracing::warn!("calibration failed: {e}"),
                 (_, false) => tracing::debug!("ignoring calibration result outside the computing phase"),
             }
@@ -887,7 +968,13 @@ impl App {
         let collecting_heat = self.heat_enabled && self.calibration.is_none();
         let aspect = self.monitor.rect.width().max(1) as f32 / self.monitor.rect.height().max(1) as f32;
         let h = &self.cfg.heatmap;
-        let settings = SplatSettings { decay_seconds: h.decay_seconds, min_sigma: h.min_sigma, max_sigma: h.max_sigma, intensity: h.intensity };
+        let settings = SplatSettings {
+            decay_seconds: h.decay_seconds,
+            min_sigma: h.min_sigma,
+            max_sigma: h.max_sigma,
+            intensity: h.intensity,
+            uncertainty_dimming: h.uncertainty_dimming,
+        };
         for est in u.estimates {
             let dt = self.sample_clock.sample_dt(est.timestamp);
             if collecting_heat && let Some(s) = splat_from_estimate(&est, aspect, &settings, dt) {
@@ -1089,6 +1176,9 @@ impl App {
 
     fn shutdown(&mut self) {
         tracing::info!("shutting down");
+        // Settings changed in the last moments are still saved.
+        self.flush_config();
+        self.ui.window = None;
         // Ends an open target and cancels an unfinished calibration (keeps a finished one).
         self.cancel_calibration();
         self.shutdown_backend();
@@ -1098,7 +1188,7 @@ impl App {
     }
 }
 
-impl Drop for App {
+impl Drop for App<'_> {
     fn drop(&mut self) {
         // Normal exit already ran `shutdown`; this covers unwinding. Fields then drop:
         // hotkeys (unregistered) and windows (destroyed). The backend is stopped here too so

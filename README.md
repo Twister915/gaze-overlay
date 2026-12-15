@@ -39,7 +39,9 @@ at low priority while something else is running, use
 ## First run and calibration
 
 1. Start `gaze-overlay.exe`. A tray icon appears.
-   - A first run creates `%APPDATA%\gaze-overlay\config.toml`.
+   - A first run creates `%APPDATA%\gaze-overlay\config.toml` and shows a notification
+     saying where the app is. **Double-click the tray icon (or click the notification) for the
+     settings window**, where everything can be changed; see "Settings" below.
    - The camera turns on and the banner says **Not calibrated yet**.
 2. Sit as you normally play, about an arm's length from the screen. Press **Ctrl+Alt+C**.
 3. Read the short intro card. Then follow the dot with your eyes, and let your head turn
@@ -196,17 +198,57 @@ being found.
 | Ctrl+Alt+P | Camera preview, with the face box, eye regions, pupils and a readout of the capture size, measured frame rate and tracking quality. It sits in the bottom-right corner above the taskbar, a quarter of the screen height tall (`[overlay] preview_height`). |
 | Ctrl+Alt+Q | Quit. |
 
-- **Tray menu:** right-click the icon for Calibrate, Reset calibration, Show heatmap, Camera
-  preview, Open config folder and Quit. Reset calibration forgets the calibration and every
-  calibration run of the tracker in use (do it after moving the camera); it has no hotkey.
+- **Tray icon:** double-click it for the settings window. Click or right-click it for the
+  menu: Settings…, Calibrate, Reset calibration, Show heatmap, Camera preview, Open config
+  folder and Quit. Reset calibration forgets the calibration and every calibration run of the
+  tracker in use (do it after moving the camera); it has no hotkey.
 - **Tray tooltip:** always shows the current state, such as Tracking, No face in view, Needs
   calibration, Paused (camera off), or a camera problem.
 - **Camera use:** the camera is only on while something needs it: the heatmap, the preview,
   or a calibration.
 
-## Configuration
+## Settings
 
-Edit `%APPDATA%\gaze-overlay\config.toml` and restart the app. Every key is documented in
+The settings window is the way to configure the app. Open it with **Settings…** in the tray
+menu or by double-clicking the tray icon. It never opens or takes the focus on its own, and
+closing it (close box or Esc) only hides it: the app keeps running and the overlay keeps
+drawing while it is open. Changes apply as you make them and are saved to `config.toml` a
+moment later (or when the window closes). There is no OK or Cancel.
+
+| Tab | What is there | When it applies |
+|---|---|---|
+| Camera | Which camera ("Default" or one from the list), the mode and measured frame rate in use, **Test camera** (opens the camera for a few seconds and shows the format, frame rate, brightness and how often a face was found) | Camera: restarts tracking. The test pauses tracking while it runs. |
+| Display | Monitor, opacity, colour map, how long heat lingers, dim uncertain estimates, blob size, gaze ring; show the heatmap and the camera preview | At once, with the overlay showing the result. Heatmap and preview are switches for this session, like their hotkeys. |
+| Tracking | Tracker (Automatic, Landmark model, Classical) with the one in use and why, if it is not the one chosen; smoothing; minimum confidence | Tracker: restarts tracking. Smoothing and confidence: at once. |
+| Calibration | State (tracker, runs combined, the last result's error and grade), **Calibrate** / **Add another run**, **Reset calibration…** with a confirmation, dots per calibration, and when to reset | At once (the dot count from the next calibration). |
+| Hotkeys | The four hotkeys: click a box and press the combination (Ctrl, Alt or Shift with a key). A combination used twice or taken by another app is reported next to its box. **Default** puts one back. | At once. The hotkeys pause while this tab is in front, so pressing one there does not trigger it. |
+| Recording | Off, session data, or every frame; the folder (a folder picker) and **Open folder**; the size cap. Recordings contain webcam images of your face; they stay on this PC. | Restarts tracking. |
+| Demo mode | The gaze point follows the mouse (no camera), as `--simulate` does | At once (restarts tracking). For this session only. |
+| Advanced | Every key of `config.toml` with its value, default and when it applies, generated from the same table the file parser uses. Select one for its help, type a value and press **Set** (or Enter), or **Reset to default**. Keys of only one tracker, of demo mode or of recording say so. | As listed in the table. |
+| About | Version, memory allocator, the settings, log and calibration locations, **Open log folder** and **Open config folder** | |
+
+The window is a native Windows window with the system's look, follows the monitor's scaling
+(it is laid out for 100% to 300%), opens on the monitor under the mouse, and works fully from
+the keyboard: Tab and Shift+Tab move between controls, Ctrl+Tab and Ctrl+Shift+Tab switch
+tabs, Alt plus an underlined letter jumps to a control, Esc closes.
+
+**How it saves.** Only the line of the setting you changed is touched: comments, the order,
+keys the app does not know and the file's line endings stay as they are. A setting you put
+back to its default is written commented out again (`# key = default`), so it follows the
+app's default from then on. The file is written to a temporary file first and then replaces
+`config.toml`, so it is never half written. If `config.toml` was edited by hand while the app
+ran, your edits are read first and kept, and they apply too. A file from an older version is
+first brought to the current layout (its first line is added, and values the old version
+wrote are commented out; nothing changes in what the file means). A value the parser refuses
+is refused in the window too, with the parser's message, and nothing is written. If
+`config.toml` is not valid TOML, the window says so and changes nothing until the file is
+fixed. Settings given on the command line (`--record`, `--record-raw`) apply for that session
+only and are never written; choosing a recording setting in the window replaces them.
+
+## Configuration file and command line (developer route)
+
+Everything in the settings window is also a key in `%APPDATA%\gaze-overlay\config.toml`, and
+editing the file directly still works (restart the app afterwards). Every key is documented in
 the file. Invalid values fall back to the default with a warning.
 
 Only the settings you are expected to choose are set in a new file: the monitor, opacity,
@@ -228,6 +270,15 @@ space after it. The most useful keys:
     about 40%, and a long stare approaches the hot end without flattening to white. Lower it
     for a hotter map, raise it for a cooler one. The colour no longer depends on `intensity`,
     which now only affects where the faint edge fades out (with `threshold`).
+  - `uncertainty_dimming` ("Dim uncertain estimates" in the settings window, default 0.33):
+    how much fainter an uncertain estimate is drawn. An uncertain estimate is always drawn as a
+    wider blob; 0 means that is all, 1 means the same heat is spread over the wider blob, so
+    it gets much fainter. Before this setting the behaviour was 1, which made the landmark
+    tracker's heatmap almost invisible: its live blobs are about 2.4 times the minimum size
+    in each direction, so a 1 s look reached only 0.17 of the colour scale and a long stare
+    0.39, mostly below the visibility threshold. At 0.33 those are 0.56 and 0.79 (the
+    smallest blob: 0.76 and 0.90, the largest: 0.40 and 0.67). When a calibration is
+    installed the log gives the blob size the tracker produces (`gaze blob sigma ... px`).
   - `min_sigma` / `max_sigma`: blob size limits.
 - **`[camera]`**
   - `device`: `"default"`, an index from `--list-cameras`, or part of the camera's name.
@@ -278,7 +329,8 @@ the output of `gaze-overlay --help` (`-h` gives a shorter summary, `/?` works to
 
 ```text
 Webcam gaze heatmap overlay: transparent, click-through and always on top.
-Without options it runs in the tray and draws where you look.
+Without options it runs in the tray and draws where you look. Double-click
+the tray icon for the settings window; the options below are for developers.
 
 Usage: gaze-overlay [OPTIONS]
 
@@ -331,15 +383,15 @@ Options:
   -V, --version
           Print version
 
-Hotkeys (defaults, see config.toml):
+Hotkeys (defaults; change them in the settings window):
   Ctrl+Alt+C  calibrate (again to cancel; Esc also cancels while calibrating)
   Ctrl+Alt+H  show/hide heatmap
   Ctrl+Alt+P  show/hide camera preview
   Ctrl+Alt+Q  quit
 
 Files:
-  Config:      %APPDATA%\gaze-overlay\config.toml (created on first start; every key
-               documented in it)
+  Config:      %APPDATA%\gaze-overlay\config.toml (created on first start; the settings
+               window writes it; every key documented in it)
   Calibration: %APPDATA%\gaze-overlay\calibration.bin, and calibration-samples.bin
                (the eye tracker's calibration runs; tray menu: Reset calibration)
   Log:         %APPDATA%\gaze-overlay\gaze-overlay.log (set GAZE_LOG=debug for more)
@@ -357,6 +409,12 @@ recording option. The config file may still set both `record_dir` and
 
 `--camera-test` lists the camera's native formats under "Details", one line per pixel
 format, after the answers.
+
+Three things exist only here, for developers: that full format listing, `--save-frame` and
+`--config <PATH>`. Everything else has a control in the settings window: `--simulate` is the
+Demo mode tab, `--record` and `--record-raw` the Recording tab, `--list-monitors` and
+`--list-cameras` the drop-downs on the Display and Camera tabs, `--camera-test` the Test
+camera button, `--reset-calibration` the Reset calibration button.
 
 `--reset-calibration` resets the tracker the config selects (the landmark tracker when its
 model is found, unless `[tracking] engine = "classical"`) and leaves the other tracker's

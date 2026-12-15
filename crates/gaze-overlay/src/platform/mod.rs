@@ -10,6 +10,7 @@ pub mod console;
 pub mod gdi_text;
 pub mod hotkeys;
 pub mod monitor;
+pub mod settings_window;
 pub mod shell;
 pub mod single_instance;
 pub mod timer;

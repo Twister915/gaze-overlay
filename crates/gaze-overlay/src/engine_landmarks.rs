@@ -156,6 +156,14 @@ impl GazeEngine for LandmarkEngine {
         self.state = TrackingState::NoFace;
     }
 
+    fn set_temporal(&mut self, temporal: gaze_core::TemporalConfig) {
+        self.tracker.set_temporal(temporal);
+    }
+
+    fn pool_len(&self, bytes: &[u8]) -> Option<usize> {
+        crate::landmark_pool::RunPool::from_bytes(bytes).ok().map(|p| p.len())
+    }
+
     fn face_interval(&self, configured: f64) -> f64 {
         face_interval(configured, self.tracker.detector().is_tracking())
     }

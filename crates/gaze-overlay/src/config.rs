@@ -118,6 +118,10 @@ pub struct HeatmapConfig {
     /// A steady, confident gaze held this long reaches the warm upper part of the colormap
     /// (3/4 of the way up); longer fixations get hotter without ever clipping.
     pub fixation_seconds: f32,
+    /// How much wider (less certain) estimates are dimmed: the exponent of the splat's
+    /// `(min_sigma² / (σ₁σ₂))` peak factor, 0 = not at all, 1 = same total mass (see
+    /// [`crate::heatmap`]).
+    pub uncertainty_dimming: f32,
 }
 
 /// `[calibration]`
@@ -295,6 +299,7 @@ impl Default for Config {
                 softness: 0.12,
                 resolution_divisor: 8,
                 fixation_seconds: 1.0,
+                uncertainty_dimming: crate::heatmap::DEFAULT_UNCERTAINTY_DIMMING,
             },
             calibration: CalibrationConfig {
                 points: 13,
@@ -448,7 +453,330 @@ pub fn parse_config_with_notes(text: &str) -> Result<(Config, Vec<String>, Vec<S
     Ok((config, warnings, notes))
 }
 
-const SECTIONS: [&str; 8] = ["overlay", "heatmap", "calibration", "hotkeys", "camera", "tracking", "simulate", "debug"];
+/// The sections, in file order.
+pub const SECTIONS: [&str; 8] = ["overlay", "heatmap", "calibration", "hotkeys", "camera", "tracking", "simulate", "debug"];
+
+/// What a key holds, with its valid range: the parser reads numbers through this table, and the
+/// settings window builds its controls and checks input from it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KeyKind {
+    /// A number, clamped to `min..=max`.
+    Float {
+        /// Smallest value.
+        min: f32,
+        /// Largest value.
+        max: f32,
+    },
+    /// A whole number, clamped to `min..=max`.
+    Int {
+        /// Smallest value.
+        min: u32,
+        /// Largest value.
+        max: u32,
+    },
+    /// `true` or `false`.
+    Bool,
+    /// One of these strings.
+    Choice(&'static [&'static str]),
+    /// One of these whole numbers.
+    IntChoice(&'static [u32]),
+    /// A hotkey such as `"Ctrl+Alt+C"` (with at least one modifier).
+    Hotkey,
+    /// `"primary"` or a monitor index.
+    Monitor,
+    /// `"default"`, a camera index or part of a camera name.
+    Camera,
+    /// An `.onnx` file path (`""` = the default location).
+    ModelFile,
+    /// A folder path (`""` = off).
+    Folder,
+}
+
+/// Which part of the app a key matters for (the settings window labels the others).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyScope {
+    /// The overlay or both trackers.
+    General,
+    /// The classical tracker only (the landmark tracker has its own values).
+    Classical,
+    /// Demo mode (`--simulate`) only.
+    Demo,
+    /// Recording for offline diagnosis.
+    Recording,
+}
+
+impl KeyScope {
+    /// For the settings window's "Applies to" column.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "Both trackers",
+            Self::Classical => "Classical tracker only",
+            Self::Demo => "Demo mode",
+            Self::Recording => "Recording",
+        }
+    }
+}
+
+/// How a running app takes a changed key into account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apply {
+    /// Read every frame or at the next calibration: nothing to do.
+    Live,
+    /// Upload the new colour map.
+    Colormap,
+    /// Move the overlay to another monitor.
+    Monitor,
+    /// Recreate the overlay window and its renderer (a fraction of a second).
+    Renderer,
+    /// Re-register the global hotkeys.
+    Hotkeys,
+    /// Hand the tracker the new value while it runs.
+    Tuning,
+    /// Restart the gaze backend (camera and tracker).
+    Backend,
+    /// Restart the backend when it is the demo (mouse) one; nothing otherwise.
+    Demo,
+}
+
+/// One config key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeySpec {
+    /// `[section]`.
+    pub section: &'static str,
+    /// The key.
+    pub key: &'static str,
+    /// Type and range.
+    pub kind: KeyKind,
+    /// What it matters for.
+    pub scope: KeyScope,
+    /// How a change takes effect.
+    pub apply: Apply,
+    /// One line for the settings window.
+    pub help: &'static str,
+}
+
+impl KeySpec {
+    /// `section.key`.
+    pub fn name(&self) -> String {
+        format!("{}.{}", self.section, self.key)
+    }
+}
+
+/// Spelling of `[overlay] power_preference`.
+pub const POWER_PREFERENCES: &[&str] = &["auto", "low-power", "high-performance"];
+/// Spelling of `[tracking] engine`.
+pub const ENGINES: &[&str] = &["auto", "landmarks", "classical"];
+/// Spelling of `[overlay] colormap` (the names of [`ColormapKind::ALL`]).
+pub const COLORMAPS: &[&str] = &["inferno", "viridis", "glow"];
+/// `[calibration] points`.
+pub const CALIBRATION_POINTS: &[u32] = &[5, 9, 13];
+
+/// Every key the parser reads, in file order.
+pub const KEYS: &[KeySpec] = {
+    use Apply::*;
+    use KeyKind::*;
+    use KeyScope::{Classical as C, Demo as D, General as G, Recording as R};
+    const fn k(section: &'static str, key: &'static str, kind: KeyKind, scope: KeyScope, apply: Apply, help: &'static str) -> KeySpec {
+        KeySpec { section, key, kind, scope, apply, help }
+    }
+    const fn f(min: f32, max: f32) -> KeyKind {
+        Float { min, max }
+    }
+    const fn i(min: u32, max: u32) -> KeyKind {
+        Int { min, max }
+    }
+    &[
+        k("overlay", "monitor", KeyKind::Monitor, G, Apply::Monitor, "Which monitor the overlay covers: \"primary\" or a monitor number."),
+        k("overlay", "opacity", f(0.0, 1.0), G, Live, "Overall heatmap opacity."),
+        k("overlay", "colormap", Choice(COLORMAPS), G, Colormap, "Heatmap colours."),
+        k("overlay", "show_gaze_ring", Bool, G, Live, "Draw a small ring where you are looking right now."),
+        k("overlay", "power_preference", Choice(POWER_PREFERENCES), G, Renderer, "Which GPU draws the overlay: the one driving the monitor (auto), the integrated or the discrete one."),
+        k("overlay", "max_fps", i(10, 240), G, Live, "Frame-rate cap while the overlay is animating."),
+        k("overlay", "hide_when_idle", Bool, G, Live, "Hide the overlay window completely while there is nothing to draw."),
+        k("overlay", "click_through", Bool, G, Renderer, "DIAGNOSTIC ONLY: false makes the overlay swallow every mouse click on its monitor."),
+        k("overlay", "preview_height", f(0.1, 0.6), G, Live, "Camera preview height as a fraction of the monitor height."),
+        k("heatmap", "decay_seconds", f(0.1, 60.0), G, Live, "Seconds for the heat to fade to about 37%."),
+        k("heatmap", "min_sigma", f(0.005, 0.3), G, Live, "Smallest blob size, fraction of the screen height."),
+        k("heatmap", "max_sigma", f(0.01, 1.0), G, Live, "Largest blob size, fraction of the screen height."),
+        k("heatmap", "intensity", f(0.05, 10.0), G, Live, "Heat added by a steady, confident gaze."),
+        k("heatmap", "threshold", f(0.001, 0.9), G, Live, "Heat below this is fully transparent."),
+        k("heatmap", "softness", f(0.001, 2.0), G, Live, "Heat fades in over this much above the threshold."),
+        k("heatmap", "resolution_divisor", i(2, 16), G, Renderer, "The heat buffer is 1/N of the screen resolution per axis."),
+        k("heatmap", "fixation_seconds", f(0.1, 30.0), G, Live, "Seconds of steady looking that reach the warm colours (lower = hotter heatmap)."),
+        k("heatmap", "uncertainty_dimming", f(0.0, 1.0), G, Live, "How much less certain (wider) estimates are dimmed: 0 = not at all, 1 = a wide blob spreads the same heat thinner."),
+        k("calibration", "points", IntChoice(CALIBRATION_POINTS), G, Backend, "Number of calibration dots."),
+        k("calibration", "margin", f(0.02, 0.3), G, Live, "Distance of the outer dots from the screen edge, fraction of the screen."),
+        k("calibration", "intro_seconds", f(0.0, 15.0), G, Live, "Seconds of instructions before the first dot."),
+        k("calibration", "travel_seconds", f(0.2, 5.0), G, Live, "Seconds for a dot to move and your eyes to settle."),
+        k("calibration", "collect_seconds", f(0.3, 10.0), G, Live, "Seconds of looking at each dot while samples are taken."),
+        k("calibration", "result_seconds", f(0.5, 30.0), G, Live, "Seconds the result card stays up."),
+        k("calibration", "compute_timeout_seconds", f(1.0, 300.0), G, Live, "Give up waiting for the calibration result after this many seconds."),
+        k("calibration", "backdrop_alpha", f(0.0, 1.0), G, Live, "Darkness of the backdrop during calibration."),
+        k("calibration", "reference_timeout_seconds", f(1.0, 120.0), G, Live, "How long the first dot waits for your eyes to be found."),
+        k("hotkeys", "calibrate", Hotkey, G, Hotkeys, "Start or cancel calibration."),
+        k("hotkeys", "toggle_heatmap", Hotkey, G, Hotkeys, "Show or hide the heatmap."),
+        k("hotkeys", "toggle_preview", Hotkey, G, Hotkeys, "Show or hide the camera preview."),
+        k("hotkeys", "quit", Hotkey, G, Hotkeys, "Quit gaze-overlay."),
+        k("camera", "device", Camera, G, Backend, "\"default\" (the first camera), a camera number or part of the camera's name."),
+        k("tracking", "engine", Choice(ENGINES), G, Backend, "Which eye tracker runs: auto (the landmark model when it loads), landmarks or classical."),
+        k("tracking", "landmark_model", ModelFile, G, Backend, "The face-landmark model file (empty = the one in the app's models folder)."),
+        k("tracking", "smoothing", f(0.0, 0.99), G, Tuning, "Smoothing of the gaze point: 0 = jittery but fast, 0.99 = very smooth but laggy."),
+        k("tracking", "face_detect_hz", f(0.5, 30.0), G, Tuning, "Windows face detections per second while tracking."),
+        k("tracking", "min_confidence", f(0.0, 1.0), G, Tuning, "Estimates less confident than this are not drawn."),
+        k("tracking", "covariance_scale", f(0.1, 25.0), G, Tuning, "Multiplies every estimate's uncertainty (4 = blobs twice as wide)."),
+        k("tracking", "lower_priority", Bool, G, Backend, "Run tracking below normal thread priority so the game gets the CPU first."),
+        k("tracking", "anchor_lost_ncc", f(0.2, 0.95), C, Backend, "Head-anchor match below which tracking is lost."),
+        k("tracking", "anchor_good_ncc", f(0.25, 0.99), C, Backend, "Head-anchor match at which it is fully trusted."),
+        k("tracking", "min_eye_quality", f(0.0, 1.0), C, Backend, "Minimum iris-detection quality for an eye to be used."),
+        k("tracking", "blink_ratio", f(0.1, 0.95), C, Backend, "An eye counts as closed below this fraction of its normal openness."),
+        k("tracking", "reference_frames", i(3, 60), C, Backend, "Camera frames averaged at the first calibration dot."),
+        k("tracking", "max_coast_seconds", f(0.0, 3.0), G, Backend, "Seconds the gaze point is held through a blink or a lost frame."),
+        k("tracking", "face_box_eye_y", f(0.15, 0.65), C, Backend, "Eye line in the Windows face box, fraction of its height from the top."),
+        k("tracking", "face_box_eye_dx", f(0.1, 0.4), C, Backend, "Each eye's distance from the face-box centre, fraction of its width."),
+        k("tracking", "calibration_min_confidence", f(0.0, 1.0), G, Backend, "Calibration samples below this tracking confidence are discarded."),
+        k("tracking", "calibration_max_error", f(0.02, 1.0), C, Backend, "A calibration worse than this mean error (fraction of the screen) is rejected."),
+        k("tracking", "calibration_min_points", i(3, 13), G, Backend, "Calibration dots that must give usable data."),
+        k("tracking", "parallax_gain", f(0.0, 2.0), C, Backend, "Strength of the head-rotation correction (1 = full, 0 = none)."),
+        k("tracking", "max_parallax_shift", f(0.0, 2.0), C, Backend, "Largest shift the head-rotation correction may apply, fraction of the screen."),
+        k("tracking", "use_parallax", Bool, G, Backend, "Use head rotation at all (calibrate again after changing this)."),
+        k("simulate", "noise", f(0.0, 0.5), D, Demo, "Position noise, fraction of the screen height."),
+        k("simulate", "sigma", f(0.001, 0.5), D, Demo, "Reported uncertainty, fraction of the screen height."),
+        k("simulate", "rate_hz", f(1.0, 240.0), D, Demo, "Gaze estimates per second."),
+        k("simulate", "calibration_error", f(0.0, 0.5), D, Demo, "Mean error the fake calibration reports."),
+        k("debug", "record_dir", Folder, R, Backend, "Session recording: each calibration plus the seconds after it (CSV and every Nth frame). Empty = off."),
+        k("debug", "record_frame_every", i(1, 10_000), R, Backend, "Session recording saves every Nth camera frame."),
+        k("debug", "record_max_mb", i(10, 1_000_000), R, Backend, "Session recording stops at this many megabytes."),
+        k("debug", "record_seconds_after", f(0.0, 3600.0), R, Backend, "Session recording keeps going this many seconds after a calibration."),
+        k("debug", "record_raw_dir", Folder, R, Backend, "Every-frame recording of each calibration run (about 2.8 GB per run). Empty = off."),
+        k("debug", "record_raw_max_mb", i(10, 1_000_000), R, Backend, "Every-frame recording stops at this many megabytes per run."),
+    ]
+};
+
+/// The table entry for `section.key`.
+pub fn key_spec(section: &str, key: &str) -> Option<&'static KeySpec> {
+    KEYS.iter().find(|k| k.section == section && k.key == key)
+}
+
+/// Quotes `s` as a TOML string: a literal string (`'...'`, no escapes) when it has backslashes
+/// (Windows paths) and can be one, otherwise a basic string with escapes.
+pub fn toml_string(s: &str) -> String {
+    if s.contains('\\') && !s.contains('\'') && !s.chars().any(char::is_control) {
+        return format!("'{s}'");
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn path_text(p: Option<&Path>) -> String {
+    toml_string(&p.map(|p| p.display().to_string()).unwrap_or_default())
+}
+
+/// The TOML text of `section.key` in `cfg` (as it would be written after `key = `), or `None`
+/// for a key not in [`KEYS`].
+pub fn value_text(cfg: &Config, section: &str, key: &str) -> Option<String> {
+    let (o, h, c, k, t, s, d) = (&cfg.overlay, &cfg.heatmap, &cfg.calibration, &cfg.hotkeys, &cfg.tracking, &cfg.simulate, &cfg.debug);
+    let f = |x: f32| fmt_f32(x);
+    Some(match (section, key) {
+        ("overlay", "monitor") => match o.monitor {
+            MonitorSelect::Primary => toml_string("primary"),
+            MonitorSelect::Index(i) => i.to_string(),
+        },
+        ("overlay", "opacity") => f(o.opacity),
+        ("overlay", "colormap") => toml_string(o.colormap.name()),
+        ("overlay", "show_gaze_ring") => o.show_gaze_ring.to_string(),
+        ("overlay", "power_preference") => toml_string(o.power_preference.name()),
+        ("overlay", "max_fps") => o.max_fps.to_string(),
+        ("overlay", "hide_when_idle") => o.hide_when_idle.to_string(),
+        ("overlay", "click_through") => o.click_through.to_string(),
+        ("overlay", "preview_height") => f(o.preview_height),
+        ("heatmap", "decay_seconds") => f(h.decay_seconds),
+        ("heatmap", "min_sigma") => f(h.min_sigma),
+        ("heatmap", "max_sigma") => f(h.max_sigma),
+        ("heatmap", "intensity") => f(h.intensity),
+        ("heatmap", "threshold") => f(h.threshold),
+        ("heatmap", "softness") => f(h.softness),
+        ("heatmap", "resolution_divisor") => h.resolution_divisor.to_string(),
+        ("heatmap", "fixation_seconds") => f(h.fixation_seconds),
+        ("heatmap", "uncertainty_dimming") => f(h.uncertainty_dimming),
+        ("calibration", "points") => c.points.to_string(),
+        ("calibration", "margin") => f(c.margin),
+        ("calibration", "intro_seconds") => f(c.intro_seconds),
+        ("calibration", "travel_seconds") => f(c.travel_seconds),
+        ("calibration", "collect_seconds") => f(c.collect_seconds),
+        ("calibration", "result_seconds") => f(c.result_seconds),
+        ("calibration", "compute_timeout_seconds") => f(c.compute_timeout_seconds),
+        ("calibration", "backdrop_alpha") => f(c.backdrop_alpha),
+        ("calibration", "reference_timeout_seconds") => f(c.reference_timeout_seconds),
+        ("hotkeys", "calibrate") => toml_string(&k.calibrate.to_string()),
+        ("hotkeys", "toggle_heatmap") => toml_string(&k.toggle_heatmap.to_string()),
+        ("hotkeys", "toggle_preview") => toml_string(&k.toggle_preview.to_string()),
+        ("hotkeys", "quit") => toml_string(&k.quit.to_string()),
+        ("camera", "device") => toml_string(&cfg.camera.device),
+        ("tracking", "engine") => toml_string(t.engine.name()),
+        ("tracking", "landmark_model") => path_text(t.landmark_model.as_deref()),
+        ("tracking", "smoothing") => f(t.smoothing),
+        ("tracking", "face_detect_hz") => f(t.face_detect_hz),
+        ("tracking", "min_confidence") => f(t.min_confidence),
+        ("tracking", "covariance_scale") => f(t.covariance_scale),
+        ("tracking", "lower_priority") => t.lower_priority.to_string(),
+        ("tracking", "anchor_lost_ncc") => f(t.anchor_lost_ncc),
+        ("tracking", "anchor_good_ncc") => f(t.anchor_good_ncc),
+        ("tracking", "min_eye_quality") => f(t.min_eye_quality),
+        ("tracking", "blink_ratio") => f(t.blink_ratio),
+        ("tracking", "reference_frames") => t.reference_frames.to_string(),
+        ("tracking", "max_coast_seconds") => f(t.max_coast_seconds),
+        ("tracking", "face_box_eye_y") => f(t.face_box_eye_y),
+        ("tracking", "face_box_eye_dx") => f(t.face_box_eye_dx),
+        ("tracking", "calibration_min_confidence") => f(t.calibration_min_confidence),
+        ("tracking", "calibration_max_error") => f(t.calibration_max_error),
+        ("tracking", "calibration_min_points") => t.calibration_min_points.to_string(),
+        ("tracking", "parallax_gain") => f(t.parallax_gain),
+        ("tracking", "max_parallax_shift") => f(t.max_parallax_shift),
+        ("tracking", "use_parallax") => t.use_parallax.to_string(),
+        ("simulate", "noise") => f(s.noise),
+        ("simulate", "sigma") => f(s.sigma),
+        ("simulate", "rate_hz") => f(s.rate_hz),
+        ("simulate", "calibration_error") => f(s.calibration_error),
+        ("debug", "record_dir") => path_text(d.record_dir.as_deref()),
+        ("debug", "record_frame_every") => d.record_frame_every.to_string(),
+        ("debug", "record_max_mb") => d.record_max_mb.to_string(),
+        ("debug", "record_seconds_after") => f(d.record_seconds_after),
+        ("debug", "record_raw_dir") => path_text(d.record_raw_dir.as_deref()),
+        ("debug", "record_raw_max_mb") => d.record_raw_max_mb.to_string(),
+        _ => return None,
+    })
+}
+
+/// The range of a [`KeyKind::Float`] key (the parser's clamp).
+fn float_range(section: &str, key: &str) -> (f32, f32) {
+    match key_spec(section, key).map(|k| k.kind) {
+        Some(KeyKind::Float { min, max }) => (min, max),
+        other => panic!("{section}.{key} is not a number key in KEYS ({other:?})"),
+    }
+}
+
+/// The range of a [`KeyKind::Int`] key.
+fn int_range(section: &str, key: &str) -> (u32, u32) {
+    match key_spec(section, key).map(|k| k.kind) {
+        Some(KeyKind::Int { min, max }) => (min, max),
+        other => panic!("{section}.{key} is not a whole-number key in KEYS ({other:?})"),
+    }
+}
 
 /// `[camera]` keys of earlier versions: the capture mode is now chosen automatically.
 const RETIRED_CAMERA_KEYS: &[&str] = &["width", "height", "fps"];
@@ -542,6 +870,18 @@ fn matches_old(v: &Value, old: Old) -> bool {
 }
 
 /// The keys of `root` that hold a value the old template wrote, as `(section, key)`.
+/// The keys of `text` that hold a value an old template wrote, which the parser treats as
+/// unset (empty for a current-template file or one that does not parse). The settings window
+/// comments these out and adds [`TEMPLATE_MARKER`] the first time it writes such a file, so
+/// from then on every active line means what it says (and a value the user picks there that
+/// happens to equal an old default is not dropped).
+pub fn unpinned_keys(text: &str) -> Vec<(&'static str, &'static str)> {
+    if text.contains(TEMPLATE_MARKER) {
+        return Vec::new();
+    }
+    text.parse::<Table>().map(|t| old_template_defaults_in(&t)).unwrap_or_default()
+}
+
 fn old_template_defaults_in(root: &Table) -> Vec<(&'static str, &'static str)> {
     OLD_TEMPLATE_DEFAULTS
         .iter()
@@ -581,17 +921,25 @@ fn unpinned_note(root: &Table, unpinned: &[(&'static str, &'static str)]) -> Str
         }
     }
     let listed: Vec<String> = groups.iter().map(|(s, keys)| format!("[{s}] {}", keys.join(", "))).collect();
-    format!(
-        "config: {} setting{} in config.toml still {} the value an older version wrote there, so {} the app's built-in default{}{}. {}: {}. Settings you changed are kept. To stop this note, delete config.toml (the new one lists these settings commented out) and set your changes again.",
+    let one = unpinned.len() == 1;
+    let mut s = format!(
+        "config: {} setting{} in config.toml still {} the value an older version wrote there, so {} the app's built-in default{}.",
         unpinned.len(),
-        if unpinned.len() == 1 { "" } else { "s" },
-        if unpinned.len() == 1 { "holds" } else { "hold" },
-        if unpinned.len() == 1 { "it now follows" } else { "they now follow" },
-        if unpinned.len() == 1 { "" } else { "s" },
-        if unpinned.len() == 1 { "It is" } else { "They are" },
-        if changed.is_empty() { String::new() } else { format!(", which changed since: {}", changed.join(", ")) },
+        if one { "" } else { "s" },
+        if one { "holds" } else { "hold" },
+        if one { "it now follows" } else { "they now follow" },
+        if one { "" } else { "s" },
+    );
+    if !changed.is_empty() {
+        let _ = write!(s, " Default{} that changed since: {}.", if changed.len() == 1 { "" } else { "s" }, changed.join(", "));
+    }
+    let _ = write!(
+        s,
+        " {}: {}. Settings you changed are kept. To stop this note, delete config.toml (the new one lists these settings commented out) and set your changes again.",
+        if one { "It is" } else { "They are" },
         listed.join("; ")
-    )
+    );
+    s
 }
 
 /// Two parsed values are the same number, boolean or string.
@@ -640,7 +988,7 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
     let mut s = Section::new(root, "overlay", warnings, unpinned_in("overlay"));
     let overlay = OverlayConfig {
         monitor: s.parse("monitor", d.overlay.monitor, parse_monitor),
-        opacity: s.f32("opacity", d.overlay.opacity, 0.0, 1.0),
+        opacity: s.f32("opacity", d.overlay.opacity),
         colormap: s.parse("colormap", d.overlay.colormap, |v| {
             let name = v.as_str().ok_or_else(|| "expected a string".to_string())?;
             ColormapKind::from_name(name).ok_or_else(|| {
@@ -657,23 +1005,24 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
                 _ => Err("expected \"auto\", \"low-power\" or \"high-performance\"".to_string()),
             }
         }),
-        max_fps: s.u32("max_fps", d.overlay.max_fps, 10, 240),
+        max_fps: s.u32("max_fps", d.overlay.max_fps),
         hide_when_idle: s.bool("hide_when_idle", d.overlay.hide_when_idle),
         click_through: s.bool("click_through", d.overlay.click_through),
-        preview_height: s.f32("preview_height", d.overlay.preview_height, 0.1, 0.6),
+        preview_height: s.f32("preview_height", d.overlay.preview_height),
     };
     s.finish();
 
     let mut s = Section::new(root, "heatmap", warnings, unpinned_in("heatmap"));
     let mut heatmap = HeatmapConfig {
-        decay_seconds: s.f32("decay_seconds", d.heatmap.decay_seconds, 0.1, 60.0),
-        min_sigma: s.f32("min_sigma", d.heatmap.min_sigma, 0.005, 0.3),
-        max_sigma: s.f32("max_sigma", d.heatmap.max_sigma, 0.01, 1.0),
-        intensity: s.f32("intensity", d.heatmap.intensity, 0.05, 10.0),
-        threshold: s.f32("threshold", d.heatmap.threshold, 0.001, 0.9),
-        softness: s.f32("softness", d.heatmap.softness, 0.001, 2.0),
-        resolution_divisor: s.u32("resolution_divisor", d.heatmap.resolution_divisor, 2, 16),
-        fixation_seconds: s.f32("fixation_seconds", d.heatmap.fixation_seconds, 0.1, 30.0),
+        decay_seconds: s.f32("decay_seconds", d.heatmap.decay_seconds),
+        min_sigma: s.f32("min_sigma", d.heatmap.min_sigma),
+        max_sigma: s.f32("max_sigma", d.heatmap.max_sigma),
+        intensity: s.f32("intensity", d.heatmap.intensity),
+        threshold: s.f32("threshold", d.heatmap.threshold),
+        softness: s.f32("softness", d.heatmap.softness),
+        resolution_divisor: s.u32("resolution_divisor", d.heatmap.resolution_divisor),
+        fixation_seconds: s.f32("fixation_seconds", d.heatmap.fixation_seconds),
+        uncertainty_dimming: s.f32("uncertainty_dimming", d.heatmap.uncertainty_dimming),
     };
     if heatmap.max_sigma < heatmap.min_sigma {
         s.warn(format!(
@@ -691,14 +1040,14 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
             Some(n) => Err(format!("{n} is not supported (expected 5, 9 or 13)")),
             None => Err("expected an integer (5, 9 or 13)".to_string()),
         }),
-        margin: s.f32("margin", d.calibration.margin, 0.02, 0.3),
-        intro_seconds: s.f32("intro_seconds", d.calibration.intro_seconds, 0.0, 15.0),
-        travel_seconds: s.f32("travel_seconds", d.calibration.travel_seconds, 0.2, 5.0),
-        collect_seconds: s.f32("collect_seconds", d.calibration.collect_seconds, 0.3, 10.0),
-        result_seconds: s.f32("result_seconds", d.calibration.result_seconds, 0.5, 30.0),
-        compute_timeout_seconds: s.f32("compute_timeout_seconds", d.calibration.compute_timeout_seconds, 1.0, 300.0),
-        backdrop_alpha: s.f32("backdrop_alpha", d.calibration.backdrop_alpha, 0.0, 1.0),
-        reference_timeout_seconds: s.f32("reference_timeout_seconds", d.calibration.reference_timeout_seconds, 1.0, 120.0),
+        margin: s.f32("margin", d.calibration.margin),
+        intro_seconds: s.f32("intro_seconds", d.calibration.intro_seconds),
+        travel_seconds: s.f32("travel_seconds", d.calibration.travel_seconds),
+        collect_seconds: s.f32("collect_seconds", d.calibration.collect_seconds),
+        result_seconds: s.f32("result_seconds", d.calibration.result_seconds),
+        compute_timeout_seconds: s.f32("compute_timeout_seconds", d.calibration.compute_timeout_seconds),
+        backdrop_alpha: s.f32("backdrop_alpha", d.calibration.backdrop_alpha),
+        reference_timeout_seconds: s.f32("reference_timeout_seconds", d.calibration.reference_timeout_seconds),
     };
     s.finish();
 
@@ -766,24 +1115,24 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
             }
             other => Err(format!("expected the path of the .onnx model (\"\" = the default location), found {}", other.type_str())),
         }),
-        smoothing: s.f32("smoothing", t.smoothing, 0.0, 0.99),
-        face_detect_hz: s.f32("face_detect_hz", t.face_detect_hz, 0.5, 30.0),
-        min_confidence: s.f32("min_confidence", t.min_confidence, 0.0, 1.0),
-        covariance_scale: s.f32("covariance_scale", t.covariance_scale, 0.1, 25.0),
+        smoothing: s.f32("smoothing", t.smoothing),
+        face_detect_hz: s.f32("face_detect_hz", t.face_detect_hz),
+        min_confidence: s.f32("min_confidence", t.min_confidence),
+        covariance_scale: s.f32("covariance_scale", t.covariance_scale),
         lower_priority: s.bool("lower_priority", t.lower_priority),
-        anchor_lost_ncc: s.f32("anchor_lost_ncc", t.anchor_lost_ncc, 0.2, 0.95),
-        anchor_good_ncc: s.f32("anchor_good_ncc", t.anchor_good_ncc, 0.25, 0.99),
-        min_eye_quality: s.f32("min_eye_quality", t.min_eye_quality, 0.0, 1.0),
-        blink_ratio: s.f32("blink_ratio", t.blink_ratio, 0.1, 0.95),
-        reference_frames: s.u32("reference_frames", t.reference_frames, 3, 60),
-        max_coast_seconds: s.f32("max_coast_seconds", t.max_coast_seconds, 0.0, 3.0),
-        face_box_eye_y: s.f32("face_box_eye_y", t.face_box_eye_y, 0.15, 0.65),
-        face_box_eye_dx: s.f32("face_box_eye_dx", t.face_box_eye_dx, 0.1, 0.4),
-        calibration_min_confidence: s.f32("calibration_min_confidence", t.calibration_min_confidence, 0.0, 1.0),
-        calibration_max_error: s.f32("calibration_max_error", t.calibration_max_error, 0.02, 1.0),
-        calibration_min_points: s.u32("calibration_min_points", t.calibration_min_points, 3, 13),
-        parallax_gain: s.f32("parallax_gain", t.parallax_gain, 0.0, 2.0),
-        max_parallax_shift: s.f32("max_parallax_shift", t.max_parallax_shift, 0.0, 2.0),
+        anchor_lost_ncc: s.f32("anchor_lost_ncc", t.anchor_lost_ncc),
+        anchor_good_ncc: s.f32("anchor_good_ncc", t.anchor_good_ncc),
+        min_eye_quality: s.f32("min_eye_quality", t.min_eye_quality),
+        blink_ratio: s.f32("blink_ratio", t.blink_ratio),
+        reference_frames: s.u32("reference_frames", t.reference_frames),
+        max_coast_seconds: s.f32("max_coast_seconds", t.max_coast_seconds),
+        face_box_eye_y: s.f32("face_box_eye_y", t.face_box_eye_y),
+        face_box_eye_dx: s.f32("face_box_eye_dx", t.face_box_eye_dx),
+        calibration_min_confidence: s.f32("calibration_min_confidence", t.calibration_min_confidence),
+        calibration_max_error: s.f32("calibration_max_error", t.calibration_max_error),
+        calibration_min_points: s.u32("calibration_min_points", t.calibration_min_points),
+        parallax_gain: s.f32("parallax_gain", t.parallax_gain),
+        max_parallax_shift: s.f32("max_parallax_shift", t.max_parallax_shift),
         use_parallax: s.bool("use_parallax", t.use_parallax),
     };
     if tracking.anchor_good_ncc <= tracking.anchor_lost_ncc {
@@ -799,10 +1148,10 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
 
     let mut s = Section::new(root, "simulate", warnings, unpinned_in("simulate"));
     let simulate = SimulateConfig {
-        noise: s.f32("noise", d.simulate.noise, 0.0, 0.5),
-        sigma: s.f32("sigma", d.simulate.sigma, 0.001, 0.5),
-        rate_hz: s.f32("rate_hz", d.simulate.rate_hz, 1.0, 240.0),
-        calibration_error: s.f32("calibration_error", d.simulate.calibration_error, 0.0, 0.5),
+        noise: s.f32("noise", d.simulate.noise),
+        sigma: s.f32("sigma", d.simulate.sigma),
+        rate_hz: s.f32("rate_hz", d.simulate.rate_hz),
+        calibration_error: s.f32("calibration_error", d.simulate.calibration_error),
     };
     s.finish();
 
@@ -814,11 +1163,11 @@ fn config_from_table(root: &Table, unpinned: &[(&'static str, &'static str)], wa
     };
     let debug = DebugConfig {
         record_dir: s.parse("record_dir", d.debug.record_dir.clone(), folder),
-        record_frame_every: s.u32("record_frame_every", d.debug.record_frame_every, 1, 10_000),
-        record_max_mb: s.u32("record_max_mb", d.debug.record_max_mb, 10, 1_000_000),
-        record_seconds_after: s.f32("record_seconds_after", d.debug.record_seconds_after, 0.0, 3600.0),
+        record_frame_every: s.u32("record_frame_every", d.debug.record_frame_every),
+        record_max_mb: s.u32("record_max_mb", d.debug.record_max_mb),
+        record_seconds_after: s.f32("record_seconds_after", d.debug.record_seconds_after),
         record_raw_dir: s.parse("record_raw_dir", d.debug.record_raw_dir.clone(), folder),
-        record_raw_max_mb: s.u32("record_raw_max_mb", d.debug.record_raw_max_mb, 10, 1_000_000),
+        record_raw_max_mb: s.u32("record_raw_max_mb", d.debug.record_raw_max_mb),
     };
     s.finish();
 
@@ -889,8 +1238,10 @@ impl<'a> Section<'a> {
         })
     }
 
-    fn f32(&mut self, key: &'static str, default: f32, min: f32, max: f32) -> f32 {
+    /// A [`KeyKind::Float`] key, clamped to its range in [`KEYS`].
+    fn f32(&mut self, key: &'static str, default: f32) -> f32 {
         let name = self.name;
+        let (min, max) = float_range(name, key);
         match self.number(key) {
             None => default,
             Some(Err(e)) => {
@@ -907,8 +1258,10 @@ impl<'a> Section<'a> {
         }
     }
 
-    fn u32(&mut self, key: &'static str, default: u32, min: u32, max: u32) -> u32 {
+    /// A [`KeyKind::Int`] key, clamped to its range in [`KEYS`].
+    fn u32(&mut self, key: &'static str, default: u32) -> u32 {
         let name = self.name;
+        let (min, max) = int_range(name, key);
         let Some(v) = self.get(key) else { return default };
         match v {
             Value::Integer(n) => {
@@ -1038,6 +1391,10 @@ colormap = "{colormap}"
 # up). Shorter glances stay in the cool colours; longer stares get hotter but never turn into
 # a flat white blob. Lower = hotter heatmap.
 # fixation_seconds = {fixation}
+# How much less certain estimates are dimmed (0.0 - 1.0). An uncertain estimate is drawn as a
+# wider blob; this decides how much fainter it gets too. 0.0 = not at all (only the size shows
+# the uncertainty), 1.0 = the same heat spread thinner (a wide blob may barely show).
+# uncertainty_dimming = {dimming}
 
 [calibration]
 # Number of targets: 5, 9 or 13.
@@ -1189,6 +1546,7 @@ engine = "{engine}"
         click_through = o.click_through,
         preview_height = fmt_f32(o.preview_height),
         fixation = fmt_f32(h.fixation_seconds),
+        dimming = fmt_f32(h.uncertainty_dimming),
         ref_timeout = fmt_f32(c.reference_timeout_seconds),
         raw_dir = dbg.record_raw_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default().replace('\\', "\\\\"),
         raw_mb = dbg.record_raw_max_mb,
@@ -1244,8 +1602,11 @@ engine = "{engine}"
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Commented-out keys the first template never wrote (so never pinned).
+    const ADDED_AFTER_TEMPLATE_1: &[&str] = &["landmark_model", "uncertainty_dimming"];
 
     #[test]
     fn default_text_round_trips_without_warnings() {
@@ -1264,7 +1625,7 @@ mod tests {
         let table: Table = text.parse().unwrap();
         let expected = [
             ("overlay", 9),
-            ("heatmap", 8),
+            ("heatmap", 9),
             ("calibration", 9),
             ("hotkeys", 4),
             ("camera", 1),
@@ -1280,6 +1641,95 @@ mod tests {
         let (cfg, w) = parse_config(&text).unwrap();
         assert!(w.is_empty(), "{w:#?}");
         assert_eq!(cfg, Config::default());
+    }
+
+    /// A config with every key away from its default (and in range).
+    pub(crate) fn every_key_changed() -> Config {
+        let mut c = Config::default();
+        let o = &mut c.overlay;
+        (o.monitor, o.opacity, o.colormap, o.show_gaze_ring) = (MonitorSelect::Index(1), 0.5, ColormapKind::Glow, false);
+        (o.power_preference, o.max_fps, o.hide_when_idle, o.click_through, o.preview_height) = (PowerPreferenceSetting::LowPower, 30, false, false, 0.3);
+        let h = &mut c.heatmap;
+        (h.decay_seconds, h.min_sigma, h.max_sigma, h.intensity, h.threshold) = (4.0, 0.02, 0.5, 2.0, 0.1);
+        (h.softness, h.resolution_divisor, h.fixation_seconds, h.uncertainty_dimming) = (0.2, 4, 2.0, 0.7);
+        let k = &mut c.calibration;
+        (k.points, k.margin, k.intro_seconds, k.travel_seconds, k.collect_seconds) = (9, 0.1, 2.0, 1.0, 1.5);
+        (k.result_seconds, k.compute_timeout_seconds, k.backdrop_alpha, k.reference_timeout_seconds) = (5.0, 30.0, 0.4, 20.0);
+        let hk = &mut c.hotkeys;
+        hk.calibrate = parse_hotkey("Ctrl+Shift+F9").unwrap();
+        hk.toggle_heatmap = parse_hotkey("Alt+F10").unwrap();
+        hk.toggle_preview = parse_hotkey("Win+Shift+P").unwrap();
+        hk.quit = parse_hotkey("Ctrl+Alt+End").unwrap();
+        c.camera.device = "Logitech \"BRIO\" 4K".into();
+        let t = &mut c.tracking;
+        (t.engine, t.landmark_model, t.smoothing, t.face_detect_hz) = (EngineSetting::Classical, Some(PathBuf::from("D:\\m\\mesh.onnx")), 0.7, 10.0);
+        (t.min_confidence, t.covariance_scale, t.lower_priority, t.anchor_lost_ncc, t.anchor_good_ncc) = (0.3, 2.0, false, 0.5, 0.8);
+        (t.min_eye_quality, t.blink_ratio, t.reference_frames, t.max_coast_seconds) = (0.3, 0.5, 20, 0.3);
+        (t.face_box_eye_y, t.face_box_eye_dx, t.calibration_min_confidence, t.calibration_max_error) = (0.4, 0.2, 0.25, 0.15);
+        (t.calibration_min_points, t.parallax_gain, t.max_parallax_shift, t.use_parallax) = (5, 0.5, 0.4, false);
+        let s = &mut c.simulate;
+        (s.noise, s.sigma, s.rate_hz, s.calibration_error) = (0.02, 0.05, 60.0, 0.05);
+        let d = &mut c.debug;
+        (d.record_dir, d.record_frame_every, d.record_max_mb, d.record_seconds_after) = (Some(PathBuf::from("C:\\gaze rec's")), 5, 50, 10.0);
+        (d.record_raw_dir, d.record_raw_max_mb) = (Some(PathBuf::from("E:\\raw")), 3000);
+        c
+    }
+
+    /// The key table is exactly the parser's keys (the template lists them all), in file order,
+    /// and every key's value text reads back as the same value.
+    #[test]
+    fn key_table_matches_parser_and_template() {
+        let text = default_config_text();
+        let table: Table = uncommented(&text).parse().unwrap();
+        let mut in_text: Vec<String> = SECTIONS.iter().flat_map(|s| table.get(s).and_then(Value::as_table).unwrap().keys().map(move |k| format!("{s}.{k}"))).collect();
+        let mut in_table: Vec<String> = KEYS.iter().map(KeySpec::name).collect();
+        // File order: sections in SECTIONS order, keys in template order.
+        let positions: Vec<usize> = KEYS.iter().map(|k| text.find(&format!("\n{} = ", k.key)).or_else(|| text.find(&format!("\n# {} = ", k.key))).unwrap()).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "KEYS is not in file order");
+        in_text.sort();
+        in_table.sort();
+        assert_eq!(in_text, in_table);
+        // The choices are the parser's spellings.
+        assert_eq!(COLORMAPS, ColormapKind::ALL.map(ColormapKind::name));
+        assert_eq!(ENGINES, [EngineSetting::Auto, EngineSetting::Landmarks, EngineSetting::Classical].map(EngineSetting::name));
+        let p = [PowerPreferenceSetting::Auto, PowerPreferenceSetting::LowPower, PowerPreferenceSetting::HighPerformance];
+        assert_eq!(POWER_PREFERENCES, p.map(PowerPreferenceSetting::name));
+
+        let d = Config::default();
+        let c = every_key_changed();
+        for k in KEYS {
+            let dv = value_text(&d, k.section, k.key).unwrap();
+            // The template shows the default value text (active or commented out).
+            assert!(text.contains(&format!("\n{} = {dv}\n", k.key)) || text.contains(&format!("\n# {} = {dv}\n", k.key)), "{}: {dv}", k.name());
+            let (back, w) = parse_config(&format!("[{}]\n{} = {dv}\n", k.section, k.key)).unwrap();
+            assert!(w.is_empty(), "{}: {w:?}", k.name());
+            assert_eq!(back, d, "{}", k.name());
+            // A changed value reads back as itself and differs from the default.
+            let cv = value_text(&c, k.section, k.key).unwrap();
+            assert_ne!(cv, dv, "{} is not changed in every_key_changed", k.name());
+            let (back, w) = parse_config(&format!("[{}]\n{} = {cv}\n", k.section, k.key)).unwrap();
+            assert!(w.is_empty(), "{}: {w:?}", k.name());
+            assert_eq!(value_text(&back, k.section, k.key).unwrap(), cv, "{}", k.name());
+            // Numbers have a range the default lies in.
+            match k.kind {
+                KeyKind::Float { min, max } => assert!(min < max && (min..=max).contains(&dv.parse::<f32>().unwrap()), "{}", k.name()),
+                KeyKind::Int { min, max } => assert!(min < max && (min..=max).contains(&dv.parse::<u32>().unwrap()), "{}", k.name()),
+                _ => {}
+            }
+        }
+        assert_eq!(value_text(&d, "overlay", "nope"), None);
+        assert!(key_spec("heatmap", "uncertainty_dimming").is_some() && key_spec("heatmap", "nope").is_none());
+    }
+
+    #[test]
+    fn toml_strings_round_trip() {
+        for s in ["", "primary", "C:\\gaze rec", "it's C:\\x", "say \"hi\"", "tab\there", "line\nbreak", "\u{1}", "Ünïcødé"] {
+            let text = format!("v = {}", toml_string(s));
+            let t: Table = text.parse().unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(t.get("v").and_then(Value::as_str), Some(s), "{text}");
+        }
+        assert_eq!(toml_string("C:\\x"), "'C:\\x'");
+        assert_eq!(toml_string("auto"), "\"auto\"");
     }
 
     /// The generated file sets only what a user is expected to choose; every tuning key is
@@ -1321,7 +1771,7 @@ mod tests {
         for (section, keys) in &new {
             for (key, value) in keys.as_table().unwrap() {
                 let is_active = active.get(section).and_then(Value::as_table).is_some_and(|t| t.get(key).is_some());
-                if !is_active && key != "landmark_model" {
+                if !is_active && !ADDED_AFTER_TEMPLATE_1.contains(&key.as_str()) {
                     commented.push((section.clone(), key.clone(), value.clone()));
                 }
             }
@@ -1343,7 +1793,7 @@ mod tests {
         // its day.
         let mut old = String::new();
         for line in uncommented(&default_config_text()).lines() {
-            if line.starts_with(TEMPLATE_MARKER) || line.starts_with("engine =") || line.starts_with("landmark_model =") {
+            if line.starts_with(TEMPLATE_MARKER) || line.starts_with("engine =") || ADDED_AFTER_TEMPLATE_1.iter().any(|k| line.starts_with(&format!("{k} ="))) {
                 continue;
             }
             let line = match line {
@@ -1391,6 +1841,18 @@ mod tests {
         let (cfg, _, notes) = parse_config_with_notes("[heatmap]\ndecay_seconds = 2.5\nmin_sigma = 0.05\n").unwrap();
         assert_eq!((cfg.heatmap.decay_seconds, cfg.heatmap.min_sigma), (2.5, 0.05));
         assert!(notes[0].contains("1 setting in") && notes[0].contains("[heatmap] decay_seconds") && !notes[0].contains("changed since"), "{notes:#?}");
+        // The exact sentences, without and with changed defaults.
+        assert_eq!(
+            notes[0],
+            "config: 1 setting in config.toml still holds the value an older version wrote there, so it now follows the app's built-in default. It is: [heatmap] decay_seconds. Settings you changed are kept. To stop this note, delete config.toml (the new one lists these settings commented out) and set your changes again."
+        );
+        let (_, _, notes) = parse_config_with_notes("[tracking]\nface_box_eye_y = 0.36\nface_box_eye_dx = 0.25\nsmoothing = 0.5\n").unwrap();
+        assert_eq!(
+            notes[0],
+            "config: 3 settings in config.toml still hold the value an older version wrote there, so they now follow the app's built-in defaults. Defaults that changed since: tracking.face_box_eye_y 0.36 -> 0.425, tracking.face_box_eye_dx 0.25 -> 0.215. They are: [tracking] smoothing, face_box_eye_y, face_box_eye_dx. Settings you changed are kept. To stop this note, delete config.toml (the new one lists these settings commented out) and set your changes again."
+        );
+        let (_, _, notes) = parse_config_with_notes("[calibration]\nintro_seconds = 2.5\n").unwrap();
+        assert!(notes[0].contains("default. Default that changed since: calibration.intro_seconds 2.5 -> 4.0. It is: [calibration] intro_seconds."), "{notes:#?}");
         // An integer written for a float default is the same value.
         let (_, _, notes) = parse_config_with_notes("[heatmap]\nintensity = 1\n").unwrap();
         assert!(notes[0].contains("[heatmap] intensity"), "{notes:#?}");

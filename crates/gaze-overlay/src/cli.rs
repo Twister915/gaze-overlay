@@ -28,15 +28,15 @@ pub enum Command {
 
 /// Shown after the options in `--help`.
 const NOTES: &str = "\
-Hotkeys (defaults, see config.toml):
+Hotkeys (defaults; change them in the settings window):
   Ctrl+Alt+C  calibrate (again to cancel; Esc also cancels while calibrating)
   Ctrl+Alt+H  show/hide heatmap
   Ctrl+Alt+P  show/hide camera preview
   Ctrl+Alt+Q  quit
 
 Files:
-  Config:      %APPDATA%\\gaze-overlay\\config.toml (created on first start; every key
-               documented in it)
+  Config:      %APPDATA%\\gaze-overlay\\config.toml (created on first start; the settings
+               window writes it; every key documented in it)
   Calibration: %APPDATA%\\gaze-overlay\\calibration.bin, and calibration-samples.bin
                (the eye tracker's calibration runs; tray menu: Reset calibration)
   Log:         %APPDATA%\\gaze-overlay\\gaze-overlay.log (set GAZE_LOG=debug for more)
@@ -49,7 +49,8 @@ Files:
     version,
     about,
     long_about = "Webcam gaze heatmap overlay: transparent, click-through and always on top.\n\
-                  Without options it runs in the tray and draws where you look.",
+                  Without options it runs in the tray and draws where you look. Double-click\n\
+                  the tray icon for the settings window; the options below are for developers.",
     after_help = NOTES,
     group = ArgGroup::new("action").args(["list_monitors", "list_cameras", "camera_test", "reset_calibration"]).multiple(false),
 )]

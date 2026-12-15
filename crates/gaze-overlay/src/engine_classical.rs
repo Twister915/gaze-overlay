@@ -63,6 +63,12 @@ impl GazeEngine for ClassicalEngine {
         self.tracker.reset();
     }
 
+    fn set_temporal(&mut self, temporal: gaze_core::TemporalConfig) {
+        // Also for the tracker rebuilt after a calibration run.
+        self.tracker_config.temporal = temporal;
+        self.tracker.set_temporal(temporal);
+    }
+
     fn process(&mut self, frame: EngineInput<'_>, face: Option<FaceBox>, t: f64) -> EngineFrame {
         let out = self.tracker.process(frame.gray, face, t);
         let reference_captured = out.new_reference.is_some();
