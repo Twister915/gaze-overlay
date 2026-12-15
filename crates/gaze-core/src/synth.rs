@@ -17,6 +17,14 @@
 //!   at a monitor below the camera covers part of the iris (realistic occlusion);
 //!   lashes, lid crease, eyebrows, nose shading, nostrils, mouth, hair line, optional
 //!   glasses (rims cross the eye ROIs and the bridge), static skin texture;
+//! * optional real-world distractors next to the eyes ([`FaceParams::with_distractors`]):
+//!   a dark textured hair mass behind the head with a wavy fringe hanging to the
+//!   eyebrows, over-ear headphone cups beside the face at eye height, a beard and
+//!   moustache, thick dark eyebrows — the structures an eye finder confused with eyes
+//!   on the first live recordings;
+//! * a detector-like truth face box shaped like the Windows face detector's: tall
+//!   (forehead to below the chin, [`BOX_WIDTH_UNITS`] x [`BOX_HEIGHT_UNITS`]) with the
+//!   eye line at [`BOX_EYE_LINE`] of its height, moving with yaw like a real box;
 //! * anti-aliased edges (adjustable softness = optical blur), Gaussian sensor noise,
 //!   8-bit quantisation.
 
@@ -107,6 +115,32 @@ pub struct FaceParams {
     pub glint: bool,
     /// Draw glasses rims.
     pub glasses: bool,
+    /// Dark hair, 0..=1 (opacity): a hair mass behind the head framing the face, and a
+    /// textured fringe hanging over the forehead down to the eyebrows. 0 = only the
+    /// cartoon hair line of the original renderer.
+    pub hair: f32,
+    /// Large over-ear headphones: dark cups beside the face at eye-to-mouth height and
+    /// a head band.
+    pub headphones: bool,
+    /// Dark, textured beard and moustache, 0..=1 (opacity).
+    pub beard: f32,
+}
+
+impl FaceParams {
+    /// The default face with the dark structures real webcam faces put next to the eyes
+    /// (measured on the first live recordings): dark hair with a fringe reaching the
+    /// eyebrows, over-ear headphones, a beard and darker, thicker eyebrows. The original
+    /// cartoon had none of them, which hid an eye finder that locked onto hair and
+    /// headphone cups.
+    pub fn with_distractors(self) -> Self {
+        Self {
+            hair: 1.0,
+            headphones: true,
+            beard: 1.0,
+            brow: 45.0,
+            ..self
+        }
+    }
 }
 
 impl Default for FaceParams {
@@ -128,6 +162,9 @@ impl Default for FaceParams {
             texture: 3.0,
             glint: true,
             glasses: false,
+            hair: 0.0,
+            headphones: false,
+            beard: 0.0,
         }
     }
 }
@@ -177,6 +214,17 @@ const EYEBALL_DEPTH: f32 = -0.15;
 const IRIS_FROM_ROTATION_CENTRE: f32 = 0.17;
 const GLINT_FROM_ROTATION_CENTRE: f32 = 0.09;
 const IRIS_RADIUS: f32 = 0.093;
+/// Face-box width in face units (inter-pupillary distance / box width = 0.435, measured
+/// on frontal frames of the Windows face detector).
+pub const BOX_WIDTH_UNITS: f32 = 2.3;
+/// Face-box height in face units (height / width = 1.32, measured).
+pub const BOX_HEIGHT_UNITS: f32 = 3.04;
+/// Eye line as a fraction of the box height from its top (measured 0.42-0.43).
+pub const BOX_EYE_LINE: f32 = 0.425;
+/// Depth of the box centre (face units, towards the camera positive): the box follows
+/// the head silhouette, which sits behind the eyes, so with yaw the eyes move off the
+/// box centre towards the nose side (≈0.1-0.15 box widths measured at ≈30-40° yaw).
+const BOX_DEPTH: f32 = -0.5;
 
 struct EyeGeom {
     cx: f32,
@@ -269,9 +317,10 @@ pub fn render_face(p: &FaceParams, opt: &RenderOptions, rng: &mut Rng) -> (GrayI
     let blur_u = (opt.edge_blur_px / u).max(1e-4);
     let cov = |d: f32| (0.5 - d / (2.0 * blur_u)).clamp(0.0, 1.0);
 
-    // Pixel bounding box of the face region.
+    // Pixel bounding box of the face region (and hair / headphones around it).
     let mut bb = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-    for q in [[-1.1, -1.05], [1.1, -1.05], [-1.1, 1.75], [1.1, 1.75]] {
+    let ext = if p.hair > 0.0 || p.headphones { [1.5, 1.7] } else { [1.1, 1.05] };
+    for q in [[-ext[0], -ext[1]], [ext[0], -ext[1]], [-ext[0], 1.75], [ext[0], 1.75]] {
         let i = to_img(q);
         bb = [bb[0].min(i[0]), bb[1].min(i[1]), bb[2].max(i[0]), bb[3].max(i[1])];
     }
@@ -300,16 +349,20 @@ pub fn render_face(p: &FaceParams, opt: &RenderOptions, rng: &mut Rng) -> (GrayI
         }
     }
 
-    let fb_c = to_img([0.0, 0.38]);
+    // Detector-like box: the Windows face detector's tall box (forehead to chin), which
+    // follows the head silhouette rather than the eyes, so head yaw moves the eyes off
+    // its centre line.
+    let (bw, bh) = (BOX_WIDTH_UNITS, BOX_HEIGHT_UNITS);
+    let fb_c = to_img([BOX_DEPTH * par[0], (0.5 - BOX_EYE_LINE) * bh + BOX_DEPTH * par[1]]);
     let truth = SynthTruth {
         iris_centers: [to_img(eyes[0].iris_c), to_img(eyes[1].iris_c)],
         iris_radius_px: IRIS_RADIUS * u,
         eye_centers: [to_img([-0.5, 0.0]), to_img([0.5, 0.0])],
         face_box: FaceBox {
-            x: fb_c[0] - 0.975 * u,
-            y: fb_c[1] - 0.975 * u,
-            w: 1.95 * u,
-            h: 1.95 * u,
+            x: fb_c[0] - 0.5 * bw * u,
+            y: fb_c[1] - 0.5 * bh * u,
+            w: bw * u,
+            h: bh * u,
         },
     };
     (
@@ -322,9 +375,60 @@ pub fn render_face(p: &FaceParams, opt: &RenderOptions, rng: &mut Rng) -> (GrayI
     )
 }
 
+/// Textured hair intensity at face position `h` (strands run roughly vertically).
+fn hair_value(h: [f32; 2]) -> f32 {
+    30.0 + 9.0 * value_noise(h[0] / 0.025, h[1] / 0.2) + 4.0 * value_noise(h[0] / 0.08, h[1] / 0.08)
+}
+
+/// Face plus the layers around it: hair mass behind the head, the face, the fringe in
+/// front of the forehead, headphones on top.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn shade(
+    p: &FaceParams,
+    eyes: &[EyeGeom; 2],
+    q: [f32; 2],
+    par: [f32; 2],
+    gdir: [f32; 2],
+    gz: f32,
+    open: f32,
+    bg: f32,
+    cov: &impl Fn(f32) -> f32,
+) -> f32 {
+    let at = |depth: f32| [q[0] - depth * par[0], q[1] - depth * par[1]];
+    let hair = p.hair.clamp(0.0, 1.0);
+    let mut back = bg;
+    if hair > 0.0 {
+        // Hair mass behind the face (depth -0.3), framing it down to the jaw.
+        let hb = at(-0.3);
+        let d = ellipse_sd(hb[0], hb[1] + 0.25, 1.12, 1.2).max(hb[1] - 0.55);
+        back = lerp(back, hair_value(hb), hair * cov(d));
+    }
+    let mut v = shade_face(p, eyes, q, par, gdir, gz, open, back, cov);
+    if hair > 0.0 {
+        // Fringe over the forehead, its wavy lower edge reaching the eyebrows.
+        let hf = at(0.05);
+        let edge = -0.40 + 0.045 * (11.0 * hf[0]).sin() + 0.025 * (23.0 * hf[0] + 1.0).sin();
+        let d = (hf[1] - edge).max(ellipse_sd(hf[0], hf[1] + 0.25, 1.05, 1.15));
+        v = lerp(v, hair_value(hf), hair * cov(d));
+    }
+    if p.headphones {
+        // Cups beside the head (depth -0.6), head band over it.
+        let hp = at(-0.6);
+        for sx in [-1.0f32, 1.0] {
+            let d = ellipse_sd(hp[0] - sx * 1.15, hp[1] - 0.15, 0.22, 0.4);
+            let rim = 6.0 * (-((d + 0.03) / 0.02).powi(2)).exp();
+            v = lerp(v, 22.0 + rim + 3.0 * value_noise(hp[0] / 0.05, hp[1] / 0.05), cov(d));
+        }
+        let d_band = ellipse_sd(hp[0], hp[1] + 0.2, 1.13, 1.38).abs() - 0.06;
+        v = lerp(v, 28.0, cov(d_band.max(hp[1] + 0.2)));
+    }
+    v
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn shade_face(
     p: &FaceParams,
     eyes: &[EyeGeom; 2],
     q: [f32; 2],
@@ -369,6 +473,19 @@ fn shade(
         v = lerp(v, skin - 75.0, 0.9 * cov(d));
     }
     v -= 12.0 * (-((qs[1] - 0.91) / 0.025).powi(2)).exp() * (-(qs[0] / 0.16).powi(2)).exp();
+
+    // Beard (depth 0.1): from under the nose and up the jaw to the sideburns.
+    let beard = p.beard.clamp(0.0, 1.0);
+    if beard > 0.0 {
+        let qd = at(0.1);
+        let ax = (qd[0].abs() / 0.9).min(1.2);
+        let start = 0.97 - 0.62 * ax * ax;
+        let c = cov(start - qd[1]);
+        if c > 0.0 {
+            let stubble = 10.0 * value_noise(qd[0] / 0.018, qd[1] / 0.018);
+            v = lerp(v, skin - 62.0 + stubble, 0.85 * beard * c);
+        }
+    }
 
     // Mouth (depth 0.1).
     let qm = at(0.1);
@@ -639,8 +756,26 @@ mod tests {
             ("glasses", FaceParams { ipd_px: 120.0, gaze: [-0.3, 0.45], glasses: true, ..FaceParams::default() }),
             ("closed", FaceParams { ipd_px: 120.0, eye_open: 0.0, ..FaceParams::default() }),
             ("small", FaceParams { ipd_px: 55.0, gaze: [0.3, 0.4], yaw: 0.2, ..FaceParams::default() }),
+            ("distractors", FaceParams { ipd_px: 90.0, gaze: [0.2, 0.3], yaw: 0.35, ..FaceParams::default() }.with_distractors()),
+            ("distractors-yaw", FaceParams { ipd_px: 70.0, gaze: [-0.1, 0.2], yaw: -0.5, roll: 0.1, ..FaceParams::default() }.with_distractors()),
         ] {
-            let (img, _) = render_face(&p, &opts, &mut rng);
+            let (mut img, truth) = render_face(&p, &opts, &mut rng);
+            // Face box outline, for checking the detector-like geometry.
+            let b = truth.face_box;
+            let (w, h) = (img.width as i64, img.height as i64);
+            let mut put = |x: f32, y: f32| {
+                let (x, y) = (x.round() as i64, y.round() as i64);
+                if x >= 0 && y >= 0 && x < w && y < h {
+                    img.data[(y * w + x) as usize] = 255;
+                }
+            };
+            for k in 0..=100 {
+                let t = k as f32 / 100.0;
+                put(b.x + t * b.w, b.y);
+                put(b.x + t * b.w, b.y + b.h);
+                put(b.x, b.y + t * b.h);
+                put(b.x + b.w, b.y + t * b.h);
+            }
             std::fs::write(format!("{dir}/{name}.png"), encode_png(&img)).unwrap();
         }
     }

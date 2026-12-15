@@ -6,20 +6,32 @@ use crate::features::{
     compensate_head, to_head, to_image, wrap_angle, Features, HeadReference, APPEARANCE_HALF, APPEARANCE_PER_EYE,
     APPEARANCE_SIZE, BRIDGE_TEMPLATE, EYE_ROI_HALF, NOSE_TEMPLATE,
 };
+use crate::eyes::{find_eye_pair, EyePair};
 use crate::filter::{GazeFilter, TemporalConfig};
 use crate::imgproc::{normalize_unit, resample, supersample_for, Grid};
 use crate::pupil::{locate_pupil, PupilResult, RotRect, IRIS_RADIUS_UNITS};
 use gaze_types::{FaceBox, GazeEstimate, GrayImage};
 
 /// Where the eyes sit inside the OS face detector's box. Only used to (re)acquire
-/// when nothing is being tracked; it needs to be roughly right, not exact.
+/// when nothing is being tracked (and to sanity-check a provisional reference); the
+/// eye pair is then searched for in a band around these positions (see
+/// [`crate::eyes::find_eye_pair`]), so it needs to be roughly right, not exact.
+///
+/// The defaults are measured on the Windows face detector's boxes at 1280x720 (three
+/// recorded sessions, eyes verified by eye): the box is tall, from the forehead to
+/// below the chin, so the eye line is at 0.43 of its height (sd 0.012 frontal; the
+/// earlier 0.36 put the search on the eyebrows), and the pupils are 0.43 of its width
+/// apart (sd 0.02 between frames; 0.34–0.41 with 30–40° of head yaw, when the
+/// midpoint also moves up to 0.19 of the width towards the far side).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaceBoxGeometry {
     /// Eye line height as a fraction of the box height from its top.
     pub eye_y: f32,
     /// Horizontal distance of each eye from the box centre, fraction of box width.
     pub eye_dx: f32,
-    /// Eye search ROI half extents, fractions of box width.
+    /// Margins of the eye search band around the two expected eye positions,
+    /// fractions of box WIDTH: `[horizontal, vertical]` half extents (the band spans
+    /// `0.5 ± (eye_dx + roi_half[0])` of the width and `eye_y · h ± roi_half[1] · w`).
     pub roi_half: [f32; 2],
     /// Expected inter-pupillary distance as a fraction of box width.
     pub ipd_ratio: f32,
@@ -28,10 +40,10 @@ pub struct FaceBoxGeometry {
 impl Default for FaceBoxGeometry {
     fn default() -> Self {
         Self {
-            eye_y: 0.36,
-            eye_dx: 0.25,
-            roi_half: [0.17, 0.12],
-            ipd_ratio: 0.5,
+            eye_y: 0.425,
+            eye_dx: 0.215,
+            roi_half: [0.2, 0.16],
+            ipd_ratio: 0.43,
         }
     }
 }
@@ -204,6 +216,20 @@ struct Track {
     unit: f32,
     lost: u32,
     box_mismatch: u32,
+    /// Consecutive face boxes the tracked eyes were implausible in or disagreed with an
+    /// independent eye-pair search.
+    eye_mismatch: u32,
+    /// The tracked eyes came from (or were since confirmed by) an eye-pair search with a
+    /// score of at least [`CONFIRM_PAIR_SCORE`], or from a captured reference. Pupils of
+    /// unconfirmed eyes are measured but never reported valid.
+    eyes_confirmed: bool,
+    /// Per eye: the pupil lay outside the eye band of the last face box (it stays
+    /// invalid until a later box shows it back inside).
+    eye_out_of_box: [bool; 2],
+    /// The last measured frame had both pupils valid and well localised.
+    eyes_ok: bool,
+    /// Face boxes since the last independent eye-pair search (see `verify_eyes`).
+    boxes_since_search: u32,
     relocate: bool,
     last_eye_offset: Option<[f32; 2]>,
     last_parallax: [f32; 2],
@@ -219,6 +245,11 @@ impl Track {
             unit: pose.unit,
             lost: 0,
             box_mismatch: 0,
+            eye_mismatch: 0,
+            eyes_confirmed: true,
+            eye_out_of_box: [false; 2],
+            eyes_ok: false,
+            boxes_since_search: 0,
             relocate: false,
             last_eye_offset: None,
             last_parallax: [0.0; 2],
@@ -300,6 +331,44 @@ fn footprint(t: &Template, pose: &Pose) -> RotRect {
 /// box widths, `ratio` = face unit / box width) is plausible given the expected ratio.
 fn box_relation_plausible(off: [f32; 2], ratio: f32, expected_ratio: f32) -> bool {
     ratio > 0.5 * expected_ratio && ratio < 2.0 * expected_ratio && off[0].abs() < 0.75 && off[1].abs() < 0.75
+}
+
+/// While a provisional reference's eyes look right, the independent eye-pair search
+/// that verifies them runs on every this-many face boxes (every box otherwise).
+const SEARCH_EVERY: u32 = 3;
+
+/// Eye-pair search score from which a pair is trusted on its own. Below it (seen on
+/// real frames: nostrils or a lid shadow paired with an eye at strong yaw/pitch, scores
+/// 0.13-0.24, while frontal pairs score 0.5-0.9) a provisional reference is still made
+/// and tracked, but its eyes are reported invalid until a later search with at least
+/// this score agrees with them.
+const CONFIRM_PAIR_SCORE: f32 = 0.3;
+
+/// Largest plausible face unit (pupil distance) relative to the face box, as a multiple
+/// of its ratio at reference capture: turning the head only shrinks the projected pupil
+/// distance relative to the box, and the box width varies by about ±5 %.
+const MAX_UNIT_GROWTH: f32 = 1.25;
+
+/// Whether two image points (index 0 = image-left eye) can be the user's eyes inside face
+/// box `b`: on the upper-middle band of the box, roughly level, a plausible distance
+/// apart and roughly centred (generous: this rejects gross errors such as an "eye" on
+/// the hair outside the box, not small ones).
+pub(crate) fn eye_pair_plausible(b: &FaceBox, l: [f32; 2], r: [f32; 2], g: &FaceBoxGeometry) -> bool {
+    let d = sub(r, l);
+    let dist = d[0].hypot(d[1]) / b.w;
+    let mid = [0.5 * (l[0] + r[0]), 0.5 * (l[1] + r[1])];
+    let mid_dx = (mid[0] - (b.x + 0.5 * b.w)) / b.w;
+    let in_band = |p: [f32; 2]| {
+        let (x, y) = ((p[0] - b.x) / b.w, (p[1] - b.y) / b.h);
+        (-0.05..=1.05).contains(&x) && (0.2..=0.65).contains(&y)
+    };
+    in_band(l)
+        && in_band(r)
+        && d[0] > 0.0
+        && d[1].atan2(d[0]).abs() < 0.5
+        && dist >= 0.5 * g.ipd_ratio
+        && dist <= 1.6 * g.ipd_ratio
+        && mid_dx.abs() <= 0.25
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -610,31 +679,37 @@ impl GazeTracker {
         Some(r)
     }
 
-    /// No reference yet: find the pupils from the face box and capture a provisional
-    /// reference at whatever the gaze is (preview only), then refine it over the next
-    /// frames.
+    /// No reference yet: find the eye pair in the face box (jointly, see
+    /// [`crate::eyes::find_eye_pair`]) and capture a provisional reference at whatever
+    /// the gaze is (preview only), then refine it over the next frames.
     fn acquire_provisional(&mut self, frame: &GrayImage, b: &FaceBox) -> Option<TrackResult> {
-        let g = self.config.face_box;
-        let ey = b.y + g.eye_y * b.h;
-        let r_px = IRIS_RADIUS_UNITS * g.ipd_ratio * b.w;
-        let mut pupils = [None; 2];
-        for (e, sx) in [-1.0f32, 1.0].into_iter().enumerate() {
-            let roi = RotRect {
-                center: [b.x + b.w * (0.5 + sx * g.eye_dx), ey],
-                half_size: [g.roi_half[0] * b.w, g.roi_half[1] * b.w],
-                angle: 0.0,
-            };
-            pupils[e] = locate_pupil(frame, &roi, r_px)
-                .filter(|p| p.refined && p.quality >= self.config.min_eye_quality);
-        }
-        let (l, r) = (pupils[0]?, pupils[1]?);
-        let d = sub(r.center, l.center);
-        let unit = d[0].hypot(d[1]);
-        let roll = d[1].atan2(d[0]);
-        if !(0.3 * b.w..=0.75 * b.w).contains(&unit) || roll.abs() > 0.5 {
+        let search = find_eye_pair(frame, b, &self.config.face_box);
+        let pair = search.pair?;
+        // At least one iris properly fitted; the other may be a coarse position (the
+        // provisional reference is refined from the next frames' measurements).
+        if pair.eyes.iter().all(|p| !p.refined || p.quality < self.config.min_eye_quality) {
             return None;
         }
-        let mid = [0.5 * (l.center[0] + r.center[0]), 0.5 * (l.center[1] + r.center[1])];
+        self.provisional_from_pair(frame, b, pair.eyes[0].center, pair.eyes[1].center, pair.score >= CONFIRM_PAIR_SCORE)
+    }
+
+    /// Creates a provisional reference (and a track) from an eye pair found in face box
+    /// `b`; `confirmed` = the pair is trusted (see [`Track::eyes_confirmed`]).
+    fn provisional_from_pair(
+        &mut self,
+        frame: &GrayImage,
+        b: &FaceBox,
+        l: [f32; 2],
+        r: [f32; 2],
+        confirmed: bool,
+    ) -> Option<TrackResult> {
+        let d = sub(r, l);
+        let unit = d[0].hypot(d[1]);
+        let roll = d[1].atan2(d[0]);
+        if !(0.2 * b.w..=0.75 * b.w).contains(&unit) || roll.abs() > 0.5 {
+            return None;
+        }
+        let mid = [0.5 * (l[0] + r[0]), 0.5 * (l[1] + r[1])];
         let anchor = add_scaled(mid, to_image(BRIDGE_TEMPLATE.offset, roll), unit);
         let pose = Pose {
             center: anchor,
@@ -660,8 +735,8 @@ impl GazeTracker {
             unit: unit / w,
             roll,
             eye_offsets: [
-                to_head(sub(l.center, anchor), roll).map(|v| v / unit),
-                to_head(sub(r.center, anchor), roll).map(|v| v / unit),
+                to_head(sub(l, anchor), roll).map(|v| v / unit),
+                to_head(sub(r, anchor), roll).map(|v| v / unit),
             ],
             nose_offset: nose_rel(),
             box_offset: [(anchor[0] - bc[0]) / b.w, (anchor[1] - bc[1]) / b.w],
@@ -674,6 +749,7 @@ impl GazeTracker {
         self.filter.reset();
         let mut track = Track::new(pose);
         track.unit = unit;
+        track.eyes_confirmed = confirmed;
         self.track = Some(track);
         if self.capture.is_none() {
             self.capture = Some(Capture::new(true));
@@ -681,8 +757,78 @@ impl GazeTracker {
         Some(TrackResult { pose, ncc: 1.0 })
     }
 
+    /// Image positions where the tracked reference expects the two eyes (the eye ROI
+    /// centres).
+    fn expected_eyes(&self) -> Option<[[f32; 2]; 2]> {
+        let (reference, track) = (self.reference.as_ref()?, self.track.as_ref()?);
+        Some([0, 1].map(|e| add_scaled(track.pose.center, to_image(reference.eye_offsets[e], track.pose.roll), track.unit)))
+    }
+
+    /// Checks a provisional (or about-to-be-captured) head reference against a fresh
+    /// face box (fully on every [`SEARCH_EVERY`]-th box while the tracked eyes look fine,
+    /// on every box otherwise): the eyes it tracks must sit where eyes can sit in the box, and where an
+    /// independent eye-pair search finds them. A reference created from a wrong pair (hair,
+    /// eyebrows, a headphone cup) would otherwise be tracked — and captured into the
+    /// calibration — forever. Returns the new anchor when the reference was replaced.
+    fn verify_eyes(&mut self, frame: &GrayImage, b: &FaceBox) -> Option<TrackResult> {
+        let provisional = self.reference.as_ref()?.provisional;
+        if !provisional && !self.is_capturing_reference() {
+            return None;
+        }
+        let eyes = self.expected_eyes()?;
+        let unit = self.track.as_ref()?.unit;
+        let plausible = eye_pair_plausible(b, eyes[0], eyes[1], &self.config.face_box);
+        // The pair search costs about as much as the rest of a frame, so while the
+        // tracked eyes look right (plausible in the box, both pupils well localised on
+        // the last frame) it runs only on every SEARCH_EVERY-th face box.
+        {
+            let track = self.track.as_mut()?;
+            if plausible && track.eyes_ok && track.boxes_since_search + 1 < SEARCH_EVERY {
+                track.boxes_since_search += 1;
+                return None;
+            }
+            track.boxes_since_search = 0;
+        }
+        let search = find_eye_pair(frame, b, &self.config.face_box);
+        let min_q = self.config.min_eye_quality;
+        let usable = search.pair.filter(|p| p.score >= 0.25 && p.eyes.iter().all(|e| e.quality >= min_q));
+        let off = |p: &EyePair| (0..2).any(|e| (p.eyes[e].center[0] - eyes[e][0]).hypot(p.eyes[e].center[1] - eyes[e][1]) > 0.3 * unit);
+        let disagrees = usable.is_some_and(|p| off(&p));
+        let confident = usable.filter(|p| p.score >= CONFIRM_PAIR_SCORE);
+        let track = self.track.as_mut()?;
+        if confident.is_some_and(|p| !off(&p)) && plausible {
+            track.eyes_confirmed = true;
+        }
+        track.eye_mismatch = if disagrees || !plausible { track.eye_mismatch + 1 } else { 0 };
+        // Unconfirmed eyes give way at once to a trusted pair elsewhere.
+        let replace = disagrees && (track.eye_mismatch >= 2 || !plausible || (!track.eyes_confirmed && confident.is_some()));
+        if !replace {
+            if !plausible && track.eye_mismatch >= 3 && provisional {
+                // Implausible and nothing better found: start over from the next box.
+                tracing::debug!("provisional eyes implausible in the face box; dropping the track");
+                self.track = None;
+                self.reference = None;
+            }
+            return None;
+        }
+        let pair = search.pair?;
+        let restart = self.capture.as_ref().map(|c| c.provisional);
+        tracing::debug!("tracked eyes disagree with the face box; re-acquiring");
+        let res = self.provisional_from_pair(frame, b, pair.eyes[0].center, pair.eyes[1].center, pair.score >= CONFIRM_PAIR_SCORE)?;
+        // Whatever was accumulated belonged to the wrong eyes.
+        if let Some(p) = restart {
+            self.capture = Some(Capture::new(p));
+        }
+        self.open_baseline = [0.0; 2];
+        Some(res)
+    }
+
     /// Pupils, roll, nose, features, quality, reference capture.
     fn measure(&mut self, frame: &GrayImage, face: Option<FaceBox>, anchor: TrackResult, out: &mut FrameOutput) {
+        let anchor = match face {
+            Some(b) => self.verify_eyes(frame, &b).unwrap_or(anchor),
+            None => anchor,
+        };
         let cfg = self.config.clone();
         let Some(reference) = self.reference.clone() else {
             return;
@@ -717,7 +863,8 @@ impl GazeTracker {
                 } else {
                     1.0
                 };
-                valid[e] = p.refined && p.quality >= cfg.min_eye_quality && rel_open[e] >= cfg.blink_ratio;
+                valid[e] =
+                    track.eyes_confirmed && p.refined && p.quality >= cfg.min_eye_quality && rel_open[e] >= cfg.blink_ratio;
                 out.debug.pupils[e] = Some(p.center);
                 out.debug.iris_radius_px[e] = p.radius;
                 out.quality.eye_quality[e] = p.quality;
@@ -725,6 +872,31 @@ impl GazeTracker {
             pupils[e] = p;
         }
         out.quality.eye_openness = rel_open;
+        // Fresh face box: the tracked eyes must still fit it. Through strong head
+        // rotation the face unit can run away (a pupil found beside the eye widens the
+        // pupil distance, which widens the eye ROIs, ...) until an "eye" sits on the
+        // temple or outside the face, with any reference. Such pupils are not valid,
+        // up to the next face box that shows them back in place (the band is wider than any eye measured on real frames: outermost 0.11 of
+        // the box width from its side at 45 degrees of yaw), and a track whose face
+        // unit no longer fits the box is dropped and acquired again from the box.
+        if let Some(b) = face {
+            let in_band = |p: [f32; 2]| {
+                let (x, y) = ((p[0] - b.x) / b.w, (p[1] - b.y) / b.h);
+                (0.08..=0.92).contains(&x) && (0.2..=0.65).contains(&y)
+            };
+            for e in 0..2 {
+                track.eye_out_of_box[e] = pupils[e].is_some_and(|p| !in_band(p.center));
+            }
+            if track.unit > MAX_UNIT_GROWTH * reference.box_unit_ratio * b.w {
+                tracing::debug!("face unit no longer fits the face box; re-acquiring");
+                out.quality.eye_valid = [false; 2];
+                self.track = None;
+                return;
+            }
+        }
+        for e in 0..2 {
+            valid[e] &= !track.eye_out_of_box[e];
+        }
         let blink = rel_open[0] < cfg.blink_ratio && rel_open[1] < cfg.blink_ratio;
 
         // Roll and face unit from the pupils.
@@ -799,6 +971,7 @@ impl GazeTracker {
         }
         out.quality.eye_valid = valid;
         let q = |e: usize| pupils[e].map_or(0.0, |p| p.quality);
+        track.eyes_ok = valid[0] && valid[1] && q(0).min(q(1)) >= 0.5;
         let eye_factor = match (valid[0], valid[1]) {
             (true, true) => 0.5 * (q(0) + q(1)),
             (true, false) => 0.6 * q(0),
@@ -878,7 +1051,17 @@ impl GazeTracker {
         }
 
         // Reference capture.
-        if valid[0] && valid[1] && !blink && anchor.ncc >= cfg.lost_ncc {
+        // Only frames whose pupil pair is self-consistent (distance and roll agree with
+        // the track) and, when a face box came with the frame, plausible inside it.
+        let capture_ok = valid[0] && valid[1] && !blink && anchor.ncc >= cfg.lost_ncc && {
+            let (l, r) = (pupils[0].unwrap().center, pupils[1].unwrap().center);
+            let d = sub(r, l);
+            let ratio = d[0].hypot(d[1]) / unit.max(1e-3);
+            (0.85..=1.18).contains(&ratio)
+                && wrap_angle(d[1].atan2(d[0]) - roll).abs() < 0.12
+                && face.is_none_or(|b| eye_pair_plausible(&b, l, r, &cfg.face_box))
+        };
+        if capture_ok {
             let (l, r) = (pupils[0].unwrap().center, pupils[1].unwrap().center);
             let pose = track.pose;
             if let Some((newref, new_pose)) = self.capture_step(frame, face, &pose, unit, [l, r]) {
@@ -1060,4 +1243,118 @@ fn appearance(frame: &GrayImage, reference: &HeadReference, pose: &Pose, roll: f
         out.extend(p.data.iter().map(|v| v * s));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth::{render_face, FaceParams, RenderOptions, Rng};
+
+    fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+        (a[0] - b[0]).hypot(a[1] - b[1])
+    }
+
+    /// A slowly moving face with hair, headphones and a beard; returns frame, truth.
+    fn frame(k: usize, rng: &mut Rng) -> (GrayImage, crate::synth::SynthTruth) {
+        let p = FaceParams {
+            center: [320.0 + 6.0 * (k as f32 * 0.21).sin(), 250.0 + 4.0 * (k as f32 * 0.17).cos()],
+            ipd_px: 66.0,
+            yaw: 0.12 * (k as f32 * 0.11).sin(),
+            gaze: [0.15 * (k as f32 * 0.3).sin(), 0.1],
+            ..FaceParams::default()
+        }
+        .with_distractors();
+        render_face(&p, &RenderOptions::default(), rng)
+    }
+
+    /// The live failure: a provisional reference built on a wrong pair (one "eye" out on
+    /// the hair beside the face, roughly half a pair distance outside the true eye) must
+    /// not be tracked forever; the face-box check re-acquires onto the real eyes.
+    #[test]
+    fn wrong_provisional_reference_is_replaced() {
+        let mut rng = Rng::new(41);
+        let mut t = GazeTracker::new(TrackerConfig::default());
+        let (img, truth) = frame(0, &mut rng);
+        let [l, r] = truth.iris_centers;
+        let ipd = dist(l, r);
+        let wrong_l = [l[0] - 0.5 * ipd, l[1] - 0.05 * ipd];
+        // Confirmed: the worst case, a wrong pair that scored like a good one.
+        assert!(t.provisional_from_pair(&img, &truth.face_box, wrong_l, r, true).is_some());
+        let mut recovered_at = None;
+        for k in 0..40 {
+            let (img, truth) = frame(k, &mut rng);
+            let out = t.process(&img, Some(truth.face_box), k as f64 / 30.0);
+            let tol = 0.15 * dist(truth.iris_centers[0], truth.iris_centers[1]);
+            let ok = (0..2).all(|e| out.debug.pupils[e].is_some_and(|p| dist(p, truth.iris_centers[e]) < tol));
+            match (ok, recovered_at) {
+                (true, None) => recovered_at = Some(k),
+                (false, Some(k0)) => panic!("lost the true eyes again at frame {k} after recovering at {k0}"),
+                _ => {}
+            }
+        }
+        let k0 = recovered_at.expect("never recovered from the wrong provisional reference");
+        eprintln!("recovered from a wrong provisional reference after {k0} frames");
+        assert!(k0 <= 4, "recovery took {k0} frames");
+    }
+
+    /// Eyes from a low-scoring pair are tracked but never reported valid until a trusted
+    /// search agrees or replaces them.
+    #[test]
+    fn unconfirmed_eyes_are_not_reported_valid() {
+        let mut rng = Rng::new(43);
+        let mut t = GazeTracker::new(TrackerConfig::default());
+        let (img, truth) = frame(0, &mut rng);
+        let [l, r] = truth.iris_centers;
+        let wrong_l = [l[0] - 0.5 * dist(l, r), l[1]];
+        assert!(t.provisional_from_pair(&img, &truth.face_box, wrong_l, r, false).is_some());
+        for k in 0..8 {
+            let (img, _) = frame(k, &mut rng);
+            let out = t.process(&img, None, k as f64 / 30.0);
+            assert_eq!(out.quality.eye_valid, [false, false], "frame {k}: unconfirmed eyes reported valid");
+        }
+        let mut valid_at = None;
+        for k in 8..20 {
+            let (img, truth) = frame(k, &mut rng);
+            let out = t.process(&img, Some(truth.face_box), k as f64 / 30.0);
+            let tol = 0.15 * dist(truth.iris_centers[0], truth.iris_centers[1]);
+            for e in 0..2 {
+                if out.quality.eye_valid[e] {
+                    let p = out.debug.pupils[e].unwrap();
+                    assert!(dist(p, truth.iris_centers[e]) < tol, "frame {k}: eye {e} valid but wrong");
+                }
+            }
+            if out.quality.eye_valid == [true, true] && valid_at.is_none() {
+                valid_at = Some(k);
+            }
+        }
+        assert!(valid_at.is_some_and(|k| k <= 11), "eyes not valid again after face boxes: {valid_at:?}");
+    }
+
+    /// Acquisition from a face box on distractor faces, then tracking without boxes:
+    /// both pupils must be the true ones in (nearly) every frame.
+    #[test]
+    fn acquires_true_eyes_among_distractors() {
+        let mut rng = Rng::new(42);
+        let mut t = GazeTracker::new(TrackerConfig::default());
+        let (mut good, mut wrong) = (0, 0);
+        for k in 0..30 {
+            let (img, truth) = frame(k, &mut rng);
+            // Boxes on every third frame, like the OS detector.
+            let face = (k % 3 == 0).then_some(truth.face_box);
+            let out = t.process(&img, face, k as f64 / 30.0);
+            let tol = 0.15 * dist(truth.iris_centers[0], truth.iris_centers[1]);
+            for e in 0..2 {
+                if let Some(p) = out.debug.pupils[e] {
+                    if dist(p, truth.iris_centers[e]) < tol {
+                        good += 1;
+                    } else if out.quality.eye_valid[e] {
+                        wrong += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("distractor tracking: {good}/60 pupils correct, {wrong} valid but wrong");
+        assert!(good >= 56, "only {good}/60 pupils on the true eyes");
+        assert_eq!(wrong, 0, "{wrong} wrong pupils were reported valid");
+    }
 }

@@ -34,6 +34,18 @@ use gaze_types::GrayImage;
 
 /// Iris radius as a fraction of the inter-pupillary distance (~5.9 mm / 63 mm).
 pub const IRIS_RADIUS_UNITS: f32 = 0.093;
+
+/// Fit support (see `fit_quality`) below which the circle fit is retried from other
+/// starting points. Real irises locked onto the limbus score 0.8-0.95; the larger
+/// lid/corner ring they can lock onto instead scores 0.1-0.45.
+const RETRY_BELOW_FIT: f32 = 0.6;
+/// How much better a retried fit must be supported to replace the first one.
+const RETRY_MARGIN: f32 = 0.15;
+/// The retry is only for a first circle of the wrong size (|ln(r / r_expected)| above
+/// this; the lid/corner ring measured 1.35-1.45x the iris): a poorly supported circle
+/// of the right size is usually a partly covered iris, whose position is best left
+/// to the first fit.
+const RETRY_RADIUS_OFF: f32 = 0.2;
 /// The ROI is resampled so the expected iris radius spans this many samples.
 const TARGET_RADIUS_SAMPLES: f32 = 9.0;
 /// Upper bound on ROI sample dimensions (cost bound).
@@ -163,11 +175,93 @@ pub(crate) fn locate_in_patch(patch: &FloatImage, r_exp: f32) -> Option<PatchPup
     let (c0, _peak_ratio) = timm_coarse(&smooth, r_exp, hi, range)?;
 
     // 4. Edge rays + robust circle fit, re-cast from the fitted centre until it settles.
+    // On real eyes the fit can be bistable: besides the limbus, the lid margins and eye
+    // corners form a second, larger ring of dark-to-bright edges around the iris (a
+    // shadowed sclera makes the limbus step the weaker one), and which ring the fit
+    // converges to depends on where the coarse centre lands (measured: r = 8.0 px,
+    // RMS 0.15-0.2 px vs. r = 11 px, RMS 0.3-0.6 px on the same iris for starts 3 px
+    // apart). So when the fit from the coarse centre is poorly supported and of the
+    // wrong size, the refinement
+    // is repeated from two points ±0.45 r beside it, and a clearly better-supported
+    // circle replaces it. (Not from the ROI centre: that is where the caller expects
+    // the eye, and starting there biases the result towards it.) A well-supported first fit is kept
+    // as it is: choosing among starts on every frame let the result hop between
+    // nearly equal solutions on lid-covered irises (measured on the synthetic
+    // moving-head session: held-out gaze error 0.076 → 0.119).
     let min_step = 0.06 * range;
+    let w = patch.width as f32;
+    let h = patch.height as f32;
+    let plausible = |f: &CircleFit| {
+        let ratio = f.radius / r_exp;
+        (0.6..1.6).contains(&ratio)
+            && f.inliers >= 6
+            && f.center[0] > -0.2 * r_exp
+            && f.center[0] < w - 1.0 + 0.2 * r_exp
+            && f.center[1] > -0.5 * r_exp
+            && f.center[1] < h - 1.0 + 0.5 * r_exp
+    };
+    let mut fit = refine_circle(&smooth, c0, r_exp, min_step).filter(|(f, _)| plausible(f));
+    let first_q = fit.as_ref().map_or(0.0, |(f, _)| fit_quality(f, r_exp));
+    let off_size = fit.as_ref().is_none_or(|(f, _)| (f.radius / r_exp).ln().abs() > RETRY_RADIUS_OFF);
+    if first_q < RETRY_BELOW_FIT && off_size {
+        let starts = [[c0[0] - 0.45 * r_exp, c0[1]], [c0[0] + 0.45 * r_exp, c0[1]]];
+        let mut best_q = first_q + RETRY_MARGIN;
+        for start in starts {
+            let Some(cand) = refine_circle(&smooth, start, r_exp, min_step).filter(|(f, _)| plausible(f)) else {
+                continue;
+            };
+            let q = fit_quality(&cand.0, r_exp);
+            if q > best_q {
+                best_q = q;
+                fit = Some(cand);
+            }
+        }
+    }
+
+    let (center, radius, refined) = match &fit {
+        Some((f, _)) => (f.center, f.radius, true),
+        None => (c0, r_exp, false),
+    };
+    let bright = percentile(&smooth.data, 90.0);
+    let openness = openness(&smooth, center, radius, bright, range);
+    let q_open = ((openness - 0.2) / 0.3).clamp(0.0, 1.0);
+    let (quality, inliers, points, rms) = match &fit {
+        Some((f, n)) => (fit_quality(f, r_exp) * q_open, f.inliers, *n as u32, f.rms),
+        None => (0.15 * q_open, 0, 0, 0.0),
+    };
+    Some(PatchPupil {
+        center,
+        radius,
+        quality,
+        openness,
+        inliers,
+        points,
+        rms,
+        refined,
+    })
+}
+
+/// Fit support in 0..=1: edge points kept, RMS residual (sample units), radius against
+/// the expected one, and whether the fit used point-symmetric pairs.
+fn fit_quality(f: &CircleFit, r_exp: f32) -> f32 {
+    let q_n = ((f.inliers as f32 - 4.0) / 12.0).clamp(0.0, 1.0);
+    let q_rms = 1.0 / (1.0 + (f.rms / 0.6).powi(2));
+    let q_r = 1.0 - ((f.radius / r_exp).ln().abs() - 0.15).clamp(0.0, 0.3) / 0.3;
+    let q_shape = match (f.fixed_radius, f.paired) {
+        (false, true) => 1.0,
+        (false, false) => 0.8,
+        (true, _) => 0.6,
+    };
+    q_n * q_rms * q_r * q_shape
+}
+
+/// Rays + robust circle fit from `start`, re-cast from the fitted centre until it
+/// settles. Returns the last fit and the number of edge points found for it.
+fn refine_circle(img: &FloatImage, start: [f32; 2], r_exp: f32, min_step: f32) -> Option<(CircleFit, usize)> {
     let mut fit = None;
-    let mut origin = c0;
+    let mut origin = start;
     for round in 0..8 {
-        let pts = ray_edges(&smooth, origin, r_exp, min_step);
+        let pts = ray_edges(img, origin, r_exp, min_step);
         let n_found = pts.iter().filter(|p| p.is_some()).count();
         match robust_circle(&pts, origin, r_exp) {
             Some(f) => {
@@ -187,50 +281,7 @@ pub(crate) fn locate_in_patch(patch: &FloatImage, r_exp: f32) -> Option<PatchPup
             None => break,
         }
     }
-
-    let w = patch.width as f32;
-    let h = patch.height as f32;
-    let fit = fit.filter(|(f, _)| {
-        let ratio = f.radius / r_exp;
-        (0.6..1.6).contains(&ratio)
-            && f.inliers >= 6
-            && f.center[0] > -0.2 * r_exp
-            && f.center[0] < w - 1.0 + 0.2 * r_exp
-            && f.center[1] > -0.5 * r_exp
-            && f.center[1] < h - 1.0 + 0.5 * r_exp
-    });
-
-    let (center, radius, refined) = match &fit {
-        Some((f, _)) => (f.center, f.radius, true),
-        None => (c0, r_exp, false),
-    };
-    let bright = percentile(&smooth.data, 90.0);
-    let openness = openness(&smooth, center, radius, bright, range);
-    let q_open = ((openness - 0.2) / 0.3).clamp(0.0, 1.0);
-    let (quality, inliers, points, rms) = match &fit {
-        Some((f, n)) => {
-            let q_n = ((f.inliers as f32 - 4.0) / 12.0).clamp(0.0, 1.0);
-            let q_rms = 1.0 / (1.0 + (f.rms / 0.6).powi(2));
-            let q_r = 1.0 - ((f.radius / r_exp).ln().abs() - 0.15).clamp(0.0, 0.3) / 0.3;
-            let q_shape = match (f.fixed_radius, f.paired) {
-                (false, true) => 1.0,
-                (false, false) => 0.8,
-                (true, _) => 0.6,
-            };
-            (q_n * q_rms * q_r * q_shape * q_open, f.inliers, *n as u32, f.rms)
-        }
-        None => (0.15 * q_open, 0, 0, 0.0),
-    };
-    Some(PatchPupil {
-        center,
-        radius,
-        quality,
-        openness,
-        inliers,
-        points,
-        rms,
-        refined,
-    })
+    fit
 }
 
 /// Coarse means-of-gradients centre on a 2x downsampled patch. Returns the centre in

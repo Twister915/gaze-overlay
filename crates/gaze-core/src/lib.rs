@@ -55,6 +55,7 @@ pub use gaze_types::{FaceBox, GazeEstimate, GrayImage};
 
 pub mod anchor;
 pub mod calibration;
+pub mod eyes;
 pub mod features;
 pub mod filter;
 pub mod imgproc;
@@ -68,6 +69,7 @@ pub use calibration::{
     default_targets, Calibration, CalibrationBuilder, CalibrationConfig, CalibrationError,
     CalibrationQuality, CalibrationReport, Prediction, TargetReport,
 };
+pub use eyes::{find_eye_pair, EyeCandidate, EyePair, EyePairSearch};
 pub use features::{FeatureSet, Features, HeadReference};
 pub use filter::{GazeFilter, TemporalConfig};
 pub use linalg::mahalanobis2;
