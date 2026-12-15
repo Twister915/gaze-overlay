@@ -491,10 +491,12 @@ impl GazeEstimator {
             let e = &mut f.eyes[k];
             let finite = e.is_finite() && e.width > 2.0;
             let open = if finite { e.openness } else { 0.0 };
-            // Open-eye baseline: set by the reference capture (or the first frame), then tracking
-            // a quantile of the openness (stochastic quantile estimate): it follows slow changes
-            // in either direction, while a blink's few frames move it by about 1 %.
-            let base = *self.baseline[k].get_or_insert(open.max(0.05));
+            // Open-eye baseline: set by the reference capture (or, for a calibration installed
+            // without one, from its reference; else the first frame), then tracking a quantile
+            // of the openness (stochastic quantile estimate): it follows slow changes in either
+            // direction, while a blink's few frames move it by about 1 %.
+            let seed = self.reference.map(|r| r.openness[k]).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(open.max(0.05));
+            let base = *self.baseline[k].get_or_insert(seed);
             if finite && open > 0.0 {
                 let up = if open >= base { BASELINE_QUANTILE } else { BASELINE_QUANTILE - 1.0 };
                 self.baseline[k] = Some((base * (1.0 + BASELINE_RATE * up)).max(0.01));
@@ -919,6 +921,21 @@ mod tests {
                 assert!(o.quality.confidence.is_finite());
             }
         }
+    }
+
+    #[test]
+    fn loaded_calibration_seeds_the_blink_baseline() {
+        // A calibration loaded at start-up (no reference capture in this session): the open-eye
+        // baseline comes from its reference, so a first frame taken mid-blink reads as closed
+        // instead of becoming the baseline (which would hide blinks for seconds).
+        let cal = calibrated().calibration().cloned().unwrap();
+        let mut g = GazeEstimator::new(LandmarkTrackerConfig::default());
+        g.set_calibration(cal);
+        let mut rng = Rng(9);
+        let out = g.step(Some(&face([0.5, 0.5], 0.5, &mut rng)), [1280, 720], None, 1.0);
+        assert!(out.quality.blink && out.quality.confidence == 0.0, "{:?}", out.quality);
+        let out = g.step(Some(&face([0.5, 0.5], 1.0, &mut rng)), [1280, 720], None, 1.0 + 1.0 / 30.0);
+        assert!(!out.quality.blink && out.quality.eye_openness.iter().all(|&o| (o - 1.0).abs() < 0.1), "{:?}", out.quality);
     }
 
     #[test]

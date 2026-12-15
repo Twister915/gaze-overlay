@@ -87,6 +87,12 @@ pub const CORRECTION_FORMAT_VERSION: u32 = 1;
 /// Size of the embedded payload (kind, dots, matrix).
 pub(crate) const CORRECTION_PAYLOAD_LEN: usize = 1 + 4 + 6 * 8;
 
+/// Every entry finite and below 10 in magnitude: gains far from 1 or offsets beyond the screen
+/// are not a touch-up. The decoder refuses anything else, so the fit never produces it.
+fn plausible_matrix(m: &[[f64; 3]; 2]) -> bool {
+    m.iter().flatten().all(|v| v.is_finite() && v.abs() < 10.0)
+}
+
 impl GazeCorrection {
     /// No change.
     pub fn identity() -> Self {
@@ -129,7 +135,9 @@ impl GazeCorrection {
     }
 
     /// Fits a correction from `(predicted, target)` pairs, one per dot (e.g. the median
-    /// prediction of each touch-up dot). `None` without pairs or with non-finite numbers.
+    /// prediction of each touch-up dot). `None` without pairs, with non-finite numbers, or when
+    /// the map is not a plausible touch-up (it would flip or collapse an axis, or an entry would
+    /// reach 10, which [`LandmarkCalibration::from_bytes`] refuses).
     /// Gains are shrunk towards the identity (prior SD 0.15 against a per-dot residual of 0.03),
     /// so [`CorrectionKind::Scale`] / [`CorrectionKind::Affine`] degrade gracefully to an offset
     /// when the dots do not span the screen.
@@ -171,7 +179,11 @@ impl GazeCorrection {
             matrix[o] = [tm[o] - b[0] * pm[0] - b[1] * pm[1], b[0], b[1]];
         }
         let c = Self { matrix, kind, dots: pairs.len() as u32 };
-        c.matrix.iter().flatten().all(|v| v.is_finite()).then_some(c)
+        // A linear part that flips or collapses an axis is not a touch-up (and makes the
+        // transformed covariance singular); entries the format refuses could not be loaded back.
+        let a = c.linear();
+        let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+        (plausible_matrix(&c.matrix) && det > 0.0).then_some(c)
     }
 
     pub(crate) fn put(&self, o: &mut Vec<u8>) {
@@ -192,9 +204,7 @@ impl GazeCorrection {
         for (k, c) in b[5..].as_chunks::<8>().0.iter().enumerate() {
             matrix[k / 3][k % 3] = f64::from_le_bytes(*c);
         }
-        // Gains far from 1 or offsets beyond the screen are not a touch-up.
-        let ok = matrix.iter().flatten().all(|v| v.is_finite() && v.abs() < 10.0);
-        ok.then_some(Self { matrix, kind, dots }).ok_or(CalibrationDecodeError::Invalid("correction matrix"))
+        plausible_matrix(&matrix).then_some(Self { matrix, kind, dots }).ok_or(CalibrationDecodeError::Invalid("correction matrix"))
     }
 
     /// Versioned little-endian encoding with a CRC-32 trailer (66 bytes).
@@ -410,5 +420,23 @@ mod tests {
         assert_eq!(GazeCorrection::from_bytes(&b[..10]), Err(CalibrationDecodeError::Truncated));
         assert!(GazeCorrection::fit(CorrectionKind::Offset, &[]).is_none());
         assert!(GazeCorrection::fit(CorrectionKind::Affine, &[([f64::NAN, 0.0], [0.0, 0.0])]).is_none());
+    }
+
+    #[test]
+    fn implausible_maps_are_refused_by_the_fit_not_by_the_loader() {
+        // Predictions running the wrong way along x: the scale fit would flip the axis (a
+        // non-invertible or mirrored linear part makes the covariance singular or meaningless).
+        let flipped: Vec<([f64; 2], [f64; 2])> = [0.1, 0.5, 0.9].iter().map(|&x| ([x, 0.5], [1.0 - x, 0.5])).collect();
+        assert!(GazeCorrection::fit(CorrectionKind::Scale, &flipped).is_none());
+        assert!(GazeCorrection::fit(CorrectionKind::Affine, &flipped).is_none());
+        // Predictions far off screen: an offset the calibration format refuses to load.
+        assert!(GazeCorrection::fit(CorrectionKind::Offset, &[([15.0, 0.5], [0.5, 0.5])]).is_none());
+        // Whatever the fit accepts, the loader accepts.
+        for pairs in [vec![([0.52, 0.47], [0.5, 0.5])], vec![([0.3, 0.2], [0.1, 0.1]), ([0.6, 0.6], [0.5, 0.5]), ([0.95, 0.9], [0.9, 0.9])]] {
+            for kind in [CorrectionKind::Offset, CorrectionKind::Scale, CorrectionKind::Affine] {
+                let c = GazeCorrection::fit(kind, &pairs).expect("plausible");
+                assert_eq!(GazeCorrection::from_bytes(&c.to_bytes()), Ok(c));
+            }
+        }
     }
 }

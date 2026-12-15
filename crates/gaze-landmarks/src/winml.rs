@@ -302,8 +302,10 @@ impl Session {
         Ok(())
     }
 
-    /// Reads output `index` (in the order given to [`Session::open`]) in place.
-    pub(crate) fn read_output<R>(&self, index: usize, f: impl FnOnce(&[f32]) -> R) -> Result<R, LandmarkError> {
+    /// Reads output `index` (in the order given to [`Session::open`]) in place. Takes `&mut self`
+    /// like the other tensor accessors: [`with_tensor_data`] forms a `&mut [f32]` over the
+    /// tensor's memory, which must not coexist with another view of it.
+    pub(crate) fn read_output<R>(&mut self, index: usize, f: impl FnOnce(&[f32]) -> R) -> Result<R, LandmarkError> {
         let o = &self.outputs[index];
         with_tensor_data(&o.tensor, o.len, |s| f(s))
     }

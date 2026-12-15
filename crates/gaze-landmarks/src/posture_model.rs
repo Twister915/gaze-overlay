@@ -196,10 +196,12 @@ pub(crate) struct Priors {
 /// the last `k` are appearance scores), grouped by `group` (constant gaze within a group),
 /// weighted by `w`; ridge `(0.01 rad)²` per unit weight against noise in short fixations.
 pub(crate) fn pitch_slopes(x: &[f64], p: usize, k: usize, pitch: &[f64], w: &[f64], group: &[u64], rows: &[usize]) -> Option<Vec<f64>> {
-    use std::collections::HashMap;
+    // Ordered map: the sums below run in a fixed order, so the same samples give the same
+    // slopes bit for bit (a HashMap's per-instance random order did not).
+    use std::collections::BTreeMap;
     // Per group: Σw, Σw·p, Σw·a, Σw·p², Σw·p·a.
     type Acc = (f64, f64, Vec<f64>, f64, Vec<f64>);
-    let mut acc: HashMap<u64, Acc> = HashMap::new();
+    let mut acc: BTreeMap<u64, Acc> = BTreeMap::new();
     for &i in rows {
         let e = acc.entry(group[i]).or_insert_with(|| (0.0, 0.0, vec![0.0; k], 0.0, vec![0.0; k]));
         let (wi, pi) = (w[i], pitch[i]);

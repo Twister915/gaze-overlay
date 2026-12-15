@@ -203,6 +203,15 @@ impl IrisFinder {
         if cx_range.0 > cx_range.1 {
             return None;
         }
+        // Only centres in the patch (one row of vertical tolerance) can score (see
+        // `Self::stats`): clamp the coarse grid to them, keeping its parity so the same
+        // candidates are visited, so that a degenerate outline cannot make the search unbounded.
+        let clamp = |(a, b): (i32, i32), lo: i32, hi: i32| -> (i32, i32) {
+            let a = if a < lo { (i64::from(a) + (i64::from(lo) - i64::from(a) + 1) / 2 * 2) as i32 } else { a };
+            (a, b.min(hi))
+        };
+        let cx_range = clamp(cx_range, 0, PATCH_W as i32 - 1);
+        let cy_range = clamp(cy_range, -1, PATCH_H as i32);
         let (rlo, rhi, rstep) = self.radius_range();
         let mut best = (f32::NEG_INFINITY, 0usize, 0i32, 0i32);
         for ri in (rlo..=rhi).step_by(rstep) {
@@ -407,6 +416,22 @@ mod tests {
         assert!(n >= 5 && (p - 0.2).abs() < 0.02, "{p} {n}");
         f.reset_prior();
         assert!(f.radius_prior().is_none());
+    }
+
+    #[test]
+    fn degenerate_outline_cannot_make_the_search_unbounded() {
+        // Two lid points absurdly far from the corners (a broken mesh; symmetric, so the outline
+        // centre and the eye opening in the patch stay normal): the candidate grid spans the
+        // outline's bounding box, but only centres inside the patch can score.
+        let mut f = IrisFinder::new();
+        let (img, mut upper, mut lower) = synthetic_eye([100.0, 60.0], 16.0);
+        upper[3] = [100.0, 60.0 - 2e7];
+        lower[3] = [100.0, 60.0 + 2e7];
+        let eye = EyeOutline { outer: [60.0, 60.0], inner: [140.0, 60.0], upper: &upper, lower: &lower, across: [1.0, 0.0] };
+        let t = std::time::Instant::now();
+        let fit = f.find(&Frame::from(&img), &eye);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "took {:?}", t.elapsed());
+        assert!(fit.is_none_or(|r| r.center.iter().all(|v| v.is_finite())), "{fit:?}");
     }
 
     #[test]

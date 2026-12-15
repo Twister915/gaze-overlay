@@ -1400,7 +1400,7 @@ impl LandmarkCalibrationBuilder {
         }
         let sel = self.select(&data, &all).ok_or(LandmarkCalibrationError::Degenerate)?;
         // Each nested fold costs about one selection on all dots (plus its patch basis).
-        let budget = Duration::from_secs_f32(cfg.nested_budget_seconds.clamp(0.0, 1e6));
+        let budget = Duration::from_secs_f32(if cfg.nested_budget_seconds.is_nan() { 0.0 } else { cfg.nested_budget_seconds.clamp(0.0, 1e6) });
         let projected = start.elapsed() + t_sel.elapsed() * (t_count as u32);
         let nested = if cfg.nested && projected <= budget { self.nested(&data, Some(start + budget)) } else { None };
         let nested_skipped = cfg.nested && nested.is_none();
@@ -2336,6 +2336,10 @@ pub(crate) mod tests {
         b.config.nested_budget_seconds = 60.0;
         let (_, rep) = b.fit().unwrap();
         assert!(!rep.nested_skipped && rep.nested_mean_error.is_some());
+        // A NaN budget is no budget (it used to panic converting it to a Duration).
+        b.config.nested_budget_seconds = f32::NAN;
+        let (_, rep) = b.fit().unwrap();
+        assert!(rep.nested_skipped);
     }
     #[test]
     fn nested_error_has_no_leakage() {
@@ -2849,6 +2853,10 @@ pub(crate) mod tests {
         assert!(free.uses_appearance() && free.appearance_pitch_slopes().is_some());
         assert!(s_sharp > 0.05 && s_free < 0.3 * s_sharp, "pitch artefact moves y by {s_sharp} (sharp), {s_free} (pitch-free appearance)");
         assert_eq!(LandmarkCalibration::from_bytes(&free.to_bytes()).unwrap(), free);
+        // Same samples, same fit, bit for bit (the slopes are summed in a fixed order).
+        for _ in 0..3 {
+            assert_eq!(b.fit().unwrap().0.to_bytes(), free.to_bytes());
+        }
         // Every head model fits these samples and round-trips.
         for head in [HeadModel::NoPitch, HeadModel::PitchPrior { mean: 0.0, sd: 0.1 }, HeadModel::Geometric, HeadModel::GeometricVertical] {
             b.set_posture_model(PostureModel { head, appearance_pitch_free: false });
