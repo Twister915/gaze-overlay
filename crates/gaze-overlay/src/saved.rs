@@ -174,6 +174,46 @@ pub fn reset_files(calibration: &Path, engine: EngineKind) -> io::Result<Vec<Pat
     Ok(removed)
 }
 
+/// What [`save_committed`] did, for the log.
+#[derive(Debug)]
+pub struct CommitWrites {
+    /// The replaced set of runs was copied to the backup file (`None`: no new set, or nothing
+    /// to keep).
+    pub backup: Option<io::Result<()>>,
+    /// The pooled runs were written (`None`: the tracker keeps none).
+    pub pool: Option<io::Result<()>>,
+    /// The calibration was written.
+    pub calibration: io::Result<()>,
+}
+
+/// Saves a committed calibration and, for a pooling tracker, its runs, so that an interrupted
+/// save never loses accepted runs:
+///
+/// * a new set (`new_set`) first copies the set it replaces to the backup file; the old file
+///   stays in place until the new one atomically replaces it, so a failed write leaves the old
+///   set in use rather than no set at all;
+/// * the runs are written before the calibration: the runs are the source the calibration is
+///   refitted from (head movement setting, the next run's pooling). Stopped in between, the
+///   app starts with the previous calibration and runs that already include the new one; the
+///   other order would leave the new calibration beside runs without it, and the next refit or
+///   pooled calibration would silently drop the accepted run.
+pub fn save_committed(calibration: &Path, calibration_file: &[u8], pool_file: Option<&[u8]>, new_set: bool) -> CommitWrites {
+    let mut backup = None;
+    let mut pool = None;
+    if let Some(bytes) = pool_file {
+        let path = samples_path(calibration);
+        if new_set {
+            backup = match std::fs::read(&path) {
+                Ok(old) => Some(save_atomic(&samples_backup_path(calibration), &old)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => Some(Err(e)),
+            };
+        }
+        pool = Some(save_atomic(&path, bytes));
+    }
+    CommitWrites { backup, pool, calibration: save_atomic(calibration, calibration_file) }
+}
+
 /// Writes `bytes` to `path` atomically: a sibling temp file is written and flushed, then
 /// renamed over the target (`std::fs::rename` replaces an existing file on Windows).
 pub fn save_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -276,6 +316,49 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"second, longer");
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 1, "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A commit that cannot write its runs (here: the temp file's name is taken by a folder)
+    /// must not lose the runs already saved; the backup of a replaced set is a copy.
+    #[test]
+    fn a_failed_pool_write_keeps_the_saved_runs() {
+        let dir = std::env::temp_dir().join(format!("gaze-overlay-commit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cal = dir.join(FILE_NAME);
+        save_atomic(&cal, b"old calibration").unwrap();
+        save_atomic(&samples_path(&cal), b"old runs").unwrap();
+        // A normal new set: the old runs are backed up, the new ones and the calibration saved.
+        let w = save_committed(&cal, b"cal 2", Some(b"runs 2"), true);
+        assert!(w.calibration.is_ok() && w.pool.as_ref().is_some_and(Result::is_ok) && w.backup.as_ref().is_some_and(Result::is_ok), "{w:?}");
+        assert_eq!(std::fs::read(samples_backup_path(&cal)).unwrap(), b"old runs");
+        assert_eq!(std::fs::read(samples_path(&cal)).unwrap(), b"runs 2");
+        assert_eq!(std::fs::read(&cal).unwrap(), b"cal 2");
+        // The runs cannot be written: the saved runs stay where they are (not moved away).
+        let blocker = dir.join(format!("{SAMPLES_FILE_NAME}.tmp"));
+        std::fs::create_dir_all(&blocker).unwrap();
+        let w = save_committed(&cal, b"cal 3", Some(b"runs 3"), true);
+        assert!(w.pool.as_ref().is_some_and(Result::is_err), "{w:?}");
+        assert_eq!(std::fs::read(samples_path(&cal)).unwrap(), b"runs 2", "the saved runs are still in use");
+        assert_eq!(std::fs::read(samples_backup_path(&cal)).unwrap(), b"runs 2");
+        std::fs::remove_dir(&blocker).unwrap();
+        // A read-only target (config.toml goes through the same writer): refused, the file
+        // untouched, no temp file left behind.
+        let ro = dir.join("read-only.toml");
+        save_atomic(&ro, b"kept").unwrap();
+        let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro, perms.clone()).unwrap();
+        assert!(save_atomic(&ro, b"new").is_err());
+        assert_eq!(std::fs::read(&ro).unwrap(), b"kept");
+        assert!(!dir.join("read-only.toml.tmp").exists());
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&ro, perms).unwrap();
+        // Without runs (classical tracker): the calibration only, nothing else touched.
+        let w = save_committed(&cal, b"cal 4", None, false);
+        assert!(w.calibration.is_ok() && w.pool.is_none() && w.backup.is_none());
+        assert_eq!(std::fs::read(&cal).unwrap(), b"cal 4");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

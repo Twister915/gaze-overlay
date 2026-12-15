@@ -257,6 +257,14 @@ fn apply_one(lines: &mut Vec<Line>, e: &KeyEdit) -> Result<(), String> {
     Ok(())
 }
 
+/// `(byte-order mark or "", the rest)`.
+fn split_bom(text: &str) -> (&'static str, &str) {
+    match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    }
+}
+
 fn table_value<'a>(t: &'a Table, section: &str, key: &str) -> Option<&'a Value> {
     t.get(section).and_then(Value::as_table).and_then(|s| s.get(key))
 }
@@ -265,6 +273,8 @@ fn table_value<'a>(t: &'a Table, section: &str, key: &str) -> Option<&'a Value> 
 /// before or after, or an edit did not come out as asked; the caller then writes nothing.
 pub fn apply_edits(text: &str, edits: &[KeyEdit]) -> Result<String, String> {
     text.parse::<Table>().map_err(|e| format!("config.toml is not valid TOML ({e}); fix or delete it first"))?;
+    // A UTF-8 byte-order mark (Notepad may write one) is kept, but must not hide the first line.
+    let (bom, text) = split_bom(text);
     let mut lines = split_lines(text);
     for e in edits {
         if let Some(v) = &e.value
@@ -274,7 +284,7 @@ pub fn apply_edits(text: &str, edits: &[KeyEdit]) -> Result<String, String> {
         }
         apply_one(&mut lines, e)?;
     }
-    let out = join_lines(&lines);
+    let out = format!("{bom}{}", join_lines(&lines));
     let table: Table = out.parse().map_err(|e| format!("the edited config would not be valid TOML ({e}); nothing written"))?;
     for e in edits {
         // The last edit of a key wins.
@@ -319,7 +329,9 @@ pub fn apply_settings_edits(text: &str, edits: &[KeyEdit]) -> Result<String, Str
         if !unpinned.is_empty() {
             tracing::info!("config: moving the file to the current template; these keys held old defaults and are now commented out: {unpinned:?}");
         }
-        format!("{}{nl}{settled}", crate::config::TEMPLATE_MARKER)
+        // The marker goes after a byte-order mark, which must stay first.
+        let (bom, settled) = split_bom(&settled);
+        format!("{bom}{}{nl}{settled}", crate::config::TEMPLATE_MARKER)
     };
     apply_edits(&text, edits)
 }
@@ -477,6 +489,23 @@ keep = \"me # not a comment\"
         assert_eq!(apply_edits("[overlay]\nopacity = 0.1", &[set("overlay", "opacity", "0.2")]).unwrap(), "[overlay]\nopacity = 0.2");
         // ...and added before a line appended after it.
         assert_eq!(apply_edits("[overlay]\r\nopacity = 0.1", &[set("overlay", "max_fps", "30")]).unwrap(), "[overlay]\r\nopacity = 0.1\r\nmax_fps = 30\r\n");
+    }
+
+    /// Notepad and other editors may save UTF-8 with a byte-order mark: the first section must
+    /// still be found (not appended again, which would make the file invalid), and the mark kept.
+    #[test]
+    fn a_byte_order_mark_is_kept_and_does_not_hide_the_first_section() {
+        let text = "\u{feff}[overlay]\r\nopacity = 0.5\r\n[heatmap]\r\n# intensity = 1.0\r\n";
+        let out = apply_edits(text, &[set("overlay", "opacity", "0.6"), set("overlay", "max_fps", "30"), set("heatmap", "intensity", "2.0")]).unwrap();
+        assert_eq!(out, "\u{feff}[overlay]\r\nopacity = 0.6\r\nmax_fps = 30\r\n[heatmap]\r\nintensity = 2.0\r\n");
+        let (cfg, w) = parse_config(&out).unwrap();
+        assert!(w.is_empty() && cfg.overlay.opacity == 0.6, "{w:?}");
+        // A key on the very first line.
+        assert_eq!(apply_edits("\u{feff}title = 1\n", &[set("overlay", "opacity", "0.6")]).unwrap(), "\u{feff}title = 1\n\n[overlay]\nopacity = 0.6\n");
+        // An old-template file with a mark: the template marker goes after it.
+        let out = apply_settings_edits("\u{feff}[overlay]\nopacity = 0.5\n", &[set("overlay", "opacity", "0.6")]).unwrap();
+        assert_eq!(out, format!("\u{feff}{}\n[overlay]\nopacity = 0.6\n", crate::config::TEMPLATE_MARKER));
+        assert!(parse_config(&out).unwrap().1.is_empty());
     }
 
     #[test]

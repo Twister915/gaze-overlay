@@ -1140,7 +1140,7 @@ mod tests {
             f.update(t);
         }
         assert_eq!(f.phase(), Phase::Computing);
-        let s = CalibrationSummary { touch_up: Some(crate::backend::TouchUpSummary { before: 0.15, after: 0.04, applied: true }), ..summary() };
+        let s = CalibrationSummary { touch_up: Some(crate::backend::TouchUpSummary { before: 0.15, after: 0.04, applied: true, rough: false }), ..summary() };
         assert!(f.deliver_result(Ok(s), 7.5));
         assert_eq!(f.next_deadline(), Some(7.5 + TOUCH_UP_RESULT_SECONDS));
     }

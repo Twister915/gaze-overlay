@@ -203,6 +203,21 @@ pub fn touch_up_after(after: f32, typical: f32) -> f32 {
     if typical.is_finite() { after.max(typical) } else { after }
 }
 
+/// A "before" error more than this many times the calibration's typical error (or
+/// [`TOUCH_UP_FINE`], whichever is larger) makes a re-centre a rough fix
+/// ([`touch_up_is_rough`]).
+pub const TOUCH_UP_ROUGH_RATIO: f32 = 2.0;
+
+/// Whether a re-centre's dots were so far off that the correction is only a rough fix: the
+/// calibration no longer fits the set-up (typically a moved camera). Measured on recordings, a
+/// re-centre after a camera move (before 0.58) left 0.17-0.25 of the screen on fresh dots,
+/// about twice a fresh calibration's error, while the in-sample "after" looked far better. Such
+/// a card quotes no "now"; its summary error is bounded below by twice the typical error.
+pub fn touch_up_is_rough(before: f32, typical: f32) -> bool {
+    let typical = if typical.is_finite() { typical.max(TOUCH_UP_FINE) } else { TOUCH_UP_FINE };
+    !before.is_finite() || before > TOUCH_UP_ROUGH_RATIO * typical
+}
+
 /// Result of a successful calibration: the summary for the user and the file to save.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fitted {
@@ -963,14 +978,22 @@ impl Pipeline {
         if changed {
             self.unconfirmed_touch = Some(Saved { ctx: saved.ctx, blob });
         }
-        let shown_error = if verdict == TouchUpVerdict::Improved { after } else { fit.before };
+        let applied = verdict == TouchUpVerdict::Improved;
+        let rough = applied && touch_up_is_rough(fit.before, fit.typical);
+        let typical = if fit.typical.is_finite() { fit.typical } else { 0.0 };
+        let shown_error = match (applied, rough) {
+            (true, true) => after.max(TOUCH_UP_ROUGH_RATIO * typical),
+            (true, false) => after,
+            (false, _) => fit.before,
+        };
+        let notes = if rough { vec![messages::touch_up_recalibrate(&self.cfg.calibrate_key)] } else { Vec::new() };
         let summary = CalibrationSummary {
             mean_error: shown_error,
             grade: CalibrationGrade::from_mean_error(shown_error),
             points_used: fit.dots,
             points_total: s.shown.max(fit.dots),
-            notes: Vec::new(),
-            touch_up: Some(crate::backend::TouchUpSummary { before: fit.before, after, applied: verdict == TouchUpVerdict::Improved }),
+            notes,
+            touch_up: Some(crate::backend::TouchUpSummary { before: fit.before, after, applied, rough }),
         };
         Ok((summary, file))
     }
@@ -1292,6 +1315,12 @@ mod tests {
         assert_eq!(touch_up_after(0.009, 0.09), 0.09);
         assert_eq!(touch_up_after(0.12, 0.09), 0.12);
         assert_eq!(touch_up_after(0.02, f32::NAN), 0.02);
+        // Far off (the recorded camera move: 0.580 against a typical 0.09): a rough fix. Small
+        // corrections keep the before/after card.
+        assert!(touch_up_is_rough(0.58, 0.09));
+        assert!(touch_up_is_rough(0.19, 0.09) && !touch_up_is_rough(0.17, 0.09));
+        assert!(!touch_up_is_rough(0.09, 0.03), "never rough below twice the 'fine' limit");
+        assert!(touch_up_is_rough(0.11, f32::NAN) && touch_up_is_rough(f32::NAN, 0.09));
         let mut p = Pipeline::new(PipelineConfig::default(), [1920, 1080]);
         assert!(!p.can_touch_up() && !p.wants_head_movement());
         let err = p.begin_touch_up().unwrap_err();

@@ -182,6 +182,14 @@ enum Cmd {
     Shutdown,
 }
 
+/// Commands after which no calibration or re-centre may be pending any more, so a head
+/// movement setting chosen during it can be applied to the calibration in use. A `Finish`
+/// whose fit fails is the end of its run: the shell sends neither `Commit` nor `Cancel` for a
+/// failed result.
+fn may_end_a_run(c: &Cmd) -> bool {
+    matches!(c, Cmd::Finish(_) | Cmd::Commit(_) | Cmd::Cancel(_))
+}
+
 #[derive(Debug)]
 struct Outbox {
     estimates: VecDeque<GazeEstimate>,
@@ -684,22 +692,30 @@ impl Worker {
         }
     }
 
-    /// After a commit: the pooled runs beside the calibration. A new set (`new_set`: an
-    /// automatic fresh start, or a first run for another camera or screen) keeps the set it
-    /// replaces as a single backup file; after "Reset calibration" there is none to keep.
-    fn save_pool(&self, new_set: bool) {
-        let Some(bytes) = self.pipeline.pool_file() else { return };
-        let path = saved::samples_path(&self.settings.calibration_path);
-        if new_set && path.exists() {
-            let backup = saved::samples_backup_path(&self.settings.calibration_path);
-            match std::fs::rename(&path, &backup) {
-                Ok(()) => tracing::info!("the replaced calibration runs are kept in {}", backup.display()),
-                Err(e) => tracing::warn!("could not keep the replaced calibration runs as {}: {e}", backup.display()),
-            }
+    /// After a commit: the calibration and the pooled runs beside it (see
+    /// [`saved::save_committed`] for the order). A new set (an automatic fresh start, or a first
+    /// run for another camera or screen) keeps the set it replaces as a single backup file;
+    /// after "Reset calibration" there is none to keep.
+    fn save_commit(&self, g: u64, f: &Fitted) {
+        let path = &self.settings.calibration_path;
+        let pool = self.pipeline.pool_file();
+        let new_set = f.pool.is_some_and(|p| p.earlier == 0);
+        let w = saved::save_committed(path, &f.file, pool.as_deref(), new_set);
+        let samples = saved::samples_path(path);
+        let backup = saved::samples_backup_path(path);
+        match w.backup {
+            Some(Ok(())) => tracing::info!("the replaced calibration runs are kept in {}", backup.display()),
+            Some(Err(e)) => tracing::warn!("could not keep the replaced calibration runs as {}: {e}", backup.display()),
+            None => {}
         }
-        match saved::save_atomic(&path, &bytes) {
-            Ok(()) => tracing::info!("calibration runs saved to {} ({} KB)", path.display(), bytes.len() / 1024),
-            Err(e) => tracing::warn!("could not save the calibration runs to {}: {e}", path.display()),
+        match (w.pool, &pool) {
+            (Some(Ok(())), Some(bytes)) => tracing::info!("calibration runs saved to {} ({} KB)", samples.display(), bytes.len() / 1024),
+            (Some(Err(e)), _) => tracing::warn!("could not save the calibration runs to {}: {e}", samples.display()),
+            _ => {}
+        }
+        match w.calibration {
+            Ok(()) => tracing::info!("calibration run {g} accepted and saved to {} ({})", path.display(), f.context),
+            Err(e) => tracing::warn!("could not save the calibration to {}: {e}", path.display()),
         }
     }
 
@@ -754,7 +770,7 @@ impl Worker {
         let now = self.clock.now();
         // A calibration or re-centre that ends may leave a calibration made under another head
         // movement setting than the one chosen meanwhile (see `Pipeline::refit_saved`).
-        let ends_a_run = matches!(c, Cmd::Commit(_) | Cmd::Cancel(_));
+        let ends_a_run = may_end_a_run(&c);
         match c {
             Cmd::Shutdown => return false,
             Cmd::Monitor(size) => {
@@ -878,12 +894,7 @@ impl Worker {
             Cmd::Commit(g) if self.unconfirmed.as_ref().is_some_and(|(r, _)| *r == g) => {
                 let Some((_, f)) = self.unconfirmed.take() else { return true };
                 if self.pipeline.commit_calibration() {
-                    let path = &self.settings.calibration_path;
-                    match saved::save_atomic(path, &f.file) {
-                        Ok(()) => tracing::info!("calibration run {g} accepted and saved to {} ({})", path.display(), f.context),
-                        Err(e) => tracing::warn!("could not save the calibration to {}: {e}", path.display()),
-                    }
-                    self.save_pool(f.pool.is_some_and(|p| p.earlier == 0));
+                    self.save_commit(g, &f);
                     // The new calibration carries this run's camera view.
                     self.setup_watch.reset();
                 }
@@ -1242,6 +1253,15 @@ mod tests {
         assert!(b.poll().calibration_result.is_none(), "delivered at most once per run");
         b.shutdown();
         b.shutdown();
+    }
+
+    /// A head movement setting chosen while a run was going is applied once the run ends, also
+    /// when it ends with a failed fit (for which the shell sends no Commit or Cancel).
+    #[test]
+    fn a_failed_run_also_ends_it_for_the_deferred_refit() {
+        assert!(may_end_a_run(&Cmd::Finish(3)), "a failed Finish is the last command of its run");
+        assert!(may_end_a_run(&Cmd::Commit(3)) && may_end_a_run(&Cmd::Cancel(3)));
+        assert!(!may_end_a_run(&Cmd::Begin(3)) && !may_end_a_run(&Cmd::EndTarget(3, 0)));
     }
 
     /// The UI side tells the worker to activate a fit only when the shell takes the result.

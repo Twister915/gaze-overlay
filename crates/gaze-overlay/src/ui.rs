@@ -498,8 +498,9 @@ fn card(state: &UiState<'_>, text: &mut dyn TextMeasurer, title: &str, body: &st
 /// Human-readable calibration result text `(title, body)`.
 pub fn result_text(result: &Result<CalibrationSummary, String>, screen: [f32; 2]) -> (String, String) {
     match result {
-        Ok(CalibrationSummary { touch_up: Some(t), .. }) => {
-            let (title, lines) = crate::messages::touch_up_lines(t);
+        Ok(CalibrationSummary { touch_up: Some(t), notes, .. }) => {
+            let (title, mut lines) = crate::messages::touch_up_lines(t);
+            lines.extend(notes.iter().cloned());
             (title, lines.join("\n"))
         }
         Ok(s) => {
@@ -985,10 +986,19 @@ pub(crate) mod tests {
             points_used: 3,
             points_total: 3,
             notes: Vec::new(),
-            touch_up: Some(TouchUpSummary { before: 1.0 / 6.0, after: 0.1, applied: true }),
+            touch_up: Some(TouchUpSummary { before: 1.0 / 6.0, after: 0.1, applied: true, rough: false }),
         });
         assert_eq!(result_text(&improved, s.screen), ("Re-centred".to_string(), "Was off by about 1/6 of the screen; now about 1/10.\nThe correction stays until the next full calibration.".to_string()));
-        let fine = Ok(CalibrationSummary { touch_up: Some(TouchUpSummary { before: 0.03, after: 0.02, applied: false }), ..improved.clone().unwrap() });
+        // A rough fix: no "now", and the card's note says to recalibrate.
+        let rough = Ok(CalibrationSummary {
+            notes: vec![crate::messages::touch_up_recalibrate("Ctrl+Alt+C")],
+            touch_up: Some(TouchUpSummary { before: 0.58, after: 0.084, applied: true, rough: true }),
+            ..improved.clone().unwrap()
+        });
+        let (title, body) = result_text(&rough, s.screen);
+        assert_eq!(title, "Roughly re-centred");
+        assert!(body.ends_with("\nRecalibrate (Ctrl+Alt+C) for full accuracy.") && !body.contains("now") && !body.contains("1/12"), "{body}");
+        let fine = Ok(CalibrationSummary { touch_up: Some(TouchUpSummary { before: 0.03, after: 0.02, applied: false, rough: false }), ..improved.clone().unwrap() });
         assert_eq!(result_text(&fine, s.screen).0, "Calibration is fine");
         let failed: Result<CalibrationSummary, String> = Err(crate::messages::touch_up_failed("Ctrl+Alt+P"));
         s.calibration = Some(CalibrationView::Result { result: &failed, t: 0.5, touch_up: true });

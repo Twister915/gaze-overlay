@@ -79,7 +79,8 @@ With the landmark tracker (see "Eye tracker" below), every calibration is **adde
 earlier ones instead of replacing them. The result card says what was combined:
 
 - The first calibration says **"Started fresh (1 run)."** and suggests: "Calibrate once more
-  (Ctrl+Alt+C) to roughly halve the vertical error."
+  (Ctrl+Alt+C): two runs were about a quarter more accurate than one in tests, mostly up and
+  down."
 - The next one says **"Added to 1 earlier run (2 in total)."** and reminds you: "Moved the
   camera since? Press Ctrl+Alt+R for a quick re-centre; if that is not enough, use Reset
   calibration in the tray menu, then press Ctrl+Alt+C."
@@ -97,6 +98,12 @@ follow, about a second each: the centre, then the top-left and bottom-right area
 each one. The card then says, for example, **"Was off by about 1/6 of the screen; now about
 1/10."** and the correction is used and saved at once. The "now" is never quoted better than
 the calibration's own typical error, since the correction was fitted on those same dots.
+
+- If the dots were off by more than twice the calibration's typical error (at least 1/10 of
+  the screen), usually because the camera moved, the card says **"Roughly re-centred"**, quotes
+  no "now", and advises recalibrating: measured on recordings, a re-centre after a camera move
+  (off by about half the screen before) still left 0.17-0.25 of the screen, about twice the
+  error of a fresh calibration, although the three dots themselves looked much better.
 
 - If the dots were no further off than the calibration usually is, the card says
   **"Calibration is fine"** and nothing changes (an earlier correction is removed).
@@ -249,7 +256,7 @@ being found.
 | Hotkey | Action |
 |---|---|
 | Ctrl+Alt+C | Calibrate. Press again or Esc to cancel. |
-| Ctrl+Alt+R | Quick re-centre: three dots correct an offset of the calibration in use (landmark tracker). Press again or Esc to cancel. |
+| Ctrl+Alt+R | Quick re-centre: three dots reduce an offset of the calibration in use (landmark tracker). Press again or Esc to cancel. |
 | Ctrl+Alt+H | Show/hide the heatmap. Hiding it turns the camera off. |
 | Ctrl+Alt+P | Camera preview, with the face box, eye regions, pupils and a readout of the capture size, measured frame rate and tracking quality. It sits in the bottom-right corner above the taskbar, a quarter of the screen height tall (`[overlay] preview_height`). |
 | Ctrl+Alt+Q | Quit. |

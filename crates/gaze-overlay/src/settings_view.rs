@@ -229,7 +229,7 @@ pub fn build(inp: &ViewInputs<'_>) -> SettingsView {
     let cal_guidance = if info.keeps_runs {
         "Another run makes it steadier: the runs are combined, and the second run helps most (mainly up and down). \
          The last step of a run (looking at the centre dot while moving your head) teaches it your head movements; slide it \
-         to off to skip it. Moved the camera a little? Quick re-centre (three dots) fixes the offset. Moved it a lot, or \
+         to off to skip it. Moved the camera a little? Quick re-centre (three dots) reduces the offset. Moved it a lot, or \
          sitting quite differently? Use Reset calibration first, then Calibrate: runs from the old set-up would make it worse."
     } else {
         "Calibrating again replaces this calibration. Moved the camera or the screen, or sitting quite differently? \
@@ -342,12 +342,12 @@ pub fn build(inp: &ViewInputs<'_>) -> SettingsView {
         posture,
         tracking_note: "Changing the tracker restarts tracking, and each tracker needs its own calibration. Smoothing: more makes the \
                         spot steadier but slower to follow your eyes. Hide unsure estimates: moments when the tracker is less sure than \
-                        this are not drawn. Head movement (landmark model): \"Steadier\" keeps the spot in place when you lean back, \
+                        this are not drawn. Head movement (landmark model): with \"Steadier\" the spot moves less when you lean back, \
                         sit lower or nod; \"Sharper\" is a little more precise while you sit as you did when calibrating. All apply at \
                         once; the calibration is recomputed from its saved runs.",
         cal_intro: "A calibration teaches the tracker where on the screen you are looking: for about a minute you follow a dot with \
                     your eyes, and at the end you keep looking at the centre dot while moving your head. It is kept for the next \
-                    start. A quick re-centre (three dots, a few seconds) corrects an offset after the camera was nudged.",
+                    start. A quick re-centre (three dots, a few seconds) reduces an offset after the camera was nudged.",
         cal_state,
         cal_start,
         cal_recenter: !inp.calibrating && !demo && info.touch_up,

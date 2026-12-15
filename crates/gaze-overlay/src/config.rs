@@ -652,7 +652,7 @@ pub const KEYS: &[KeySpec] = {
         k("calibration", "reference_timeout_seconds", f(1.0, 120.0), G, Live, "How long the first dot waits for your eyes to be found."),
         k("calibration", "head_movement_seconds", f(0.0, 30.0), L, Live, "The last step of each calibration: seconds of looking at the centre dot while moving your head (0 = skip it)."),
         k("hotkeys", "calibrate", Hotkey, G, Hotkeys, "Start or cancel calibration."),
-        k("hotkeys", "recenter", Hotkey, L, Hotkeys, "Quick re-centre: three dots that correct the calibration after the camera or you moved."),
+        k("hotkeys", "recenter", Hotkey, L, Hotkeys, "Quick re-centre: three dots that reduce an offset of the calibration after the camera or you moved a little."),
         k("hotkeys", "toggle_heatmap", Hotkey, G, Hotkeys, "Show or hide the heatmap."),
         k("hotkeys", "toggle_preview", Hotkey, G, Hotkeys, "Show or hide the camera preview."),
         k("hotkeys", "quit", Hotkey, G, Hotkeys, "Quit gaze-overlay."),
@@ -1499,7 +1499,7 @@ engine = "{engine}"
 # The face-landmark model file. "" = {default_model} in the app's folder (or in the current
 # folder, or in a folder above the app's). A relative path is looked up the same way.
 # landmark_model = "{landmark_model}"
-# How the landmark tracker's calibration treats head pose: "steady" keeps the heatmap steadier
+# How the landmark tracker's calibration treats head pose: "steady" makes the heatmap move less
 # when you lean back, sit lower or nod; "sharp" is a little more precise while you sit as you
 # did when calibrating. Changing it refits the saved calibration runs at once (no new
 # calibration needed).

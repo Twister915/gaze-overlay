@@ -64,7 +64,7 @@ pub fn pool_notes(p: &PoolOutcome, calibrate_key: &str, recenter_key: &str) -> V
         ));
     }
     if p.total < 2 {
-        v.push(format!("Calibrate once more ({calibrate_key}) to roughly halve the vertical error."));
+        v.push(format!("Calibrate once more ({calibrate_key}): two runs were about a quarter more accurate than one in tests, mostly up and down."));
     }
     v
 }
@@ -112,9 +112,20 @@ pub fn touch_up_calibration_changed(recenter_key: &str) -> String {
     format!("The calibration changed during the re-centre, so nothing was changed. Try again ({recenter_key}).")
 }
 
-/// The result card's headline and lines for a quick re-centre.
+/// The result card's headline and lines for a quick re-centre. A rough fix (dots far off)
+/// quotes no "now": the in-sample error after the correction says nothing about the rest of
+/// the screen, and measured on recordings a re-centre after a camera move left about twice the
+/// error of a fresh calibration.
 pub fn touch_up_lines(t: &TouchUpSummary) -> (String, Vec<String>) {
-    if t.applied {
+    if t.applied && t.rough {
+        (
+            "Roughly re-centred".to_string(),
+            vec![
+                format!("Was off by {}. This is a rough fix: expect about twice the error of a fresh calibration.", screen_error_phrase(t.before)),
+                "The correction stays until the next full calibration.".to_string(),
+            ],
+        )
+    } else if t.applied {
         let after = screen_error_phrase(t.after);
         let after = after.strip_suffix(" of the screen").unwrap_or(&after);
         (
@@ -130,6 +141,11 @@ pub fn touch_up_lines(t: &TouchUpSummary) -> (String, Vec<String>) {
             vec![format!("Off by only {}, so nothing was changed.", screen_error_phrase(t.before))],
         )
     }
+}
+
+/// The extra line on a rough re-centre's card.
+pub fn touch_up_recalibrate(calibrate_key: &str) -> String {
+    format!("Recalibrate ({calibrate_key}) for full accuracy.")
 }
 
 /// Banner: the camera's view no longer matches the calibration's.
@@ -224,7 +240,7 @@ mod tests {
         let key = "Ctrl+Shift+F9";
         let re = "Ctrl+Alt+R";
         let first = pool_notes(&PoolOutcome { earlier: 0, total: 1, fresh_start: false }, key, re);
-        assert_eq!(first, ["Started fresh (1 run).", "Calibrate once more (Ctrl+Shift+F9) to roughly halve the vertical error."]);
+        assert_eq!(first, ["Started fresh (1 run).", "Calibrate once more (Ctrl+Shift+F9): two runs were about a quarter more accurate than one in tests, mostly up and down."]);
         let second = pool_notes(&PoolOutcome { earlier: 1, total: 2, fresh_start: false }, key, re);
         assert_eq!(second[0], "Added to 1 earlier run (2 in total).");
         assert!(second[1].contains("Reset calibration") && second[1].contains(key) && second[1].contains("Press Ctrl+Alt+R for a quick re-centre"), "{second:?}");
@@ -242,13 +258,17 @@ mod tests {
         assert_eq!(head_movement_note(HeadMovementCheck::TooLittle), Some("Next time move your head more during the last step."));
         assert!(head_movement_note(HeadMovementCheck::TooFewFrames).is_some_and(|t| t.contains("eyes on the dot")));
         // Improved: the task's own example.
-        let (head, lines) = touch_up_lines(&TouchUpSummary { before: 1.0 / 6.0, after: 0.1, applied: true });
+        let (head, lines) = touch_up_lines(&TouchUpSummary { before: 1.0 / 6.0, after: 0.1, applied: true, rough: false });
         assert_eq!(head, "Re-centred");
         assert_eq!(lines[0], "Was off by about 1/6 of the screen; now about 1/10.");
-        let (_, lines) = touch_up_lines(&TouchUpSummary { before: 0.5, after: 0.005, applied: true });
-        assert_eq!(lines[0], "Was off by about half the screen; now less than 1/100.");
+        // Far off (the recorded camera move: 0.580 before): no "now" figure, a rough fix.
+        let (head, lines) = touch_up_lines(&TouchUpSummary { before: 0.58, after: 0.08, applied: true, rough: true });
+        assert_eq!(head, "Roughly re-centred");
+        assert_eq!(lines[0], "Was off by about half the screen. This is a rough fix: expect about twice the error of a fresh calibration.");
+        assert!(lines.iter().all(|l| !l.contains("now") && !l.contains("1/12")), "{lines:?}");
+        assert_eq!(touch_up_recalibrate("Ctrl+Alt+C"), "Recalibrate (Ctrl+Alt+C) for full accuracy.");
         // Already fine.
-        let (head, lines) = touch_up_lines(&TouchUpSummary { before: 0.03, after: 0.02, applied: false });
+        let (head, lines) = touch_up_lines(&TouchUpSummary { before: 0.03, after: 0.02, applied: false, rough: false });
         assert_eq!(head, "Calibration is fine");
         assert_eq!(lines, ["Off by only about 1/33 of the screen, so nothing was changed."]);
         // Failed / impossible.

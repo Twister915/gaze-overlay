@@ -1,8 +1,9 @@
 //! The landmark tracker's pool of calibration runs.
 //!
 //! Each calibration (Ctrl+Alt+C) adds a run; the calibration is fitted on all runs pooled,
-//! which roughly halves the error in a new sitting compared with one run, provided the runs come
-//! from the same camera position. A run whose set-up evidently changed (camera moved, seating
+//! which made the error in a new sitting about a quarter smaller than one run did (0.126 instead
+//! of 0.170 of the screen on recordings), provided the runs come from the same camera
+//! position. A run whose set-up evidently changed (camera moved, seating
 //! changed) restarts the pool (see [`pool_decision`]). At most [`MAX_RUNS`] runs are kept, the
 //! oldest dropped first.
 //!

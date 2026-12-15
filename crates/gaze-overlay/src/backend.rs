@@ -347,10 +347,15 @@ pub struct CalibrationSummary {
 pub struct TouchUpSummary {
     /// Mean distance from the dots before (normalized screen units).
     pub before: f32,
-    /// The same with the correction.
+    /// What the card may quote for "now" (never below the calibration's own typical error;
+    /// not quoted at all when `rough`).
     pub after: f32,
     /// The correction is in use; false: the calibration was already close, so none is.
     pub applied: bool,
+    /// The dots were off by much more than the calibration's typical error (see
+    /// [`crate::pipeline::touch_up_is_rough`]): the correction is a rough fix whose remaining
+    /// error the dots cannot measure, so the card quotes no "now" and advises recalibrating.
+    pub rough: bool,
 }
 
 /// Everything that happened since the previous [`GazeBackend::poll`].

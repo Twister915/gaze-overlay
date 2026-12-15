@@ -385,8 +385,10 @@ fn landmark_runs_pool_across_recorded_sessions() {
         eprintln!("{}: quick re-centre: {:?}; card: {:?}", names[k], t, crate::messages::touch_up_lines(&t));
         assert!(t.before.is_finite() && (!t.applied || t.after <= t.before), "{t:?}");
         if k == 3 {
-            // The camera moved: far off before, corrected.
-            assert!(t.applied && t.before > 0.2, "{t:?}");
+            // The camera moved: far off before, corrected, but only as a rough fix: the card
+            // quotes no "now" and the summary error is at least twice the calibration's own.
+            assert!(t.applied && t.before > 0.2 && t.rough, "{t:?}");
+            assert!(summary.mean_error >= 2.0 * 0.05 && summary.notes.iter().any(|n| n.starts_with("Recalibrate")), "{summary:?}");
         }
         assert!(summary.points_used <= 3 && summary.points_total == 3);
         if let Some(file) = &file {
