@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gaze-types",
+    "crates/gaze-core",
+    "crates/gaze-capture",
+    "crates/gaze-overlay",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Dependency policy: keep this list minimal. Only tracing, tracing-subscriber, toml,
+# wgpu, thiserror, and `windows` (pinned to the exact version wgpu-hal already uses,
+# so it adds no new crate to the tree) are allowed.
+[workspace.dependencies]
+gaze-types = { path = "crates/gaze-types" }
+gaze-core = { path = "crates/gaze-core" }
+gaze-capture = { path = "crates/gaze-capture" }
+
+thiserror = "2.0.21"
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["std", "fmt"] }
+# Parsing only (toml::Table via FromStr); no serde, no encoder.
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse"] }
+# DX12 backend + WGSL shaders only.
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "wgsl"] }
+# Must stay exactly the version wgpu-hal uses (check: lowprio.ps1 tree -i windows).
+# Crates add the API features they need in their own Cargo.toml.
+windows = { version = "=0.62.2", default-features = false }

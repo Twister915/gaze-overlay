@@ -1,0 +1,13 @@
+[package]
+name = "gaze-capture"
+description = "Webcam capture and face detection via Windows APIs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gaze-types.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows = { workspace = true, features = [] }

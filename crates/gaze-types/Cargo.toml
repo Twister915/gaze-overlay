@@ -1,0 +1,9 @@
+[package]
+name = "gaze-types"
+description = "Frozen shared types for the gaze-overlay workspace. Zero dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
